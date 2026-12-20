@@ -1,0 +1,74 @@
+# ==============================================================================
+# sm8650-open-isp .gitignore
+# Rule: Zero large raw datasets, weights, compiled binaries, or SDKs in Git.
+# ==============================================================================
+
+# Local large-file workspace (keep README only)
+local_data/*
+!local_data/README.md
+
+# RAW / image / buffer formats (keep reports/*.png, *.jpg, *.webp allowed!)
+*.dng
+*.DNG
+*.raw
+*.RAW
+*.tif
+*.tiff
+*.yuv
+*.rgb
+*.nv12
+*.nv21
+
+# ML weights & compiled NPU/ML artifacts
+*.pt
+*.pth
+*.ckpt
+*.ckp
+*.safetensors
+*.onnx
+*.tflite
+*.dlc
+*.bin
+*.so
+*.a
+*.dll
+*.exe
+*.apk
+*.aab
+
+# Archives & SDK bundles
+*.zip
+*.tar
+*.gz
+*.7z
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# C / C++ / CMake / Android Gradle
+build/
+cmake-build-*/
+.cxx/
+.gradle/
+local.properties
+*.o
+*.obj
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs & temporary files
+*.log
+*.tmp
+*.swp
+*.swo
