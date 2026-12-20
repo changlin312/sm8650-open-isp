@@ -28,8 +28,8 @@
 - [x] 守护进程与 cDSP：`cdsprpcd`（PID 2431）运行中，`32300000.remoteproc-cdsp` 状态 `running`
 - [x] 运行库与依赖：`/vendor/lib64/libcdsprpc.so`、`libQnnHtp.so`、`libQnnHtpV75Stub.so` 及 `/vendor/lib/rfsa/adsp/libQnnHtpV75.so`、`libQnnHtpV75Skel.so` 完整就位
 - [x] `SELinux` 模式：`Enforcing`；未见 `cdsprpcd` / `qnn` / `fastrpc` AVC 拒绝（Phase 3 普通 App 需再实测访问策略）
-- [x] `CDSP_UNSIGNED_PD` 壳：`/vendor/dsp/cdsp/fastrpc_shell_unsigned_3` 存在（待 `qnn-net-run` 实际调用验收）
-- [x] Adreno 750 GPU：GLES 3.2 `V@0762.43`，`vulkan.adreno.so`、`libOpenCL.so` / `libOpenCL_adreno.so` 就位
+- [x] `CDSP_UNSIGNED_PD` 壳与真实调用：`/vendor/dsp/cdsp/fastrpc_shell_unsigned_3` 存在，且 **`qnn-platform-validator`（QAIRT `2.53.0`）已在 Root 与非 Root `shell (uid=2000)` 双双通过 DSP 单元测试**（详见 [phase0_htp_benchmark.md](../reports/phase0_htp_benchmark.md)）
+- [x] Adreno 750 GPU：GLES 3.2 `V@0762.43`，`vulkan.adreno.so`、`libOpenCL.so` / `libOpenCL_adreno.so` 就位，且 **`qnn-platform-validator --backend gpu --testBackend` 通过**
 - [x] HP3 主摄（Cam 0）Camera2 RAW：`RAW_SENSOR`/`RAW10`/`RAW_PRIVATE` `4000×3000` 及 MaxRes `8000×6000`，静态 CFA = **`GBRG`**，10-bit 黑电平 `64` / 白电平 `1023`（`2.1× ISZ` 实拍 DNG CFA 待 Phase 1 二次校验）
 
 ---

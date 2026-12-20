@@ -1,0 +1,28 @@
+# External SDK version manifest (binaries are NOT committed to Git)
+qairt:
+  name: "Qualcomm AI Engine Direct / QAIRT SDK"
+  version: "2.53.0.261127"
+  local_root: 'C:\QualcomnSDK\qairt\2.53.0.261127'
+  archive_name: "v2.53.0.261127.zip"
+  archive_size_bytes: 3122799471
+  archive_sha256: "8984F54E1404AFC04678DABB6CF4EE04D983143753061889DA831F7EBADBA580"
+  target_soc: "SM8650 (pineapple)"
+  target_htp: "Hexagon HTP v75 (unsigned PD)"
+  verified_tools:
+    - "bin/aarch64-android/qnn-platform-validator"
+    - "bin/aarch64-android/qnn-net-run"
+    - "bin/x86_64-windows-msvc/qnn-context-binary-generator.exe"
+    - "bin/x86_64-windows-msvc/qairt-converter"
+    - "bin/x86_64-windows-msvc/qairt-quantizer"
+  verified_android_libs:
+    - "lib/aarch64-android/libPlatformValidatorShared.so"
+    - "lib/aarch64-android/libQnnHtp.so"
+    - "lib/aarch64-android/libQnnHtpV75Stub.so"
+    - "lib/aarch64-android/libQnnHtpV75CalculatorStub.so"
+    - "lib/aarch64-android/libcalculator.so"
+    - "lib/aarch64-android/libQnnHtpPrepare.so"
+    - "lib/aarch64-android/libQnnSystem.so"
+    - "lib/aarch64-android/libQnnGpu.so"
+  verified_hexagon_v75_unsigned_libs:
+    - "lib/hexagon-v75/unsigned/libQnnHtpV75Skel.so"
+    - "lib/hexagon-v75/unsigned/libCalculator_skel.so"
