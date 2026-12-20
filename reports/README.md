@@ -4,6 +4,7 @@
 
 | 报告 | 阶段 | 状态 |
 | :--- | :--- | :--- |
-| `phase0_htp_benchmark.md` | M1 (Phase 0) | 待产出 |
+| [phase0_device_probe.md](phase0_device_probe.md) | M1 (Phase 0.1 只读硬件摸底) | 已完成（GO） |
+| `phase0_htp_benchmark.md` | M1 (Phase 0.2 `qnn-net-run` HTP v75 首测) | 待产出 |
 | `phase1_offline_blind_test.md` | M2 (Phase 1) | 待产出 |
 | `phase2_cli_e2e_report.md` | M3 (Phase 2) | 待产出 |

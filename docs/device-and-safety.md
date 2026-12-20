@@ -23,13 +23,14 @@
 | `/vendor` | 魅族 21 原厂 `/vendor`（含魅族 CamX HAL、cDSP 固件、FastRPC 驱动 `cdsprpcd`） |
 | Kernel / Root | Kernel `6.1.194`，KernelSU `v3.3.1`（`su -c` 可用） |
 
-### Phase 0 待核查项
-- `/dev/fastrpc-cdsp` 设备节点存在性与权限
-- `cdsprpcd` 守护进程运行状态
-- `/vendor/lib/rfsa/adsp` 等 cDSP 运行依赖完整性
-- `SELinux` 模式与 AVC 拒绝日志
-- 是否支持 `CDSP_UNSIGNED_PD`（免签名沙箱保护域）
-- HP3 主摄在 `1×` 与 `2.1× ISZ` 模式下的 Camera2 RAW10/16 流能力与实际 CFA 排列
+### Phase 0 核查结果（详见 [phase0_device_probe.md](../reports/phase0_device_probe.md)）
+- [x] FastRPC 节点：`/dev/adsprpc-smd`（`system:system 0664`, `u:object_r:vendor_qdsp_device:s0`）与 `/dev/adsprpc-smd-secure`；非 Root `shell` 仅 `r=yes w=no`（注：SM8650 Android 内核无 `/dev/fastrpc-cdsp` 别名）
+- [x] 守护进程与 cDSP：`cdsprpcd`（PID 2431）运行中，`32300000.remoteproc-cdsp` 状态 `running`
+- [x] 运行库与依赖：`/vendor/lib64/libcdsprpc.so`、`libQnnHtp.so`、`libQnnHtpV75Stub.so` 及 `/vendor/lib/rfsa/adsp/libQnnHtpV75.so`、`libQnnHtpV75Skel.so` 完整就位
+- [x] `SELinux` 模式：`Enforcing`；未见 `cdsprpcd` / `qnn` / `fastrpc` AVC 拒绝（Phase 3 普通 App 需再实测访问策略）
+- [x] `CDSP_UNSIGNED_PD` 壳：`/vendor/dsp/cdsp/fastrpc_shell_unsigned_3` 存在（待 `qnn-net-run` 实际调用验收）
+- [x] Adreno 750 GPU：GLES 3.2 `V@0762.43`，`vulkan.adreno.so`、`libOpenCL.so` / `libOpenCL_adreno.so` 就位
+- [x] HP3 主摄（Cam 0）Camera2 RAW：`RAW_SENSOR`/`RAW10`/`RAW_PRIVATE` `4000×3000` 及 MaxRes `8000×6000`，静态 CFA = **`GBRG`**，10-bit 黑电平 `64` / 白电平 `1023`（`2.1× ISZ` 实拍 DNG CFA 待 Phase 1 二次校验）
 
 ---
 

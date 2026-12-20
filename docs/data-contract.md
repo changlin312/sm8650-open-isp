@@ -5,16 +5,16 @@
 
 ---
 
-## 1. 传感器与 RAW 采集契约（待 Phase 0 实测填充）
+## 1. 传感器与 RAW 采集契约（1× 静态元数据已填，待 2.1× ISZ 实拍 DNG 核验后冻结）
 
-| 字段 | 1× 模式 | 2.1× ISZ 模式 | 备注 |
+| 字段 | 1× 模式（Cam 0 静态元数据） | 2.1× ISZ 模式 | 备注 |
 | :--- | :--- | :--- | :--- |
-| 分辨率（RAW 有效区） | `TBD` | `TBD` | 核对 active array / crop region |
-| 格式（RAW10 / RAW16） | `TBD` | `TBD` | 确认打包方式与 stride |
-| CFA 排列（`RGGB`/`BGGR`/`GRBG`/`GBRG`） | `TBD` | `TBD` | **重点校验 1× 与 2.1× 是否一致** |
-| 黑电平（4 通道） | `TBD` | `TBD` | 来自 DNG tag / Camera2 dynamic black level |
-| 白电平 | `TBD` | `TBD` | 如 1023 / 4095 / 16383 |
-| 镜头阴影表（LSC） | `TBD` | `TBD` | 是否启用及获取来源 |
+| 分辨率（RAW 有效区） | `4000×3000`（active `4,4,4000,3000`）；MaxRes `8000×6000`（active `16,16,8000,6000`） | `TBD` | 实测 `binningFactor = 2×2`；`maxNumOutputStreams = [1 RAW, 3 YUV, 2 STALL]` |
+| 格式（RAW10 / RAW16） | `RAW10` / `RAW_SENSOR` / `RAW_PRIVATE` 均支持 | `TBD` | Phase 1 抓 DNG 时确认 stride 与实际打包 |
+| CFA 排列（`RGGB`/`BGGR`/`GRBG`/`GBRG`） | **`GBRG`**（静态元数据） | `TBD` | **重要：非 `RGGB`！1× 与 2.1× 需在实拍 DNG 中二次核验** |
+| 黑电平（4 通道） | `64 64 64 64`（10-bit） | `TBD` | 实拍时再核对动态黑电平 |
+| 白电平 | `1023`（10-bit） | `TBD` | 静态元数据；ISO 范围 `100~12800`（`maxAnalog=12800`） |
+| 镜头阴影表（LSC） | `TBD` | `TBD` | `shading.availableModes = [0, 1, 2]` |
 
 ---
 
