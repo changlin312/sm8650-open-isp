@@ -8,3 +8,6 @@
 # Phase 1 Blind-Test Candidate Weights (cloned under local_data/checkpoints/repos/)
 # Source: https://github.com/MegEngine/PMRID (commit 8ebb9e8e96559881dee957f34243933c5beb77dd) -> models/torch_pretrained.ckp
 # Source: https://github.com/mgharbi/demosaicnet (commit 959e9d1630976b421d5af5e35b2e2a01f5630e5c) -> demosaicnet/data/bayer.pth
+# Fine-tuned v1: PMRID_HP3_ELD v1 (Samsung HP3 1.0x ELD profile, 6+1 gt100 HDR+ bursts, E55 best, val_psnr=58.84 dB, 4184006 bytes)
+# Path: local_data/checkpoints/pmrid_hp3_eld/pmrid_hp3_eld_v1_best.pth
+ca4d7dc5f28c9c6d4b8e6599a3aa983064e93dc8a03ff82ee402c3a5e70705f5  pmrid_hp3_eld_v1_best.pth

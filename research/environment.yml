@@ -5,9 +5,10 @@ dependencies:
   - python=3.11
   - pip
   - pip:
-      - --extra-index-url https://download.pytorch.org/whl/cu124
-      - torch
-      - torchvision
+      # Always run with PYTHONNOUSERSITE=1 on Windows so user-site CPU torch does not shadow cu124!
+      - --extra-index-url https://mirrors.nju.edu.cn/pytorch/whl/cu124
+      - torch==2.6.0+cu124
+      - torchvision==0.21.0+cu124
       - numpy<2
       - scipy
       - opencv-python
@@ -15,3 +16,4 @@ dependencies:
       - tifffile
       - pillow
       - pyyaml
+      - matplotlib

@@ -2,10 +2,22 @@
 
 Phase 1 PC 端离线盲测工作区（Python 3.11 + CUDA PyTorch + `rawpy` + OpenCV）。
 
-## 环境搭建
+## 环境搭建（RTX 3060 CUDA 隔离环境）
+> Windows 下务必设置 `$env:PYTHONNOUSERSITE="1"`，防止全局 user-site 的 CPU 版 PyTorch 覆盖 Conda 环境里的 `cu124` CUDA 版本。
 ```powershell
 conda env create -f research\environment.yml
-conda activate sm8650-research
+$env:PYTHONNOUSERSITE="1"
+C:\Users\17996\anaconda3\envs\sm8650-research\python.exe -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+## HP3 ELD 物理噪声标定与 RTX 3060 轻量微调
+```powershell
+$env:PYTHONNOUSERSITE="1"
+$py="C:\Users\17996\anaconda3\envs\sm8650-research\python.exe"
+# 1. 拟合暗场 + 平场 PTC 噪声曲线
+& $py research\src\eld\calibrate_hp3_eld.py --zoom 1.0
+# 2. 基于真实 HP3 ELD 物理噪声 + 保真梯度损失在 RTX 3060 上微调 PMRID
+& $py research\src\eld\finetune_pmrid_hp3.py --profile manifests\hp3_eld_noise_profile_1.0x.json --gt-dir local_data\raw_datasets\hp3_clean_gt
 ```
 
 ## 目录结构
