@@ -184,7 +184,7 @@ $ShellOut = $ShellCheckScript | adb shell "sh" 2>&1 | Out-String
 
 # 3. Pull one output tensor and sanity check
 $OutRawLocal = Join-Path $OutDir "nafnet_out_256x256_u16.raw"
-adb pull "$RemoteDir/out_1/Result_0/denoised_image.raw" $OutRawLocal 2>&1 | Out-Null
+adb pull "$RemoteDir/out_1/Result_0/denoised_image_native.raw" $OutRawLocal 2>&1 | Out-Null
 $SanityOut = ""
 if (Test-Path $OutRawLocal) {
   $SanityOut = python -c "

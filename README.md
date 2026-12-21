@@ -30,8 +30,8 @@
 | 里程碑 | 阶段 | 核心目标与门禁 | 状态 |
 | :--- | :--- | :--- | :--- |
 | **M0** | 建仓与规范 | 初始化仓库、同步私有 GitHub、固化目录与安全红线 | 已完成 |
-| **M1** | Phase 0 | 魅族 21 混搭系统只读摸底 + `qualcomm/NAFNet-DeNoise` HTP v75 `qnn-net-run` 首测 | 待开始 |
-| **M2** | Phase 1 | 4 组实拍多帧 RAW 在 PC 端横向盲测（无 AI / PMRID / DemosaicNet vs AGC 9.6），冻结数据契约 | 待开始 |
+| **M1** | Phase 0 | 魅族 21 混搭系统只读摸底 + `qualcomm/NAFNet-DeNoise` HTP v75 `qnn-net-run` 首测 | 已完成（**GO**） |
+| **M2** | Phase 1 | 4 组实拍多帧 RAW 在 PC 端横向盲测（无 AI / PMRID / DemosaicNet vs AGC 9.6），冻结数据契约 | 下一步 |
 | **M3** | Phase 2 | `W8A16` / `FP16` 量化 + 端侧独立 C++ CLI 引擎（`raw_pipe_cli`）真机验收 | 待开始 |
 | **M4** | Phase 3 & 4 | 封装 `libmyrawpipe.so` 接入极简 Camera2 / PhotonCamera；远期按需 ELD 微调与 AgX/Filmic LUT | 待开始 |
 
