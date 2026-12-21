@@ -21,6 +21,13 @@ class HP3ELDNoiseSynthesizer:
         self.k_int = float(profile["k_linear_dn"]["intercept"])
         self.sr_a = float(profile["sigma_read_log_k_dn"]["a"])
         self.sr_b = float(profile["sigma_read_log_k_dn"]["b"])
+        sr_quad = profile.get("sigma_read_quad_dn")
+        if sr_quad is not None:
+            self.sr_pre_e: float | None = float(sr_quad["sigma_pre_e"])
+            self.sr_post_dn: float | None = float(sr_quad["sigma_post_dn"])
+        else:
+            self.sr_pre_e = None
+            self.sr_post_dn = None
         self.srow_a = float(profile["sigma_row_log_k_dn"]["a"])
         self.srow_b = float(profile["sigma_row_log_k_dn"]["b"])
         self.tukey_lambda = float(profile.get("tukey_lambda_median", 0.14))
@@ -32,7 +39,10 @@ class HP3ELDNoiseSynthesizer:
     def get_params_dn(self, iso: float) -> tuple[float, float, float]:
         """Return (K_dn, sigma_read_dn, sigma_row_dn) at given ISO."""
         k = max(1e-4, self.k_slope * iso + self.k_int)
-        sr = max(1e-4, math.exp(self.sr_a * math.log(k) + self.sr_b))
+        if self.sr_pre_e is not None and self.sr_post_dn is not None:
+            sr = max(1e-4, math.hypot(self.sr_pre_e * k, self.sr_post_dn))
+        else:
+            sr = max(1e-4, math.exp(self.sr_a * math.log(k) + self.sr_b))
         srow = max(1e-5, math.exp(self.srow_a * math.log(k) + self.srow_b))
         return k, sr, srow
 
