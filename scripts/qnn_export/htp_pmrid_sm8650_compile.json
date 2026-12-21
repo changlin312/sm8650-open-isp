@@ -1,0 +1,6 @@
+{
+  "backend_extensions": {
+    "shared_library_path": "QnnHtpNetRunExtensions.dll",
+    "config_file_path": "htp_pmrid_sm8650_ext.json"
+  }
+}

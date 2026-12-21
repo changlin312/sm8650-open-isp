@@ -11,3 +11,7 @@
 # Fine-tuned v1: PMRID_HP3_ELD v1 (Samsung HP3 1.0x ELD profile, 6+1 gt100 HDR+ bursts, E55 best, val_psnr=58.84 dB, 4184006 bytes)
 # Path: local_data/checkpoints/pmrid_hp3_eld/pmrid_hp3_eld_v1_best.pth
 ca4d7dc5f28c9c6d4b8e6599a3aa983064e93dc8a03ff82ee402c3a5e70705f5  pmrid_hp3_eld_v1_best.pth
+# Phase 2A QAIRT 2.53.0.261127 exports (SM8650 socModel=57, HTP v75, W8A16 per-channel weights, [1,4,256,256] NCHW)
+e6353e18841e15c9acecbbae0a0f8bb7df58050632e2dca5f423b795d0e3f384  pmrid_hp3_eld_v1_256.onnx
+97e603f9b26144618ba45a1e663d108c90bc3787f0df6194e6467476f5f3db07  pmrid_hp3_eld_v1_w8a16.dlc
+d345c430d5b3737a6f96b7c4eb52f44f09a372a4ff9a0791f68a4ec8f356c596  pmrid_hp3_eld_v1_w8a16_v75.bin
