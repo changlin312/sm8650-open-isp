@@ -24,11 +24,19 @@
 
 ---
 
-## 2. `qnn-net-run` × `NAFNet-DeNoise (W8A16)` 推理延迟与温升压测（待执行）
+## 2. `qnn-net-run` × `NAFNet-DeNoise (W8A16)` 推理延迟与温升压测（待连机执行）
 
-- **状态**：`PENDING`（等待获取 `qualcomm/NAFNet-DeNoise` 的 `W8A16` 资产或本地导出等效模型编译为 SM8650 `v75` context binary）
+- **状态**：**`READY`（context binary 已编译校验完毕，待重连魅族 21 实测）**
+- **模型来源**：Qualcomm AI Hub `nafnet_denoise-qnn_dlc-w8a16.zip`（SHA-256 见 [`manifests/checkpoints.sha256`](../manifests/checkpoints.sha256)）
+- **编译与校验结果**（`QAIRT 2.53.0.261127` / [`compile_nafnet_v75.ps1`](../scripts/qnn_bench/compile_nafnet_v75.ps1)）：
+  - 产物：`local_data/qnn_binaries/nafnet_denoise_w8a16_v75.bin`（**123,031,552 B / 117.3 MiB**）
+  - 图名 / 目标架构：`graph_m1jc9p48` | **`socModel = 57`（SM8650）** | **`dspArch = 75`（HTP v75）**
+  - 优化配置：`optimizationLevel = 3`、`vtcmSize = 8 MB`、`spillFillBufferSize = 22,347,776 B`（21.3 MiB）
+  - 输入：`image` — `QNN_DATATYPE_UFIXED_POINT_16` `[1, 256, 256, 3]`（NHWC，scale=`1.5259e-5`，offset=`0`，393,216 B）
+  - 输出：`denoised_image` — `QNN_DATATYPE_UFIXED_POINT_16` `[1, 256, 256, 3]`（NHWC，scale=`1.6620e-5`，offset=`-3565`，393,216 B）
+- **避坑记录**：AI Hub 的 ONNX QDQ 包（3,251 节点 / 2,512 个 QDQ 算子）会导致 `qairt-converter 2.53.0` 卡死（即使加 `--onnx_skip_simplification`）；改下官方原生 `QNN DLC` 后 52 秒即可编出 HTP v75 `.bin`。
+- **执行脚本**：[`scripts/qnn_bench/run_nafnet_bench.ps1`](../scripts/qnn_bench/run_nafnet_bench.ps1)（覆盖 `1 / 24 / 96 / 192` tile、`basic` profiling、温升监控、输出 sanity check、以及非 Root `shell` 单帧复核）
 - **待测指标**：
-  - 单 `512×512` tile 推理延迟（ms）
-  - 连续 24 个 tile（~12MP）总耗时（ms）
-  - 峰值内存（RSS）与机身温度变化
-  - HTP v75 burst / performance profile 对比
+  - 单 `256×256` tile HTP 加速器耗时（ms）vs 端到端 Host+RPC 耗时（ms）
+  - 连续 `24 / 96 / 192` tile（`192` ≈ 12MP 等效像素）总耗时（ms）与机身温升
+  - 非 Root `shell (uid=2000)` `qnn-net-run` 连通性确认

@@ -5,6 +5,6 @@
 | 报告 | 阶段 | 状态 |
 | :--- | :--- | :--- |
 | [phase0_device_probe.md](phase0_device_probe.md) | M1 (Phase 0.1 只读硬件摸底) | 已完成（GO） |
-| [phase0_htp_benchmark.md](phase0_htp_benchmark.md) | M1 (Phase 0.2 HTP v75 验证与 `qnn-net-run` 压测) | 进行中（Platform Validator 3/3 Passed，待模型压测） |
+| [phase0_htp_benchmark.md](phase0_htp_benchmark.md) | M1 (Phase 0.2 HTP v75 验证与 `qnn-net-run` 压测) | 进行中（v75 `.bin` 已编译就绪，待连机跑 `qnn-net-run`） |
 | `phase1_offline_blind_test.md` | M2 (Phase 1) | 待产出 |
 | `phase2_cli_e2e_report.md` | M3 (Phase 2) | 待产出 |

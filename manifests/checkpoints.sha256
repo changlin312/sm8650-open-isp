@@ -1,0 +1,7 @@
+# External model checkpoint SHA-256 manifest (files reside in git-ignored local_data/checkpoints/)
+# Source: Qualcomm AI Hub — NAFNet-DeNoise (https://aihub.qualcomm.com/models/nafnet_denoise)
+# Asset: nafnet_denoise-onnx-w8a16.zip (208169705 bytes, QAIRT 2.51.0.260929181845, PRECISION_W8A16, [1,3,256,256] UINT16)
+50408c858ba4d9a573337b671d91381a07022819565508dbfbefa8b10b686161  nafnet_denoise-onnx-w8a16.zip
+# Asset: nafnet_denoise-qnn_dlc-w8a16.zip (107685202 bytes, QAIRT 2.51.0.260929181845, RUNTIME_QNN_DLC, PRECISION_W8A16, [1,256,256,3] UINT16 NHWC)
+# URL: https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/nafnet_denoise/releases/v0.70.0/nafnet_denoise-qnn_dlc-w8a16.zip
+33f9cd1ea5e61410f923c289c1c6050dd39c82f6f4d2a9cbbc205ff0ce6f492f  nafnet_denoise-qnn_dlc-w8a16.zip
