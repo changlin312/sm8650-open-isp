@@ -128,6 +128,9 @@ def main() -> int:
     parser.add_argument("--test-meta", type=Path, default=REPO_ROOT / "local_data" / "qnn_calib" / "pmrid_eld_v1" / "test_meta.json")
     parser.add_argument("--profile", type=Path, default=REPO_ROOT / "manifests" / "hp3_eld_noise_profile_1.0x.json")
     parser.add_argument("--out-root", type=Path, default=REPO_ROOT / "local_data" / "outputs" / "qnn_pc_verify")
+    parser.add_argument("--device-root-dir", type=Path, default=None, help="Pulled on-device root out_real4 dir")
+    parser.add_argument("--device-shell-dir", type=Path, default=None, help="Pulled on-device shell out_shell_real4 dir")
+    parser.add_argument("--skip-pc-run", action="store_true", help="Skip rerunning PC qnn-net-run")
     parser.add_argument("--min-psnr-db", type=float, default=48.0)
     args = parser.parse_args()
 
@@ -135,49 +138,104 @@ def main() -> int:
     synth = HP3ELDNoiseSynthesizer.from_json(args.profile)
     summary: dict[str, object] = {}
 
-    # 1. QNN FP32 DLC on QnnCpu.dll (converter parity check)
-    if args.fp32_dlc.exists():
-        fp32_out = args.out_root / "fp32_cpu"
-        print("[RUN] qairt-net-run FP32 DLC (QnnCpu.dll)...")
-        proc = run_qairt_net_run(args.sdk_root, args.fp32_dlc, "QnnCpu.dll", args.test_list, fp32_out)
-        if proc.returncode != 0:
-            print(f"[WARN] FP32 QnnCpu failed ({proc.returncode}):\n{proc.stderr[-1200:]}")
-        else:
-            summary["fp32_cpu"] = evaluate_outputs("QNN FP32 (QnnCpu)", fp32_out, test_meta, synth)
+    if not args.skip_pc_run:
+        # 1. QNN FP32 DLC on QnnCpu.dll (converter parity check)
+        if args.fp32_dlc.exists():
+            fp32_out = args.out_root / "fp32_cpu"
+            print("[RUN] qairt-net-run FP32 DLC (QnnCpu.dll)...")
+            proc = run_qairt_net_run(args.sdk_root, args.fp32_dlc, "QnnCpu.dll", args.test_list, fp32_out)
+            if proc.returncode != 0:
+                print(f"[WARN] FP32 QnnCpu failed ({proc.returncode}):\n{proc.stderr[-1200:]}")
+            else:
+                summary["fp32_cpu"] = evaluate_outputs("QNN FP32 (QnnCpu)", fp32_out, test_meta, synth)
 
-    # 2. QNN W8A16 DLC on QnnHtp.dll (with fallback to QnnCpu.dll)
-    w8a16_backend = "QnnHtp.dll"
-    w8a16_out = args.out_root / "w8a16_htp"
-    print("\n[RUN] qairt-net-run W8A16 DLC (QnnHtp.dll)...")
-    proc = run_qairt_net_run(args.sdk_root, args.w8a16_dlc, "QnnHtp.dll", args.test_list, w8a16_out)
-    if proc.returncode != 0:
-        print(f"[WARN] W8A16 QnnHtp.dll failed ({proc.returncode}): {proc.stderr.strip()[-600:]}")
-        print("[RUN] Falling back to QnnCpu.dll for W8A16 DLC verification...")
-        w8a16_backend = "QnnCpu.dll"
-        w8a16_out = args.out_root / "w8a16_cpu"
-        proc = run_qairt_net_run(args.sdk_root, args.w8a16_dlc, "QnnCpu.dll", args.test_list, w8a16_out)
+        # 2. QNN W8A16 DLC on QnnHtp.dll (with fallback to QnnCpu.dll)
+        w8a16_backend = "QnnHtp.dll"
+        w8a16_out = args.out_root / "w8a16_htp"
+        print("\n[RUN] qairt-net-run W8A16 DLC (QnnHtp.dll)...")
+        proc = run_qairt_net_run(args.sdk_root, args.w8a16_dlc, "QnnHtp.dll", args.test_list, w8a16_out)
         if proc.returncode != 0:
-            print(f"[ERROR] W8A16 QnnCpu.dll also failed ({proc.returncode}):\n{proc.stdout[-800:]}\n{proc.stderr[-1200:]}")
-            return 1
+            print(f"[WARN] W8A16 QnnHtp.dll failed ({proc.returncode}): {proc.stderr.strip()[-600:]}")
+            print("[RUN] Falling back to QnnCpu.dll for W8A16 DLC verification...")
+            w8a16_backend = "QnnCpu.dll"
+            w8a16_out = args.out_root / "w8a16_cpu"
+            proc = run_qairt_net_run(args.sdk_root, args.w8a16_dlc, "QnnCpu.dll", args.test_list, w8a16_out)
+            if proc.returncode != 0:
+                print(f"[ERROR] W8A16 QnnCpu.dll also failed ({proc.returncode}):\n{proc.stdout[-800:]}\n{proc.stderr[-1200:]}")
+                return 1
 
-    w8a16_rows = evaluate_outputs(f"QNN W8A16 ({w8a16_backend})", w8a16_out, test_meta, synth)
-    summary["w8a16_backend"] = w8a16_backend
-    summary["w8a16"] = w8a16_rows
+        w8a16_rows = evaluate_outputs(f"QNN W8A16 ({w8a16_backend})", w8a16_out, test_meta, synth)
+        summary["w8a16_backend"] = w8a16_backend
+        summary["w8a16"] = w8a16_rows
+        primary_rows = w8a16_rows
+    else:
+        primary_rows = []
+
+    def _compare_raw_dirs(label: str, dir_a: Path, dir_b: Path) -> dict[str, float]:
+        max_k_diff = 0.0
+        max_lin_dn_diff = 0.0
+        mean_k_diff_list = []
+        for idx, m in enumerate(test_meta):
+            pa = dir_a / f"Result_{idx}" / "output_rggb.raw"
+            pb = dir_b / f"Result_{idx}" / "output_rggb.raw"
+            a = np.fromfile(str(pa), dtype=np.float32).reshape(1, 4, 256, 256)
+            b = np.fromfile(str(pb), dtype=np.float32).reshape(1, 4, 256, 256)
+            dk = np.abs(a - b)
+            max_k_diff = max(max_k_diff, float(dk.max()))
+            mean_k_diff_list.append(float(dk.mean()))
+            inp_scale = float(m.get("inp_scale", 256.0))
+            iso = float(m["iso"])
+            n_eff = float(m["n_eff"])
+            la = synth.ksigma_transform(torch.from_numpy(a / inp_scale), iso=iso, n_eff=n_eff, inverse=True).clamp(0.0, 1.0).numpy()
+            lb = synth.ksigma_transform(torch.from_numpy(b / inp_scale), iso=iso, n_eff=n_eff, inverse=True).clamp(0.0, 1.0).numpy()
+            max_lin_dn_diff = max(max_lin_dn_diff, float(np.abs(la - lb).max() * synth.scale_dn))
+        out = {
+            "max_abs_diff_k": max_k_diff,
+            "mean_abs_diff_k": float(np.mean(mean_k_diff_list)),
+            "max_abs_diff_dn": max_lin_dn_diff,
+        }
+        print(
+            f"[PARITY] {label}: max_abs_diff_k={max_k_diff:.6f} "
+            f"| mean_abs_diff_k={out['mean_abs_diff_k']:.6f} | max_abs_diff_dn={max_lin_dn_diff:.6f} DN"
+        )
+        return out
+
+    # 3. Optional On-Device SM8650 HTP v75 (Root) evaluation & parity checks
+    if args.device_root_dir is not None:
+        dev_rows = evaluate_outputs("Device SM8650 HTP v75 (Root)", args.device_root_dir, test_meta, synth)
+        summary["device_htp_root"] = dev_rows
+        primary_rows = dev_rows
+
+        pc_htp_dir = args.out_root / "w8a16_htp"
+        if pc_htp_dir.exists():
+            summary["parity_device_vs_pc_htp"] = _compare_raw_dirs(
+                "Device HTP v75 vs PC QnnHtp.dll", args.device_root_dir, pc_htp_dir
+            )
+
+        if args.device_shell_dir is not None:
+            summary["parity_root_vs_shell"] = _compare_raw_dirs(
+                "Device Root vs Non-Root shell (uid=2000)", args.device_root_dir, args.device_shell_dir
+            )
+
+    if not primary_rows:
+        print("[ERROR] No evaluation rows produced!")
+        return 1
 
     args.out_root.mkdir(parents=True, exist_ok=True)
-    sum_path = args.out_root / "verify_summary.json"
+    sum_name = "device_verify_summary.json" if args.device_root_dir is not None else "verify_summary.json"
+    sum_path = args.out_root / sum_name
     sum_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-    mean_psnr = float(np.mean([r["lin_psnr_db"] for r in w8a16_rows]))
-    max_bias = max(r["max_abs_ch_bias_dn"] for r in w8a16_rows)
+    mean_psnr = float(np.mean([r["lin_psnr_db"] for r in primary_rows]))
+    max_bias = max(r["max_abs_ch_bias_dn"] for r in primary_rows)
     print(f"\n[SAVED] {sum_path}")
     if mean_psnr < args.min_psnr_db:
-        print(f"[FAIL] W8A16 mean PSNR {mean_psnr:.2f} dB < gate {args.min_psnr_db:.2f} dB")
+        print(f"[FAIL] Mean PSNR {mean_psnr:.2f} dB < gate {args.min_psnr_db:.2f} dB")
         return 2
     if max_bias >= 0.05:
         print(f"[WARN] Max channel bias {max_bias:.5f} DN >= 0.05 DN threshold!")
     else:
-        print(f"[PASS] W8A16 gate PASS: mean PSNR {mean_psnr:.2f} dB >= {args.min_psnr_db:.2f} dB, max |bias| {max_bias:.5f} DN < 0.05 DN")
+        print(f"[PASS] Gate PASS: mean PSNR {mean_psnr:.2f} dB >= {args.min_psnr_db:.2f} dB, max |bias| {max_bias:.5f} DN < 0.05 DN")
     return 0
 
 
