@@ -5,16 +5,18 @@
 
 ---
 
-## 1. 传感器与 RAW 采集契约（1× 静态元数据已填，待 2.1× ISZ 实拍 DNG 核验后冻结）
+## 1. 传感器与 RAW 采集契约（`1×` 与 `2.1× ISZ` 实拍 DNG 已核验）
 
-| 字段 | 1× 模式（Cam 0 静态元数据） | 2.1× ISZ 模式 | 备注 |
+| 字段 | 1× 模式（实拍 DNG） | 2.1× ISZ 模式（实拍 DNG） | 备注 |
 | :--- | :--- | :--- | :--- |
-| 分辨率（RAW 有效区） | `4000×3000`（active `4,4,4000,3000`）；MaxRes `8000×6000`（active `16,16,8000,6000`） | `TBD` | 实测 `binningFactor = 2×2`；`maxNumOutputStreams = [1 RAW, 3 YUV, 2 STALL]` |
-| 格式（RAW10 / RAW16） | `RAW10` / `RAW_SENSOR` / `RAW_PRIVATE` 均支持 | `TBD` | Phase 1 抓 DNG 时确认 stride 与实际打包 |
-| CFA 排列（`RGGB`/`BGGR`/`GRBG`/`GBRG`） | **`GBRG`**（静态元数据） | `TBD` | **重要：非 `RGGB`！1× 与 2.1× 需在实拍 DNG 中二次核验** |
-| 黑电平（4 通道） | `64 64 64 64`（10-bit） | `TBD` | 实拍时再核对动态黑电平 |
-| 白电平 | `1023`（10-bit） | `TBD` | 静态元数据；ISO 范围 `100~12800`（`maxAnalog=12800`） |
-| 镜头阴影表（LSC） | `TBD` | `TBD` | `shading.availableModes = [0, 1, 2]` |
+| 分辨率（RAW 有效区） | **`4000×3000`**（`ActiveArea=[0,0,3000,4000]`，`DefaultCropSize=[3984,2984]`） | **`4000×3000`**（`ActiveArea=[0,0,3000,4000]`，`DefaultCropSize=[3984,2984]`） | 请求 `2.1×` 时 HAL 回报 `zoomRatio=1.05` + 全画幅 `scalerCrop`，确认走 HP3 原生 `2.0×` ISZ；MaxRes 静态支持 `8000×6000` |
+| 格式（RAW10 / RAW16） | 16-bit 无压缩 Bayer DNG（`24.03 MB/帧`，`Compression=1`） | 16-bit 无压缩 Bayer DNG（`24.03 MB/帧`，`Compression=1`） | 连拍帧间隔稳定 **`33.2–33.3 ms`**（30 fps），零 ZSL 重复帧 |
+| CFA 排列 | **`GBRG`**（实拍 DNG 与静态元数据一致） | **`GBRG`**（实拍 DNG 已二次确认一致） | **1× 与 2.1× ISZ 均为 `GBRG`（非 `RGGB`）** |
+| 黑电平（4 通道，动态） | `[64.0, 63.9375, 64.0, 63.9375]`（ISO 906） | `[64.0, 64.0, 64.0, 64.0]`（ISO 450） | 每帧从 `SENSOR_DYNAMIC_BLACK_LEVEL` 读取 |
+| 白电平 | **`1023`**（10-bit） | **`1023`**（10-bit） | ISO 范围 `100~12800`（`maxAnalog=12800`） |
+| 噪声配置（`NoiseProfile`） | ISO 906: `a=[9.79e-5, 1.65e-4, 7.96e-5]`, `b≈6.9e-7` | ISO 450: `a=[4.86e-5, 9.47e-5, 3.70e-5]`, `b≈6.5e-7` | DNG 与 `burst_meta.json` 逐帧携带 |
+| 镜头阴影表（LSC） | `17×13` + DNG `OpcodeList2`（3,908 B GainMap） | `17×13` + DNG `OpcodeList2`（3,908 B GainMap） | 离线管线需明确是否应用 `OpcodeList2` |
+| HAL 处理关闭验证 | `NR=0, EDGE=0, HOT_PIXEL=0` | `NR=0, EDGE=0, HOT_PIXEL=0` | 曝光漂移 `0.07%`（1×）/ `0.01%`（2.1×），完全锁死 |
 
 ---
 

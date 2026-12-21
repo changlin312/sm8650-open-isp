@@ -111,6 +111,7 @@ public class MainActivity extends Activity {
     private final Object burstLock = new Object();
     private File activeBurstDir;
     private int activeBurstExpected = 0;
+    private int activeBurstDispatched = 0;
     private int activeBurstSaved = 0;
     private int activeBurstFailed = 0;
     private long activeBurstStartWallMs = 0;
@@ -635,6 +636,7 @@ public class MainActivity extends Activity {
                 activeFrameMetas.clear();
                 activeBurstDir = burstDir;
                 activeBurstExpected = frameCount;
+                activeBurstDispatched = 0;
                 activeBurstSaved = 0;
                 activeBurstFailed = 0;
                 activeBurstStartWallMs = System.currentTimeMillis();
@@ -731,7 +733,7 @@ public class MainActivity extends Activity {
             img = pendingImages.remove(ts);
             res = pendingResults.remove(ts);
             outDir = activeBurstDir;
-            idx = activeBurstSaved + activeBurstFailed;
+            idx = activeBurstDispatched++;
         }
         if (img == null || res == null || outDir == null) {
             if (img != null) img.close();
@@ -848,6 +850,7 @@ public class MainActivity extends Activity {
                     for (int v : bl) bla.put(v);
                     summary.put("staticBlackLevel", bla);
                 }
+                activeFrameMetas.sort((a, b) -> Integer.compare(a.optInt("index"), b.optInt("index")));
                 JSONArray framesArr = new JSONArray();
                 for (JSONObject f : activeFrameMetas) framesArr.put(f);
                 summary.put("frames", framesArr);
