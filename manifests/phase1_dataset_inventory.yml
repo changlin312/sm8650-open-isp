@@ -1,0 +1,89 @@
+# Phase 1 dataset metadata inventory (image/DNG blobs live in git-ignored local_data/raw_datasets/)
+captured_date: "2026-12-21"
+device: "Meizu 21 (461QYFDQ2247V / SM8650 / HP3 Cam 0)"
+capture_app: "com.sm8650.rawburst v0.1.1"
+raw_format: "4000x3000 uncompressed 16-bit Bayer DNG (Compression=1, CFA=GBRG, WhiteLevel=1023)"
+
+formal_bursts:
+  - folder: "night_cam0_1.0x_20261221_152055"
+    scene: "night"
+    requested_zoom: 1.0
+    reported_zoom: 1.0
+    scaler_crop: "0 0 4000 3000"
+    frames: "8/8"
+    iso: 1497
+    exposure_ns: 30000000
+    interval_ms: 33.2
+    elapsed_ms: 560
+    exposure_drift_pct: 0.13
+    duplicate_frames: 0
+    clip_pct: 0.010
+    cfa: "GBRG"
+    meta_sha256: "ba2993deb97504becdc9d3d5ac8be3b9efa51bd2e0738c11702d93d4673baf9a"
+
+  - folder: "isz21_cam0_2.1x_20261221_152114"
+    scene: "isz21"
+    requested_zoom: 2.1
+    reported_zoom: 1.05
+    scaler_crop: "0 0 4000 3000"
+    frames: "8/8"
+    iso: 1881
+    exposure_ns: 40000000
+    interval_ms: 40.3
+    elapsed_ms: 565
+    exposure_drift_pct: 0.10
+    duplicate_frames: 0
+    clip_pct: 0.138
+    cfa: "GBRG"
+    meta_sha256: "38832f8e6bffd78fb3463f704423df45223c6d068cfe9be93c3ea6e418f7c47e"
+
+  - folder: "indoor_cam0_1.0x_20261221_152125"
+    scene: "indoor"
+    requested_zoom: 1.0
+    reported_zoom: 1.0
+    scaler_crop: "0 0 4000 3000"
+    frames: "8/8"
+    iso: 1563
+    exposure_ns: 30000000
+    interval_ms: 33.2
+    elapsed_ms: 517
+    exposure_drift_pct: 0.10
+    duplicate_frames: 0
+    clip_pct: 0.012
+    cfa: "GBRG"
+    meta_sha256: "f9af5c459d71302a3a90c45d438fd2e09211272721fae732778d65b431e89e61"
+
+  - folder: "backlit_cam0_1.0x_20261221_152142"
+    scene: "backlit"
+    requested_zoom: 1.0
+    reported_zoom: 1.0
+    scaler_crop: "0 0 4000 3000"
+    frames: "8/8"
+    iso: 1519
+    exposure_ns: 15000000
+    interval_ms: 33.2
+    elapsed_ms: 508
+    exposure_drift_pct: 0.03
+    duplicate_frames: 0
+    clip_pct: 0.000
+    cfa: "GBRG"
+    meta_sha256: "89160462bd2d9c78667f2c0e19ee543afca7f3722820993df5badd133da71c05"
+
+agc_reference:
+  source: "/sdcard/DCIM/Camera/ (read-only pull)"
+  local_dir: "local_data/raw_datasets/agc_reference"
+  files:
+    - name: "AGC_20261221_152158177.RAW-01.COVER.jpg"
+      bytes: 4940071
+      dims: "4000x3000"
+    - name: "AGC_20261221_152158177.RAW-02.ORIGINAL.dng"
+      bytes: 18218538
+      dims: "4000x3000"
+      notes: "merged lossless-JPEG DNG (Compression=7, CFA=RGGB, BL=0, WL=15345)"
+    - name: "AGC_20261221_152206320.RAW-01.COVER.jpg"
+      bytes: 6029253
+      dims: "4000x3000"
+    - name: "AGC_20261221_152206320.RAW-02.ORIGINAL.dng"
+      bytes: 21227578
+      dims: "4000x3000"
+      notes: "merged lossless-JPEG DNG (Compression=7, CFA=RGGB, BL=0, WL=15345)"
