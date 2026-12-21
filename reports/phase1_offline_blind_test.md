@@ -5,7 +5,7 @@
 - **配置**：[`research/configs/phase1_default.yaml`](../research/configs/phase1_default.yaml)
 - **数据集清单**：[`manifests/phase1_dataset_inventory.yml`](../manifests/phase1_dataset_inventory.yml)（4 组 × 8 帧 = 32 帧未加工 16-bit `GBRG` DNG + 2 组 AGC 9.6 对照）
 - **运行设备**：本机 CPU PyTorch `2.12.1+cpu`（`PMRID` 仅 ~4 MB，`DemosaicNet` 仅 ~2 MB，全尺寸 12MP 离线可复现）
-- **状态**：**待你目视拍板主力路线**（报告内附全部量化指标与 200% 最近邻拼图）
+- **状态**：**已完成目视拍板（见 [ADR 0002](../docs/adr/0002-phase1-blind-test-and-eld-calibration.md)）：保留 `HDR+ Phys` 与 `HDR+ DemosaicNet` 为自然细节基线，舍弃通用 `PMRID` 权重，转向 HP3 ELD 物理噪声标定 + RTX 3060 轻量微调**
 
 > 注：`rawpy 0.28.0` 枚举不含 `RCD`，中性参考显影自动回退为 **`DCB`**（同白平衡、无自动提亮、16-bit 线性转 sRGB）。图中 Panel 1 标签写为 `RCD` 为显示文案笔误，实际算法为 `DCB`。
 
@@ -50,21 +50,23 @@
 
 ---
 
-## 3. 初步目视验收结论（供拍板）
+## 3. 正式目视验收结论（2026-12-21 已拍板）
 
 1. **色彩相位与拼接质量**：**零偏绿/偏品、零分块接缝**——`GBRG` → `RGGB`（`PMRID` 垂直翻转）和 `GBRG` → `GRBG`（`DemosaicNet` 180° 翻转）与 HP3 实拍 DNG 完全对齐。
-2. **`2. HDR+ Phys`**：纯物理多帧稳定压噪 **`+2.7 ~ +3.4 dB`**（`N_eff ≈ 6.3–6.6 / 8`），完全保留真实微粒与锐利边缘，证明 Stage 1 多帧物理合并链路非常健康。
-3. **`3. HDR+ PMRID (α=1.0)` vs `4. HDR+ PMRID (亮度自适应 α)`**：
-   - `PMRID` 的暗部纯净度提升巨大（`+8 ~ +17 dB`），完全没有彩噪块或拉链伪影；
-   - **`α=1.0`** 在 `backlit` 等极暗平滑区域略微偏软（轻微损失最细颗粒感）；
-   - **`亮度自适应 α`（暗部 `0.85` → 亮部 `0.20`）** 观感最佳：既消除了暗部噪点，又完整保留了键盘纹理、灰尘微粒和字边锐度，**零“塑料感”**。
-4. **`5. HDR+ DemosaicNet`**：字符边缘非常干净、几乎无伪色，但由于开源权重 `bayer.pth` 是纯无噪解拜耳模型（不带降噪），无法单独替代 `PMRID`。
-5. **推荐路线**：**主推「路线 A：`HDR+ 频域维纳融合`（Adreno 750 GPU） + `PMRID W8A16`（Hexagon HTP v75 NPU） + 亮度自适应残差混合 `α`」**，输出 **16-bit Bayer DNG**（保留 Lightroom / Darktable 最大后期空间，NPU 权重仅 4 MB，速度极快）。
+2. **`HDR+ Phys` 与 `HDR+ DemosaicNet` 胜出（自然真实细节）**：
+   - `2. HDR+ Phys` 纯物理压噪 **`+2.7 ~ +3.4 dB`**（`N_eff ≈ 6.3–6.6 / 8`），完全保留真实微粒与锐利边缘；
+   - `5. HDR+ DemosaicNet` 边缘利落、伪色少且无涂抹，与 `HDR+ Phys` 色彩接近。
+3. **通用预训练 `PMRID` 判定为过度涂抹（舍弃现成权重）**：
+   - 用户目视确认两个 `PMRID` 模式（`α=1.0` 与 `adapt α`）均抹去了过多细微细节；根本原因系 MegEngine 官方 `KSigma` 标定与魅族 21 三星 HP3 噪声分布及融合后残差噪声失配。
+4. **最终决策（[ADR 0002](../docs/adr/0002-phase1-blind-test-and-eld-calibration.md)）**：
+   - 保留 `HDR+ Phys` 与 `HDR+ DemosaicNet` 作为自然细节基线；
+   - 转向 **HP3 专属 ELD 物理噪声标定**（`DARK SWEEP` + `PTC SWEEP`），使用本机 **RTX 3060 Laptop 6GB** 基于保真型 `L1 + MultiScaleGradientL1` 损失轻量微调 `PMRID`，完成后重跑同套 4 场景 200% 盲测再决定是否部署 NPU 降噪。
 
 ---
 
-## 4. 下一步（Phase 1 收口 → Phase 2 启动）
+## 4. 下一步（HP3 ELD 标定与 RTX 3060 轻量微调）
 
-1. 若你目视 200% 拼图认可 **路线 A（HDR+ + PMRID 自适应 `α`）**，我们还可以补拍一组极暗光/室外高细节场景做二次复核（可选）；
-2. 正式冻结 [`docs/data-contract.md`](../docs/data-contract.md) 并新增 ADR 0002 记录模型选型；
-3. 进入 **Phase 2（M3）**：将 `PMRID` 导出 ONNX → 用本机 **QAIRT `2.53.0`** 量化为 **`W8A16`**（严格避开 INT8！）编译为 SM8650 `HTP v75` `.bin` → 对比 PC FP32 PSNR → 编写端侧 C++/NDK 独立 CLI 引擎 `raw_pipe_cli`！
+1. 安装隔离 CUDA PyTorch（`sm8650-research` + NJU `cu124` 镜像）；
+2. 升级 `SM8650 RawBurst v0.2.0` 增加一键 `DARK SWEEP` 与 `PTC SWEEP`；
+3. 采集暗场 + 平场标定序列及 8–12 组日光 `ISO 100` 干净底片；
+4. 拟合 HP3 ELD 参数 → RTX 3060 微调 `PMRID_HP3_ELD` → 同套 4 场景 200% 复测拍板。
