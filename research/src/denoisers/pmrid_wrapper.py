@@ -45,17 +45,28 @@ class KSigma:
 
 
 class PMRIDDenoiser:
-    def __init__(self, repo_dir: Path, device: torch.device | None = None, inp_scale: float = 256.0):
+    def __init__(
+        self,
+        repo_dir: Path,
+        device: torch.device | None = None,
+        inp_scale: float = 256.0,
+        ckpt_path: Path | None = None,
+        eld_profile_path: Path | None = None,
+    ):
         # Support either PMRID-Pytorch or PMRID-MegEngine checkout layout
         meg_dir = repo_dir.parent / "PMRID-MegEngine"
         if (meg_dir / "models" / "net_torch.py").exists() and (meg_dir / "models" / "torch_pretrained.ckp").exists():
             net_py = meg_dir / "models" / "net_torch.py"
-            ckpt_path = meg_dir / "models" / "torch_pretrained.ckp"
+            default_ckpt = meg_dir / "models" / "torch_pretrained.ckp"
         elif (repo_dir / "models" / "net_torch.py").exists() and (repo_dir / "models" / "torch_pretrained.ckp").exists():
             net_py = repo_dir / "models" / "net_torch.py"
-            ckpt_path = repo_dir / "models" / "torch_pretrained.ckp"
+            default_ckpt = repo_dir / "models" / "torch_pretrained.ckp"
         else:
             raise FileNotFoundError(f"PMRID net_torch.py / torch_pretrained.ckp not found near {repo_dir}")
+
+        chosen_ckpt = ckpt_path if ckpt_path is not None else default_ckpt
+        if not chosen_ckpt.exists():
+            raise FileNotFoundError(f"PMRID checkpoint not found: {chosen_ckpt}")
 
         spec = importlib.util.spec_from_file_location("pmrid_net_torch", str(net_py))
         assert spec and spec.loader
@@ -64,7 +75,7 @@ class PMRIDDenoiser:
 
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.net = mod.Network().to(self.device)
-        state = torch.load(str(ckpt_path), map_location="cpu")
+        state = torch.load(str(chosen_ckpt), map_location="cpu")
         if isinstance(state, dict) and "state_dict" in state:
             state = state["state_dict"]
         # Convert numpy arrays to torch tensors if pickled from MegEngine/NumPy
@@ -80,11 +91,22 @@ class PMRIDDenoiser:
         self.net.eval()
 
         self.ksigma = KSigma()
+        self.eld_synth = None
+        if eld_profile_path is not None:
+            from eld.noise_synth import HP3ELDNoiseSynthesizer
+            self.eld_synth = HP3ELDNoiseSynthesizer.from_json(eld_profile_path)
         self.inp_scale = inp_scale
-        self.ckpt_path = ckpt_path
+        self.ckpt_path = chosen_ckpt
 
     @torch.no_grad()
-    def denoise_bayer_tile(self, bayer_tile: np.ndarray, iso_eff: float, cfa: str = "GBRG") -> np.ndarray:
+    def denoise_bayer_tile(
+        self,
+        bayer_tile: np.ndarray,
+        iso_eff: float,
+        cfa: str = "GBRG",
+        raw_iso: float | None = None,
+        n_eff: float = 1.0,
+    ) -> np.ndarray:
         """Denoise an even-sized (H, W) linear [0, 1] Bayer tile -> same shape & CFA."""
         # Convert to RGGB phase cleanly (zero border loss)
         if cfa == "GBRG":
@@ -112,10 +134,19 @@ class PMRIDDenoiser:
         if pad_h or pad_w:
             rggb = np.pad(rggb, ((0, pad_h), (0, pad_w), (0, 0)), mode="reflect")
 
-        inp_k = self.ksigma(rggb, iso_eff, inverse=False) * self.inp_scale
-        t_in = torch.from_numpy(inp_k.transpose(2, 0, 1)[None].astype(np.float32)).to(self.device)
-        t_out = self.net(t_in)[0].cpu().numpy().transpose(1, 2, 0) / self.inp_scale
-        out_rggb = self.ksigma(t_out, iso_eff, inverse=True)
+        if self.eld_synth is not None:
+            iso_arg = float(raw_iso) if raw_iso is not None else float(iso_eff)
+            t_rggb = torch.from_numpy(rggb.transpose(2, 0, 1)[None].astype(np.float32)).to(self.device)
+            t_in = self.eld_synth.ksigma_transform(t_rggb, iso=iso_arg, n_eff=n_eff, inverse=False) * self.inp_scale
+            t_pred = self.net(t_in) / self.inp_scale
+            t_out_lin = self.eld_synth.ksigma_transform(t_pred, iso=iso_arg, n_eff=n_eff, inverse=True)
+            out_rggb = t_out_lin[0].cpu().numpy().transpose(1, 2, 0)
+        else:
+            inp_k = self.ksigma(rggb, iso_eff, inverse=False) * self.inp_scale
+            t_in = torch.from_numpy(inp_k.transpose(2, 0, 1)[None].astype(np.float32)).to(self.device)
+            t_out = self.net(t_in)[0].cpu().numpy().transpose(1, 2, 0) / self.inp_scale
+            out_rggb = self.ksigma(t_out, iso_eff, inverse=True)
+
         out_rggb = out_rggb[:h2, :w2]
         out_rggb = np.clip(out_rggb, 0.0, 1.0)
 
