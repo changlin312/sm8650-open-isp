@@ -145,60 +145,78 @@ __kernel void align_pyramid_level(
     dx_buf[tid] = best_dx;
 }
 
-// 32-point in-place radix-2 DIT FFT on a row or column inside __local float2 buf[32][33].
-// Uses exact twiddle factors (no fast-math assumptions).
-inline void fft32_inplace(float2* x, int inverse) {
-    // Bit-reversal permutation for N=32 (5 bits)
-    const uchar bitrev[32] = {
-         0, 16,  8, 24,  4, 20, 12, 28,
-         2, 18, 10, 26,  6, 22, 14, 30,
-         1, 17,  9, 25,  5, 21, 13, 29,
-         3, 19, 11, 27,  7, 23, 15, 31
-    };
-    float2 tmp[32];
-    for (int i = 0; i < 32; ++i) tmp[i] = x[bitrev[i]];
-    for (int i = 0; i < 32; ++i) x[i] = tmp[i];
+inline int bitrev5(int i) {
+    return ((i & 1) << 4) | ((i & 2) << 2) | (i & 4) | ((i & 8) >> 2) | ((i & 16) >> 4);
+}
 
+// Pure __local in-place 32x32 2D radix-2 DIT FFT.
+// Zero private float2[32] arrays and zero pointer passing (avoids Adreno OpenCL LLVM miscompile).
+inline void fft2d_32x32(__local float2 smem[32][33], int tid, int inverse) {
     const float sign = inverse ? 1.0f : -1.0f;
-    const float kTwoPi = 6.28318530717958647692f;
+    const float kTwoPiOver32 = 0.19634954084936207740f;
+
+    // --- Row FFT (thread tid owns row tid) ---
+    for (int i = 0; i < 32; ++i) {
+        int j = bitrev5(i);
+        if (i < j) {
+            float2 t = smem[tid][i];
+            smem[tid][i] = smem[tid][j];
+            smem[tid][j] = t;
+        }
+    }
     for (int len = 2; len <= 32; len <<= 1) {
         int half_len = len >> 1;
-        float ang = sign * kTwoPi / (float)len;
-        float wlen_r = cos(ang);
-        float wlen_i = sin(ang);
+        int step = 32 / len;
         for (int i = 0; i < 32; i += len) {
-            float wr = 1.0f;
-            float wi = 0.0f;
             for (int j = 0; j < half_len; ++j) {
-                float2 u = x[i + j];
-                float2 v = x[i + j + half_len];
+                float ang = sign * kTwoPiOver32 * (float)(j * step);
+                float wr = cos(ang);
+                float wi = sin(ang);
+                float2 u = smem[tid][i + j];
+                float2 v = smem[tid][i + j + half_len];
                 float tr = v.x * wr - v.y * wi;
                 float ti = v.x * wi + v.y * wr;
-                x[i + j] = (float2)(u.x + tr, u.y + ti);
-                x[i + j + half_len] = (float2)(u.x - tr, u.y - ti);
-                float nwr = wr * wlen_r - wi * wlen_i;
-                wi = wr * wlen_i + wi * wlen_r;
-                wr = nwr;
+                smem[tid][i + j] = (float2)(u.x + tr, u.y + ti);
+                smem[tid][i + j + half_len] = (float2)(u.x - tr, u.y - ti);
             }
         }
     }
     if (inverse) {
         const float inv_n = 1.0f / 32.0f;
-        for (int i = 0; i < 32; ++i) x[i] *= inv_n;
+        for (int x = 0; x < 32; ++x) smem[tid][x] *= inv_n;
     }
-}
-
-inline void fft2d_32x32(__local float2 smem[32][33], int tid, int inverse) {
-    float2 line[32];
-    // Row FFT
-    for (int x = 0; x < 32; ++x) line[x] = smem[tid][x];
-    fft32_inplace(line, inverse);
-    for (int x = 0; x < 32; ++x) smem[tid][x] = line[x];
     barrier(CLK_LOCAL_MEM_FENCE);
-    // Col FFT
-    for (int y = 0; y < 32; ++y) line[y] = smem[y][tid];
-    fft32_inplace(line, inverse);
-    for (int y = 0; y < 32; ++y) smem[y][tid] = line[y];
+
+    // --- Col FFT (thread tid owns col tid) ---
+    for (int i = 0; i < 32; ++i) {
+        int j = bitrev5(i);
+        if (i < j) {
+            float2 t = smem[i][tid];
+            smem[i][tid] = smem[j][tid];
+            smem[j][tid] = t;
+        }
+    }
+    for (int len = 2; len <= 32; len <<= 1) {
+        int half_len = len >> 1;
+        int step = 32 / len;
+        for (int i = 0; i < 32; i += len) {
+            for (int j = 0; j < half_len; ++j) {
+                float ang = sign * kTwoPiOver32 * (float)(j * step);
+                float wr = cos(ang);
+                float wi = sin(ang);
+                float2 u = smem[i + j][tid];
+                float2 v = smem[i + j + half_len][tid];
+                float tr = v.x * wr - v.y * wi;
+                float ti = v.x * wi + v.y * wr;
+                smem[i + j][tid] = (float2)(u.x + tr, u.y + ti);
+                smem[i + j + half_len][tid] = (float2)(u.x - tr, u.y - ti);
+            }
+        }
+    }
+    if (inverse) {
+        const float inv_n = 1.0f / 32.0f;
+        for (int y = 0; y < 32; ++y) smem[y][tid] *= inv_n;
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
 }
 

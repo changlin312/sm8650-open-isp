@@ -142,10 +142,13 @@ $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($LogFile, ($DeviceLog -replace "`r`n", "`n"), $Utf8NoBom)
 Write-Host $DeviceLog
 
-# Pull outputs for parity check
+# Pull outputs for parity check (adb writes transfer stats to stderr)
+$PrevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 foreach ($f in @("tile_out_ion.raw", "tile_out_raw.raw", "stage2_full_ai.dng", "e2e_merged.dng", "e2e_adapt.dng")) {
-  adb pull "$RemoteDir/out/$f" (Join-Path $OutDir $f) 2>&1 | Out-Null
+  & adb pull "$RemoteDir/out/$f" (Join-Path $OutDir $f) 2>&1 | Out-Host
 }
+$ErrorActionPreference = $PrevEap
 
 # Python parity check
 & $PythonExe -c "
@@ -160,10 +163,16 @@ def psnr(a, b):
     mse = float(np.mean((a - b) ** 2))
     return 99.99 if mse <= 1e-12 else 10.0 * math.log10(1.0 / mse)
 
-# Tile ION vs RAW parity
+# Tile ION vs RAW parity (+ Phase 2B qnn-net-run)
 ti = np.fromfile(out / 'tile_out_ion.raw', dtype=np.uint16)
 tr = np.fromfile(out / 'tile_out_raw.raw', dtype=np.uint16)
 print(f'[PARITY] Tile ION vs RAW: max_abs_lsb={int(np.max(np.abs(ti.astype(int)-tr.astype(int))))}')
+p2b = Path(r'$RepoRoot\local_data\outputs\qnn_device_verify\shell\Result_0\output_rggb.raw')
+if p2b.exists():
+    ref_k = np.fromfile(p2b, dtype=np.float32)
+    ti_k = (ti.astype(np.float32) - 20.0) * 0.05812365189194679
+    dk = np.abs(ti_k - ref_k)
+    print(f'[PARITY] Tile C++ ION vs Phase2B qnn-net-run: max_diff_k={float(dk.max()):.6f} mean_diff_k={float(dk.mean()):.6f}')
 
 # Stage-2 12MP vs PC
 s2, _ = load_dng_frame(out / 'stage2_full_ai.dng')

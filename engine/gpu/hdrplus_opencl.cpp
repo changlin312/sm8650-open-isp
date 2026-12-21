@@ -292,10 +292,14 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
 
     // Helper for tracked CL buffers
     std::vector<cl_mem> allocs;
-    auto mk_buf = [&](cl_mem_flags flags, size_t bytes, void* host = nullptr) -> cl_mem {
+    auto mk_buf = [&](cl_mem_flags flags, size_t bytes, void* host = nullptr, const char* tag = "buf") -> cl_mem {
         cl_int rc = CL_SUCCESS;
         cl_mem m = cl_.clCreateBuffer(ctx_, flags, bytes, host, &rc);
-        if (rc == CL_SUCCESS && m) allocs.push_back(m);
+        if (rc != CL_SUCCESS || !m) {
+            std::fprintf(stderr, "[OCL-ERR] clCreateBuffer(%s, %zu bytes) rc=%d\n", tag, bytes, rc);
+        } else {
+            allocs.push_back(m);
+        }
         return m;
     };
     auto cleanup = [&]() {
@@ -308,15 +312,15 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
     const size_t frame4_bytes = 4 * plane * sizeof(float);
 
     auto t_up0 = Clock::now();
-    cl_mem d_bayer_in = mk_buf(CL_MEM_READ_WRITE, bayer_bytes);
-    cl_mem d_ref_4ch = mk_buf(CL_MEM_READ_WRITE, frame4_bytes);
-    cl_mem d_alt_stack = mk_buf(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * frame4_bytes);
-    cl_mem d_acc = mk_buf(CL_MEM_READ_WRITE, frame4_bytes);
-    cl_mem d_wsum = mk_buf(CL_MEM_READ_WRITE, plane * sizeof(float));
-    cl_mem d_win = mk_buf(CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, win2d.size() * sizeof(float), win2d.data());
-    cl_mem d_tile_neff = mk_buf(CL_MEM_WRITE_ONLY, static_cast<size_t>(ny) * nx * sizeof(float));
-    cl_mem d_shifts_dy = mk_buf(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(int));
-    cl_mem d_shifts_dx = mk_buf(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(int));
+    cl_mem d_bayer_in = mk_buf(CL_MEM_READ_WRITE, bayer_bytes, nullptr, "bayer_in");
+    cl_mem d_ref_4ch = mk_buf(CL_MEM_READ_WRITE, frame4_bytes, nullptr, "ref_4ch");
+    cl_mem d_alt_stack = mk_buf(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * frame4_bytes, nullptr, "alt_stack");
+    cl_mem d_acc = mk_buf(CL_MEM_READ_WRITE, frame4_bytes, nullptr, "acc");
+    cl_mem d_wsum = mk_buf(CL_MEM_READ_WRITE, plane * sizeof(float), nullptr, "wsum");
+    cl_mem d_win = mk_buf(CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, win2d.size() * sizeof(float), win2d.data(), "win");
+    cl_mem d_tile_neff = mk_buf(CL_MEM_WRITE_ONLY, static_cast<size_t>(ny) * nx * sizeof(float), nullptr, "tile_neff");
+    cl_mem d_shifts_dy = mk_buf(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(int), nullptr, "shifts_dy");
+    cl_mem d_shifts_dx = mk_buf(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(int), nullptr, "shifts_dx");
 
     std::vector<cl_mem> ref_pyr(cfg.pyramid_levels, nullptr);
     std::vector<cl_mem> alt_pyr(cfg.pyramid_levels, nullptr);
