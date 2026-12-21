@@ -35,6 +35,11 @@ local_data/*
 *.exe
 *.apk
 *.aab
+*.ap_
+*.dex
+*.class
+*.keystore
+*.jks
 
 # Archives & SDK bundles
 *.zip

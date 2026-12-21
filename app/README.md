@@ -1,5 +1,6 @@
 # app/
 
-Phase 3 移动端拍照外壳占位目录。
+移动端应用目录。
 
-计划在 Phase 2 `raw_pipe_cli` 验收通过后，将 `libmyrawpipe.so` 接入极简独立包名 Camera2 RAW 连拍采集 App（或裁剪版 `PhotonCamera`），暴露实用参数（连拍帧数、Sabre 超分开关、残差混合 `α`、纯光学轻锐化开关）。
+- [`raw_burst_capture/`](raw_burst_capture/)：Phase 1 极简独立包名（`com.sm8650.rawburst`）零处理 Camera2 多帧 RAW 连拍采集工具，用于采集 Phase 1 离线盲测所需的纯净 DNG 序列。
+- Phase 3 正式拍照外壳将在 Phase 2 `raw_pipe_cli` 验收通过后接入 `libmyrawpipe.so`。
