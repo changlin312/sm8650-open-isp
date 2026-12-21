@@ -1,0 +1,17 @@
+name: sm8650-research
+channels:
+  - defaults
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu124
+      - torch
+      - torchvision
+      - numpy<2
+      - scipy
+      - opencv-python
+      - rawpy
+      - tifffile
+      - pillow
+      - pyyaml

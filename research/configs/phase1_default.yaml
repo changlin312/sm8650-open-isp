@@ -1,0 +1,59 @@
+# Phase 1 PC Offline Blind-Test Configuration
+paths:
+  raw_datasets_dir: "local_data/raw_datasets"
+  agc_reference_dir: "local_data/raw_datasets/agc_reference"
+  checkpoints_dir: "local_data/checkpoints"
+  output_dir: "local_data/outputs/phase1_blind_test"
+  crops_dir: "reports/phase1_crops"
+
+scenes:
+  - name: "night"
+    folder: "night_cam0_1.0x_20261221_152055"
+    label: "Night 1.0x (ISO 1497, 1/33s)"
+    agc_pair: "AGC_20261221_152158177"
+  - name: "isz21"
+    folder: "isz21_cam0_2.1x_20261221_152114"
+    label: "ISZ 2.1x (ISO 1881, 1/25s)"
+    agc_pair: "AGC_20261221_152206320"
+  - name: "indoor"
+    folder: "indoor_cam0_1.0x_20261221_152125"
+    label: "Indoor 1.0x (ISO 1563, 1/33s)"
+    agc_pair: null
+  - name: "backlit"
+    folder: "backlit_cam0_1.0x_20261221_152142"
+    label: "Backlit 1.0x EV-1 (ISO 1519, 1/67s)"
+    agc_pair: null
+
+hdrplus:
+  tile_size_4ch: 32          # 64x64 full-res Bayer pixels
+  tile_stride_4ch: 16        # 50% overlap with raised-cosine window
+  pyramid_levels: 4
+  search_radius: 4           # coarse-to-fine per level
+  wiener_c: 8.0              # HDR+ temporal merge tuning factor (higher = stronger merge)
+  use_cuda: true
+
+tiling:
+  full_tile_size: 512        # even-aligned full-res Bayer tile (256 in 4ch half-res)
+  full_overlap: 32           # feather overlap (16 in 4ch half-res)
+
+blending:
+  adaptive_alpha_shadow: 0.85
+  adaptive_alpha_highlight: 0.20
+  adaptive_luma_low: 0.04
+  adaptive_luma_high: 0.35
+
+denoisers:
+  pmrid:
+    enabled: true
+    repo_dir: "local_data/checkpoints/repos/PMRID-Pytorch"
+    # Multiply post-merge sigma by this factor after 1/sqrt(N_eff) scaling (tune if over/under-denoised)
+    noise_scale_mult: 1.0
+  demosaicnet:
+    enabled: true
+    repo_dir: "local_data/checkpoints/repos/demosaicnet"
+    noise_scale_mult: 1.0
+
+crops:
+  patch_size: 256            # extracted at full-res, upscaled 2x -> 512x512 in grid (200% zoom)
+  display_scale: 2
+  jpeg_quality: 88

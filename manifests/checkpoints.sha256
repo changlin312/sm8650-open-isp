@@ -5,3 +5,6 @@
 # Asset: nafnet_denoise-qnn_dlc-w8a16.zip (107685202 bytes, QAIRT 2.51.0.260929181845, RUNTIME_QNN_DLC, PRECISION_W8A16, [1,256,256,3] UINT16 NHWC)
 # URL: https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/nafnet_denoise/releases/v0.70.0/nafnet_denoise-qnn_dlc-w8a16.zip
 33f9cd1ea5e61410f923c289c1c6050dd39c82f6f4d2a9cbbc205ff0ce6f492f  nafnet_denoise-qnn_dlc-w8a16.zip
+# Phase 1 Blind-Test Candidate Weights (cloned under local_data/checkpoints/repos/)
+# Source: https://github.com/MegEngine/PMRID (commit 8ebb9e8e96559881dee957f34243933c5beb77dd) -> models/torch_pretrained.ckp
+# Source: https://github.com/mgharbi/demosaicnet (commit 959e9d1630976b421d5af5e35b2e2a01f5630e5c) -> demosaicnet/data/bayer.pth
