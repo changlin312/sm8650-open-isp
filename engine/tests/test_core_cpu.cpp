@@ -1,0 +1,141 @@
+#include "../core/bayer_tiler.h"
+#include "../core/dng_io.h"
+#include "../core/hp3_ksigma.h"
+#include "../gpu/hdrplus_opencl.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+int main(int argc, char** argv) {
+    const std::string repo_root = (argc > 1) ? argv[1] : ".";
+    std::string err;
+
+    // 1. Test HP3 profile JSON loading & KSigma affine parity
+    sm8650::HP3NoiseProfile prof;
+    const std::string prof_path = repo_root + "/manifests/hp3_eld_noise_profile_1.0x.json";
+    if (!sm8650::load_hp3_profile_json(prof_path, prof, &err)) {
+        std::fprintf(stderr, "[FAIL] load_hp3_profile_json: %s\n", err.c_str());
+        return 1;
+    }
+    const sm8650::KSigmaAffine ks = sm8650::compute_ksigma_affine(prof, 1497.0, 6.51);
+    std::printf("[TEST 1] KSigma(ISO=1497, Neff=6.51): cvt_k=%.8f cvt_b=%.8f fwd=(%.6f,%.6f) inv=(%.8f,%.8f)\n",
+                ks.cvt_k, ks.cvt_b, ks.fwd_mul, ks.fwd_add, ks.inv_mul, ks.inv_add);
+
+    // 1b. Round-trip forward -> inverse KSigma error
+    float max_rt = 0.0f;
+    for (int i = 0; i <= 1000; ++i) {
+        float x = i / 1000.0f;
+        float k = x * ks.fwd_mul + ks.fwd_add;
+        float y = k * ks.inv_mul + ks.inv_add;
+        max_rt = std::max(max_rt, std::fabs(x - y));
+    }
+    std::printf("[TEST 1b] KSigma float32 round-trip max_err=%.3e\n", max_rt);
+    if (max_rt > 1e-5f) return 2;
+
+    // 2. Test TileGrid count on 4000x3000
+    auto grid = sm8650::build_bayer_tile_grid(3000, 4000, 512, 32);
+    std::printf("[TEST 2] TileGrid(3000x4000, 512, 32): padded=%dx%d tiles=%zu\n",
+                grid.padded_h, grid.padded_w, grid.tiles.size());
+    if (grid.tiles.size() != 63) {
+        std::fprintf(stderr, "[FAIL] Expected 63 tiles, got %zu\n", grid.tiles.size());
+        return 3;
+    }
+
+    // 3. Test 32x32 2D FFT round-trip
+    std::vector<float> re(1024), im(1024, 0.0f), re_orig(1024);
+    for (int i = 0; i < 1024; ++i) {
+        re[i] = std::sin(i * 0.13f) * 0.5f + std::cos(i * 0.07f) * 0.3f;
+        re_orig[i] = re[i];
+    }
+    sm8650::HdrPlusMerger::cpu_fft2d_32x32(re.data(), im.data(), false);
+    sm8650::HdrPlusMerger::cpu_fft2d_32x32(re.data(), im.data(), true);
+    float max_fft_err = 0.0f;
+    for (int i = 0; i < 1024; ++i) {
+        max_fft_err = std::max(max_fft_err, std::fabs(re[i] - re_orig[i]));
+        max_fft_err = std::max(max_fft_err, std::fabs(im[i]));
+    }
+    std::printf("[TEST 3] 32x32 2D FFT round-trip max_err=%.3e\n", max_fft_err);
+    if (max_fft_err > 1e-5f) return 4;
+
+    // 4. Optional real DNG round-trip & night tile u16 pack check
+    const std::string dng_path = repo_root + "/local_data/outputs/phase1_blind_test/night/02_hdrplus_physical.dng";
+    sm8650::RawImage img;
+    if (sm8650::load_dng_frame(dng_path, img, 1497, &err)) {
+        std::printf("[TEST 4] Loaded %dx%d %s (wl=%.1f bl=%.2f)\n",
+                    img.width, img.height, img.meta.cfa.c_str(), img.meta.white_level, img.meta.black_level[0]);
+        const std::string out_dng = repo_root + "/local_data/outputs/test_dng_roundtrip.dng";
+        if (!sm8650::write_bayer_dng_like(dng_path, img.bayer.data(), img.width, img.height, out_dng, &err)) {
+            std::fprintf(stderr, "[FAIL] write_bayer_dng_like: %s\n", err.c_str());
+            return 5;
+        }
+        sm8650::RawImage img2;
+        if (!sm8650::load_dng_frame(out_dng, img2, 1497, &err)) {
+            std::fprintf(stderr, "[FAIL] reload roundtrip DNG: %s\n", err.c_str());
+            return 6;
+        }
+        float max_dng_diff = 0.0f;
+        for (size_t i = 0; i < img.bayer.size(); ++i) {
+            max_dng_diff = std::max(max_dng_diff, std::fabs(img.bayer[i] - img2.bayer[i]));
+        }
+        std::printf("[TEST 4b] DNG round-trip max_abs_diff=%.6e (1/65535=%.6e)\n",
+                    max_dng_diff, 1.0f / 65535.0f);
+        if (max_dng_diff > 1.01f / 65535.0f) return 7;
+    } else {
+        std::printf("[SKIP 4] DNG not found: %s\n", dng_path.c_str());
+    }
+
+    // 5. Small synthetic HDR+ CPU merge test (2 frames of 128x128)
+    std::vector<sm8650::RawImage> syn(2);
+    for (int f = 0; f < 2; ++f) {
+        syn[f].width = 128;
+        syn[f].height = 128;
+        syn[f].meta.cfa = "GBRG";
+        syn[f].bayer.resize(128 * 128);
+        for (int i = 0; i < 128 * 128; ++i) {
+            float base = 0.25f + 0.1f * std::sin(i * 0.05f);
+            float n = ((i * (f + 3) * 17) % 100 - 50) * 0.0001f;
+            syn[f].bayer[i] = std::min(1.0f, std::max(0.0f, base + n));
+        }
+    }
+    std::vector<float> mrg;
+    float neff = 0.0f;
+    sm8650::MergeTimings mt;
+    sm8650::HdrPlusConfig hcfg;
+    if (!sm8650::HdrPlusMerger::merge_cpu(syn, hcfg, mrg, neff, mt, &err)) {
+        std::fprintf(stderr, "[FAIL] merge_cpu: %s\n", err.c_str());
+        return 8;
+    }
+    std::printf("[TEST 5] CPU HDR+ 2x(128x128) merge ok: n_eff=%.3f total_ms=%.2f\n", neff, mt.total_ms);
+
+    // 6. Test residual_blend_bayer
+    std::vector<float> bl(128 * 128);
+    sm8650::residual_blend_bayer(syn[0].bayer.data(), mrg.data(), 128, 128, 0.85f, 0.15f, 0.04f, 0.35f, bl.data());
+    std::printf("[TEST 6] residual_blend_bayer ok: sample[0]=%.6f\n", bl[0]);
+
+    // 7. Test pack_tile_to_nchw_u16 against saved night u16 input if present
+    const std::string night_f32 = repo_root + "/local_data/qnn_calib/pmrid_eld_v1/test/test_night.raw";
+    const std::string night_u16 = repo_root + "/local_data/outputs/pmrid_input_night_u16.raw";
+    std::vector<uint8_t> nf_bytes, nu_bytes;
+    if (sm8650::read_file_bytes(night_f32, nf_bytes) && sm8650::read_file_bytes(night_u16, nu_bytes)) {
+        const float* nf = reinterpret_cast<const float*>(nf_bytes.data());
+        const uint16_t* nu = reinterpret_cast<const uint16_t*>(nu_bytes.data());
+        // Quantize parity check using exact context binary scale/offset
+        const double scale = 0.05798729136586189;
+        const double offset = -16.0;
+        int max_lsb = 0;
+        for (size_t i = 0; i < 4 * 256 * 256; ++i) {
+            double q = std::nearbyint(static_cast<double>(nf[i]) / scale - offset);
+            q = std::min(65535.0, std::max(0.0, q));
+            int d = std::abs(static_cast<int>(q) - static_cast<int>(nu[i]));
+            if (d > max_lsb) max_lsb = d;
+        }
+        std::printf("[TEST 7] uFxp_16 quantize parity vs pmrid_input_night_u16.raw: max_lsb=%d\n", max_lsb);
+        if (max_lsb > 1) return 9;
+    }
+
+    std::printf("\n[ALL HOST CORE TESTS PASSED]\n");
+    return 0;
+}
