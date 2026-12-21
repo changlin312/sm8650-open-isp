@@ -24,6 +24,11 @@ powershell -ExecutionPolicy Bypass -File app\raw_burst_capture\build_and_install
 ```
 所有构建产物（`.apk` / `.dex` / `.class` / `debug.keystore`）均位于已被 `.gitignore` 忽略的 `local_data/outputs/raw_burst_build/`。
 
+## `v0.2.0` 一键 ELD 噪声标定模式
+- **`DARK SWEEP`**：遮严镜头（全黑）一键连拍 7 档 ISO（`100, 400, 800, 1600, 3200, 6400, 12800`）× 8 帧（固定 `1/30s`），用于标定黑电平 FPN、行条纹噪声 $\sigma_{\text{row}}$、读出噪声 $\sigma_r$ 与 Tukey-Lambda 分布。
+- **`PTC SWEEP`**：对准均匀白墙/屏幕（失焦）一键连拍 6 档 ISO（`100, 400, 800, 1600, 3200, 6400`）× 4 帧（自动按 `baseEV/ISO` 缩放快门防过曝），用于光子转移曲线拟合系统增益 $K(\text{ISO})$。
+- 场景标签新增 `gt100`：用于拍摄日光/高照度 `ISO 100` 干净多帧底片供 RTX 3060 轻量微调。
+
 ## 命令行自动触发示例（用于联调验证）
 ```powershell
 adb shell am start -n com.sm8650.rawburst/.MainActivity --es auto_capture true --ef zoom 2.1 --ei frames 4 --es scene smoke

@@ -70,7 +70,34 @@ public class MainActivity extends Activity {
     private static final float[] ZOOM_OPTIONS = {1.0f, 2.0f, 2.1f, 5.0f};
     private static final int[] FRAME_OPTIONS = {6, 8, 10};
     private static final float[] EV_OPTIONS = {-1.0f, -0.5f, 0.0f};
-    private static final String[] SCENE_OPTIONS = {"night", "isz21", "indoor", "backlit", "test"};
+    private static final String[] SCENE_OPTIONS = {"night", "isz21", "indoor", "backlit", "gt100"};
+    private static final int[] DARK_SWEEP_ISOS = {100, 400, 800, 1600, 3200, 6400, 12800};
+    private static final long DARK_SWEEP_EXP_NS = 33_333_333L; // 1/30s fixed dark exposure
+    private static final int DARK_SWEEP_FRAMES = 8;
+    private static final int[] PTC_SWEEP_ISOS = {100, 400, 800, 1600, 3200, 6400};
+    private static final int PTC_SWEEP_FRAMES = 4;
+
+    private static class SweepStep {
+        final String scene;
+        final int iso;
+        final long expNs;
+        final int frames;
+        final float zoom;
+        SweepStep(String scene, int iso, long expNs, int frames, float zoom) {
+            this.scene = scene;
+            this.iso = iso;
+            this.expNs = expNs;
+            this.frames = frames;
+            this.zoom = zoom;
+        }
+    }
+
+    private final List<SweepStep> sweepQueue = new ArrayList<>();
+    private int sweepTotalSteps = 0;
+    private int sweepDoneSteps = 0;
+    private String sweepName = "";
+    private Button darkSweepBtn;
+    private Button ptcSweepBtn;
 
     private String currentCameraId = "0";
     private float currentZoom = 1.0f;
@@ -119,6 +146,7 @@ public class MainActivity extends Activity {
     private int activeLockedIso = 0;
     private float activeLockedZoom = 1.0f;
     private Float activeLockedFocusDist = null;
+    private String activeBurstScene = "test";
     private final Map<Long, Image> pendingImages = new ConcurrentHashMap<>();
     private final Map<Long, TotalCaptureResult> pendingResults = new ConcurrentHashMap<>();
     private final List<JSONObject> activeFrameMetas = new ArrayList<>();
@@ -251,7 +279,17 @@ public class MainActivity extends Activity {
         }
         panel.addView(rowScene);
 
-        // Row 4: Capture button
+        // Row 4: One-tap ELD calibration sweeps
+        LinearLayout rowCalib = makeRow();
+        darkSweepBtn = makeChipButton("DARK SWEEP (ISO 100-12800)", v -> startDarkSweep());
+        darkSweepBtn.setBackgroundColor(Color.parseColor("#4A148C"));
+        ptcSweepBtn = makeChipButton("PTC SWEEP (ISO 100-6400)", v -> startPtcSweep());
+        ptcSweepBtn.setBackgroundColor(Color.parseColor("#00695C"));
+        rowCalib.addView(darkSweepBtn, chipLp());
+        rowCalib.addView(ptcSweepBtn, chipLp());
+        panel.addView(rowCalib);
+
+        // Row 5: Capture button
         captureBtn = new Button(this);
         captureBtn.setText("CAPTURE RAW BURST");
         captureBtn.setTextColor(Color.WHITE);
@@ -590,6 +628,80 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void startDarkSweep() {
+        if (isCapturingBurst || characteristics == null) return;
+        Range<Long> expRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+        Range<Integer> isoRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+        long exp = expRange != null ? expRange.clamp(DARK_SWEEP_EXP_NS) : DARK_SWEEP_EXP_NS;
+        float zoom = clampZoom(currentZoom);
+        synchronized (burstLock) {
+            sweepQueue.clear();
+            for (int iso : DARK_SWEEP_ISOS) {
+                int cIso = isoRange != null ? isoRange.clamp(iso) : iso;
+                sweepQueue.add(new SweepStep("calib_dark_iso" + cIso, cIso, exp, DARK_SWEEP_FRAMES, zoom));
+            }
+            sweepTotalSteps = sweepQueue.size();
+            sweepDoneSteps = 0;
+            sweepName = "DARK";
+        }
+        Log.i(TAG, "RAWBURST_SWEEP_START kind=DARK steps=" + sweepTotalSteps + " zoom=" + zoom);
+        runNextSweepStep();
+    }
+
+    private void startPtcSweep() {
+        if (isCapturingBurst || characteristics == null) return;
+        TotalCaptureResult ref = lastPreviewResult;
+        if (ref == null) {
+            setStatus("Waiting for preview AE before PTC sweep...");
+            return;
+        }
+        Range<Long> expRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+        Range<Integer> isoRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+        long refExp = ref.get(CaptureResult.SENSOR_EXPOSURE_TIME) != null
+                ? ref.get(CaptureResult.SENSOR_EXPOSURE_TIME) : 10_000_000L;
+        int refIso = ref.get(CaptureResult.SENSOR_SENSITIVITY) != null
+                ? ref.get(CaptureResult.SENSOR_SENSITIVITY) : 100;
+        // Maintain constant exposure value (EV) across ISOs so flat field never clips
+        double baseEv = (double) refExp * (double) refIso;
+        float zoom = clampZoom(currentZoom);
+        synchronized (burstLock) {
+            sweepQueue.clear();
+            for (int iso : PTC_SWEEP_ISOS) {
+                int cIso = isoRange != null ? isoRange.clamp(iso) : iso;
+                long exp = Math.round(baseEv / Math.max(1, cIso));
+                if (expRange != null) exp = expRange.clamp(exp);
+                sweepQueue.add(new SweepStep("calib_ptc_iso" + cIso, cIso, exp, PTC_SWEEP_FRAMES, zoom));
+            }
+            sweepTotalSteps = sweepQueue.size();
+            sweepDoneSteps = 0;
+            sweepName = "PTC";
+        }
+        Log.i(TAG, "RAWBURST_SWEEP_START kind=PTC steps=" + sweepTotalSteps + " zoom=" + zoom + " baseEv=" + baseEv);
+        runNextSweepStep();
+    }
+
+    private void runNextSweepStep() {
+        final SweepStep step;
+        final int stepIdx;
+        final int total;
+        synchronized (burstLock) {
+            if (sweepQueue.isEmpty()) {
+                Log.i(TAG, "RAWBURST_SWEEP_DONE kind=" + sweepName + " total=" + sweepTotalSteps);
+                setStatus(String.format(Locale.US, "%s sweep DONE (%d/%d bursts saved)!",
+                        sweepName, sweepDoneSteps, sweepTotalSteps));
+                sweepName = "";
+                return;
+            }
+            step = sweepQueue.remove(0);
+            stepIdx = sweepDoneSteps + 1;
+            total = sweepTotalSteps;
+        }
+        setStatus(String.format(Locale.US, "%s sweep %d/%d: ISO%d 1/%.0fs (%df)...",
+                sweepName, stepIdx, total, step.iso, 1e9 / Math.max(1L, step.expNs), step.frames));
+        triggerBurstCaptureWithParams(step.frames, step.expNs, step.iso, step.zoom, step.scene,
+                lastPreviewResult != null ? lastPreviewResult.get(CaptureResult.LENS_FOCUS_DISTANCE) : null);
+    }
+
     private void triggerBurstCapture(int frameCount) {
         if (isCapturingBurst || cameraDevice == null || captureSession == null || characteristics == null) return;
         TotalCaptureResult ref = lastPreviewResult;
@@ -597,30 +709,37 @@ public class MainActivity extends Activity {
             setStatus("Waiting for preview AE to converge...");
             return;
         }
+        Range<Long> expRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+        Range<Integer> isoRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+
+        long baseExpNs = ref.get(CaptureResult.SENSOR_EXPOSURE_TIME) != null
+                ? ref.get(CaptureResult.SENSOR_EXPOSURE_TIME) : 10_000_000L;
+        int baseIso = ref.get(CaptureResult.SENSOR_SENSITIVITY) != null
+                ? ref.get(CaptureResult.SENSOR_SENSITIVITY) : 100;
+        long lockedExpNs = (long) Math.round(baseExpNs * Math.pow(2.0, currentEvBias));
+        int lockedIso = baseIso;
+        if (expRange != null) lockedExpNs = expRange.clamp(lockedExpNs);
+        if (isoRange != null) lockedIso = isoRange.clamp(lockedIso);
+        Float focusDist = ref.get(CaptureResult.LENS_FOCUS_DISTANCE);
+        float lockedZoom = clampZoom(currentZoom);
+        triggerBurstCaptureWithParams(frameCount, lockedExpNs, lockedIso, lockedZoom, currentScene, focusDist);
+    }
+
+    private void triggerBurstCaptureWithParams(
+            int frameCount, long lockedExpNs, int lockedIso, float lockedZoom, String sceneTag, Float focusDist) {
+        if (isCapturingBurst || cameraDevice == null || captureSession == null || characteristics == null) return;
         isCapturingBurst = true;
         runOnUiThread(() -> {
             captureBtn.setEnabled(false);
             captureBtn.setBackgroundColor(Color.parseColor("#616161"));
+            if (darkSweepBtn != null) darkSweepBtn.setEnabled(false);
+            if (ptcSweepBtn != null) ptcSweepBtn.setEnabled(false);
         });
 
         try {
-            Range<Long> expRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
-            Range<Integer> isoRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
-
-            long baseExpNs = ref.get(CaptureResult.SENSOR_EXPOSURE_TIME) != null
-                    ? ref.get(CaptureResult.SENSOR_EXPOSURE_TIME) : 10_000_000L;
-            int baseIso = ref.get(CaptureResult.SENSOR_SENSITIVITY) != null
-                    ? ref.get(CaptureResult.SENSOR_SENSITIVITY) : 100;
-            long lockedExpNs = (long) Math.round(baseExpNs * Math.pow(2.0, currentEvBias));
-            int lockedIso = baseIso;
-            if (expRange != null) lockedExpNs = expRange.clamp(lockedExpNs);
-            if (isoRange != null) lockedIso = isoRange.clamp(lockedIso);
-            Float focusDist = ref.get(CaptureResult.LENS_FOCUS_DISTANCE);
-            float lockedZoom = clampZoom(currentZoom);
-
             String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
             String folderName = String.format(Locale.US, "%s_cam%s_%.1fx_%s",
-                    currentScene, currentCameraId, lockedZoom, stamp);
+                    sceneTag, currentCameraId, lockedZoom, stamp);
             File baseDir = new File(getExternalFilesDir(null), "bursts");
             File burstDir = new File(baseDir, folderName);
             if (!burstDir.mkdirs() && !burstDir.isDirectory()) {
@@ -644,6 +763,7 @@ public class MainActivity extends Activity {
                 activeLockedIso = lockedIso;
                 activeLockedZoom = lockedZoom;
                 activeLockedFocusDist = focusDist;
+                activeBurstScene = sceneTag;
             }
 
             Log.i(TAG, "RAWBURST_START dir=" + burstDir.getAbsolutePath()
@@ -827,7 +947,7 @@ public class MainActivity extends Activity {
             summary = new JSONObject();
             try {
                 summary.put("cameraId", currentCameraId);
-                summary.put("scene", currentScene);
+                summary.put("scene", activeBurstScene);
                 summary.put("zoomRatio", activeLockedZoom);
                 summary.put("rawSize", rawSize.getWidth() + "x" + rawSize.getHeight());
                 summary.put("requestedFrames", expected);
@@ -873,9 +993,29 @@ public class MainActivity extends Activity {
 
     private void finishBurstUi() {
         isCapturingBurst = false;
+        final boolean hasMoreSweep;
+        synchronized (burstLock) {
+            if (!sweepName.isEmpty()) {
+                sweepDoneSteps++;
+            }
+            hasMoreSweep = !sweepQueue.isEmpty();
+            if (!hasMoreSweep && !sweepName.isEmpty()) {
+                Log.i(TAG, "RAWBURST_SWEEP_DONE kind=" + sweepName + " total=" + sweepTotalSteps);
+                final String msg = String.format(Locale.US, "%s sweep DONE (%d/%d bursts)!",
+                        sweepName, sweepDoneSteps, sweepTotalSteps);
+                sweepName = "";
+                setStatus(msg);
+            }
+        }
+        if (hasMoreSweep && bgHandler != null) {
+            bgHandler.postDelayed(this::runNextSweepStep, 280);
+            return;
+        }
         runOnUiThread(() -> {
             captureBtn.setEnabled(true);
             captureBtn.setBackgroundColor(Color.parseColor("#C62828"));
+            if (darkSweepBtn != null) darkSweepBtn.setEnabled(true);
+            if (ptcSweepBtn != null) ptcSweepBtn.setEnabled(true);
             Toast.makeText(this, statusText.getText(), Toast.LENGTH_SHORT).show();
         });
     }
