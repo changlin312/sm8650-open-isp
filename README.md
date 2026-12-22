@@ -2,7 +2,7 @@
 
 面向 **魅族 21（`M2461` / 骁龙 8 Gen 3 / `SM8650`）** 的开源异构计算摄影管线：**Adreno 750 GPU** 负责纯物理多帧对齐与重建，**Hexagon HTP v75 NPU** 负责严格保真型（非生成式）RAW 降噪，前中期以 **高纯净度 16-bit DNG + 极简预览 JPG** 作为核心交付物。
 
-> 必读：[AGENTS.md](AGENTS.md)（设备安全红线、五大工程深水坑与仓库治理规范） · [docs/data-contract.md](docs/data-contract.md)（已冻结的数据契约 v1.0） · [docs/00-handover-baseline.md](docs/00-handover-baseline.md)（交接基线原稿）
+> 必读：[AGENTS.md](AGENTS.md)（设备安全红线、五大工程深水坑与仓库治理规范） · [docs/data-contract.md](docs/data-contract.md)（已冻结的数据契约 v1.0） · [docs/01-phase3-handover.md](docs/01-phase3-handover.md)（**Phase 3 交接与架构规范**） · [docs/00-handover-baseline.md](docs/00-handover-baseline.md)（交接基线原稿）
 
 ---
 
@@ -34,8 +34,8 @@
 | **M2** | Phase 1 | 4 组实拍盲测 + `RawBurst v0.2.0` + HP3 `1.0x` ELD 噪声标定（`R²=0.999992`）+ `PMRID_HP3_ELD v1` 微调盲测（细节保留 `0.96–0.99`） | 已完成（**PASS**，`v0.2.0`） |
 | **M3a** | Phase 2A/2B | `PMRID_HP3_ELD v1 W8A16` 导出量化（`1.76 MiB`）+ 真机 HTP v75 基准（**`1.07 ms/tile`**, 12MP **`~67 ms`** 纯算力, **`77.55 dB`**, Non-Root Bit-Exact） | 已完成（**PASS**，`v0.3.0`） |
 | **M3b** | Phase 2C | `engine/` C++17 异构原型真机闭环（**`ION_ZERO_COPY` `94.73 ms`/12MP**, Stage-2 **`78.57 dB`**, OpenCL HDR+ **`63.63 dB`**, E2E **`64.06 dB`**），冻结数据契约 v1.0 | 已完成（**PASS**，`v0.4.0`） |
-| **M3c** | Phase 2D | Adreno 750 OpenCL 并行 FFT / 协同对齐 + Stage-2 双缓冲 ION 流水加速（**稳态 HDR+ `~1.15–1.37s`、`Stage-2 192.7ms`、端到端 `~1.34–1.56s`，`6.5–7.5×` 提速**，精度无损） | 已完成（**PASS**，`feat/phase2d-opencl-neon-opt`） |
-| **M4** | Phase 3 & 4 | 封装 `libmyrawpipe.so` 接入极简 Camera2 App（常驻 GPU/NPU 上下文） | 待开始 |
+| **M3c** | Phase 2D | Adreno 750 OpenCL 并行 FFT / 协同对齐 + Stage-2 双缓冲 ION 流水加速（**稳态 HDR+ `~1.15–1.37s`、`Stage-2 192.7ms`、端到端 `~1.34–1.56s`，`6.5–7.5×` 提速**，精度无损） | 已完成（**PASS**，`v0.5.0`） |
+| **M4** | Phase 3 | 独立 App `com.sm8650.openisp`（3A MVP C API / 3B 哈苏 HNCS 取向 ISO 21496-1 HDR / 3C SpectraLab 胶片模拟 / 3D 最简录像），见 [docs/01-phase3-handover.md](docs/01-phase3-handover.md) | 交接就绪（新对话启动） |
 
 ---
 
