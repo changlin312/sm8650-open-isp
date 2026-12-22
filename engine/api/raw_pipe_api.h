@@ -1,0 +1,114 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct RawPipeHandle RawPipeHandle;
+
+typedef enum {
+    RAW_PIPE_MODE_STANDARD_HDR = 0,
+    RAW_PIPE_MODE_FILM_SIM     = 1,
+    RAW_PIPE_MODE_RAW_ONLY     = 2
+} RawPipeMode;
+
+typedef struct {
+    const char* native_lib_dir;     // applicationInfo.nativeLibraryDir
+    const char* model_bin_path;     // filesDir/pmrid_hp3_eld_v1_w8a16_v75.bin
+    const char* noise_profile_path; // filesDir/hp3_eld_noise_profile_1.0x.json
+    int32_t enable_opencl;          // 1 = Adreno 750 OpenCL HDR+
+    int32_t enable_ion;             // 1 = rpcmem/ION zero-copy (2-slot)
+} RawPipeInitConfig;
+
+typedef struct {
+    const uint16_t* data;           // RAW_SENSOR plane pointer (zero-copy from DirectByteBuffer)
+    int32_t width;                  // 4000
+    int32_t height;                 // 3000
+    int32_t row_stride_bytes;       // Image.Plane.getRowStride()
+    float black_level[4];           // dynamic per-frame CFA black level
+    float white_level;              // 1023.0f
+    float noise_profile[6];         // DNG NoiseProfile [a0,b0,a1,b1,a2,b2]
+} RawBurstFrameView;
+
+typedef struct {
+    RawPipeMode mode;
+    int32_t cfa_id;                 // 0=GBRG, 1=RGGB, 2=GRBG, 3=BGGR
+    float iso;
+    float as_shot_neutral[3];
+    float color_matrix1[9];
+    const float* lsc_map;           // optional (lsc_w * lsc_h * 4), NULL if unused
+    int32_t lsc_w, lsc_h;
+    int32_t orientation_deg;        // 0 / 90 / 180 / 270
+    float alpha_shadow;             // default 0.85f
+    float alpha_highlight;          // default 0.15f
+    float hdr_headroom_stops;       // default 1.5f-2.0f (Phase 3B)
+    int32_t save_dng;               // 1 = fill stage2 linear 16-bit bayer output
+    // Film mode (Phase 3C SpectraLab LookPreset overrides)
+    const char* film_preset_id;
+    const char* lut_cube_path;
+    float halation_strength;
+    float grain_strength;
+    float vignette_strength;
+} PipelineConfig;
+
+typedef struct {
+    double cl_alloc_ms;
+    double load_pack_ms;
+    double hdrplus_align_ms;
+    double hdrplus_wiener_ms;
+    double hdrplus_dl_ms;
+    double stage2_wall_ms;
+    double stage2_npu_ms;
+    double stage3_develop_ms;
+    double total_ms;
+    float n_eff;
+} RawPipeTimings;
+
+typedef struct {
+    int32_t width;                  // rotated sdr_rgba8_out width
+    int32_t height;                 // rotated sdr_rgba8_out height
+    int32_t raw_width;              // unrotated bayer_u16_out width
+    int32_t raw_height;             // unrotated bayer_u16_out height
+    uint16_t* bayer_u16_out;        // non-NULL if save_dng=1 (0..65535 full-range linear)
+    uint8_t* sdr_rgba8_out;         // non-NULL for STANDARD_HDR / FILM_SIM
+    uint8_t* gainmap_r8_out;        // non-NULL in Phase 3B
+    int32_t gainmap_w, gainmap_h;
+    float gm_ratio_min, gm_ratio_max;
+    float gm_gamma, gm_offset_sdr, gm_offset_hdr, gm_headroom_stops;
+    RawPipeTimings timings;
+} RawPipeOutput;
+
+RawPipeHandle* raw_pipe_create(const RawPipeInitConfig* cfg, char* err_buf, int err_len);
+
+int raw_pipe_self_test(RawPipeHandle* handle, char* report_buf, int report_len);
+
+int raw_pipe_process_burst(RawPipeHandle* handle,
+                           const RawBurstFrameView* frames,
+                           int num_frames,
+                           const PipelineConfig* cfg,
+                           RawPipeOutput* out,
+                           char* err_buf,
+                           int err_len);
+
+// Patch an in-memory DNG template (e.g. from Android DngCreator) with linear full-range u16 pixels.
+// Allocates *out_dng via malloc(); caller must free with raw_pipe_free_buffer().
+int raw_pipe_patch_dng_mem(const uint8_t* template_dng,
+                           size_t template_size,
+                           const uint16_t* bayer_u16,
+                           int width,
+                           int height,
+                           uint8_t** out_dng,
+                           size_t* out_size,
+                           char* err_buf,
+                           int err_len);
+
+void raw_pipe_free_output(RawPipeOutput* out);
+void raw_pipe_free_buffer(void* ptr);
+void raw_pipe_destroy(RawPipeHandle* handle);
+
+#ifdef __cplusplus
+}
+#endif

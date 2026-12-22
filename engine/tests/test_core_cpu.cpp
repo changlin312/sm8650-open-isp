@@ -1,6 +1,7 @@
 #include "../core/bayer_tiler.h"
 #include "../core/dng_io.h"
 #include "../core/hp3_ksigma.h"
+#include "../develop/isp_stage3.h"
 #include "../gpu/hdrplus_opencl.h"
 
 #include <cmath>
@@ -83,6 +84,39 @@ int main(int argc, char** argv) {
         std::printf("[TEST 4b] DNG round-trip max_abs_diff=%.6e (1/65535=%.6e)\n",
                     max_dng_diff, 1.0f / 65535.0f);
         if (max_dng_diff > 1.01f / 65535.0f) return 7;
+
+        // 4c. In-memory DNG template patch round-trip
+        std::vector<uint8_t> tpl_bytes;
+        if (!sm8650::read_file_bytes(dng_path, tpl_bytes, &err)) {
+            std::fprintf(stderr, "[FAIL] read template DNG bytes: %s\n", err.c_str());
+            return 10;
+        }
+        std::vector<uint16_t> bayer_u16(img.bayer.size());
+        for (size_t i = 0; i < img.bayer.size(); ++i) {
+            float v = std::min(1.0f, std::max(0.0f, img.bayer[i]));
+            bayer_u16[i] = static_cast<uint16_t>(std::lround(v * 65535.0f));
+        }
+        std::vector<uint8_t> mem_dng;
+        if (!sm8650::write_bayer_dng_like_mem(tpl_bytes.data(), tpl_bytes.size(),
+                                              bayer_u16.data(), img.width, img.height,
+                                              mem_dng, &err)) {
+            std::fprintf(stderr, "[FAIL] write_bayer_dng_like_mem: %s\n", err.c_str());
+            return 11;
+        }
+        const std::string mem_dng_path = repo_root + "/local_data/outputs/test_dng_mem_roundtrip.dng";
+        sm8650::write_file_bytes(mem_dng_path, mem_dng.data(), mem_dng.size(), &err);
+        sm8650::RawImage img_mem;
+        if (!sm8650::load_dng_frame(mem_dng_path, img_mem, 1497, &err)) {
+            std::fprintf(stderr, "[FAIL] reload mem DNG: %s\n", err.c_str());
+            return 12;
+        }
+        float max_mem_diff = 0.0f;
+        for (size_t i = 0; i < img.bayer.size(); ++i) {
+            max_mem_diff = std::max(max_mem_diff, std::fabs(img.bayer[i] - img_mem.bayer[i]));
+        }
+        std::printf("[TEST 4c] mem DNG round-trip max_abs_diff=%.6e (1/65535=%.6e)\n",
+                    max_mem_diff, 1.0f / 65535.0f);
+        if (max_mem_diff > 1.01f / 65535.0f) return 13;
     } else {
         std::printf("[SKIP 4] DNG not found: %s\n", dng_path.c_str());
     }
@@ -134,6 +168,55 @@ int main(int argc, char** argv) {
         }
         std::printf("[TEST 7] uFxp_16 quantize parity vs pmrid_input_night_u16.raw: max_lsb=%d\n", max_lsb);
         if (max_lsb > 1) return 9;
+    }
+
+    // 8. Test Stage 3 sRGB develop: neutral gray + 90-deg rotation
+    {
+        const int W = 32, H = 24;
+        std::vector<float> gray_bayer(W * H);
+        // GBRG: (0,0)=G_B, (0,1)=B, (1,0)=R, (1,1)=G_R
+        const float asn[3] = {0.5f, 1.0f, 0.6f};
+        const float level = 0.2f;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                int p = ((y & 1) << 1) | (x & 1);
+                float c = (p == 2) ? (level * asn[0]) : ((p == 1) ? (level * asn[2]) : (level * asn[1]));
+                gray_bayer[y * W + x] = c;
+            }
+        }
+        sm8650::Stage3Params sp;
+        sp.width = W;
+        sp.height = H;
+        sp.cfa_id = 0;  // GBRG
+        sp.as_shot_neutral[0] = asn[0];
+        sp.as_shot_neutral[1] = asn[1];
+        sp.as_shot_neutral[2] = asn[2];
+        // Meizu 21 DNG ColorMatrix1 (XYZ_D50 -> Camera)
+        const float cm1[9] = {
+            191.f/128.f, -91.f/128.f, -29.f/128.f,
+           -124.f/128.f, 240.f/128.f,   5.f/128.f,
+              5.f/128.f, -18.f/128.f,  93.f/128.f
+        };
+        for (int i = 0; i < 9; ++i) sp.color_matrix1[i] = cm1[i];
+        sp.orientation_deg = 90;
+
+        std::vector<uint8_t> rgba(W * H * 4, 0);
+        int ow = 0, oh = 0;
+        if (!sm8650::develop_stage3_srgb(gray_bayer.data(), sp, rgba.data(), ow, oh)) {
+            std::fprintf(stderr, "[FAIL] develop_stage3_srgb returned false\n");
+            return 14;
+        }
+        if (ow != H || oh != W) {
+            std::fprintf(stderr, "[FAIL] 90deg rotation dims %dx%d != expected %dx%d\n", ow, oh, H, W);
+            return 15;
+        }
+        int cx = ow / 2, cy = oh / 2;
+        const uint8_t* px = &rgba[(cy * ow + cx) * 4];
+        int max_chroma = std::max(std::abs((int)px[0] - (int)px[1]),
+                                  std::abs((int)px[2] - (int)px[1]));
+        std::printf("[TEST 8] Stage3 neutral gray(90deg) %dx%d center RGB=(%u,%u,%u) max_chroma=%d\n",
+                    ow, oh, px[0], px[1], px[2], max_chroma);
+        if (max_chroma > 1) return 16;
     }
 
     std::printf("\n[ALL HOST CORE TESTS PASSED]\n");

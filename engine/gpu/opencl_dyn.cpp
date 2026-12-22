@@ -10,9 +10,9 @@ bool OpenCLApi::load(std::string* err) {
 #ifdef __ANDROID__
     if (lib_handle) return true;
     const char* candidates[] = {
+        "libOpenCL.so",
         "/vendor/lib64/libOpenCL.so",
         "/system/vendor/lib64/libOpenCL.so",
-        "libOpenCL.so",
     };
     for (const char* path : candidates) {
         lib_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);

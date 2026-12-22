@@ -1,0 +1,243 @@
+#include "api/raw_pipe_api.h"
+
+#include <android/log.h>
+#include <jni.h>
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#define JNI_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "OpenISP", __VA_ARGS__)
+#define JNI_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "OpenISP", __VA_ARGS__)
+
+namespace {
+
+std::string jstr_to_std(JNIEnv* env, jstring js) {
+    if (!js) return "";
+    const char* c = env->GetStringUTFChars(js, nullptr);
+    if (!c) return "";
+    std::string out(c);
+    env->ReleaseStringUTFChars(js, c);
+    return out;
+}
+
+void throw_runtime_or_log(JNIEnv* env, const char* msg) {
+    JNI_LOGE("%s", msg);
+    jclass ex = env->FindClass("java/lang/RuntimeException");
+    if (ex) env->ThrowNew(ex, msg);
+}
+
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT jlong JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeCreate(
+    JNIEnv* env, jclass,
+    jstring j_native_lib_dir,
+    jstring j_model_bin_path,
+    jstring j_noise_profile_path,
+    jboolean enable_opencl,
+    jboolean enable_ion) {
+    std::string lib_dir = jstr_to_std(env, j_native_lib_dir);
+    std::string model_path = jstr_to_std(env, j_model_bin_path);
+    std::string prof_path = jstr_to_std(env, j_noise_profile_path);
+
+    RawPipeInitConfig cfg = {};
+    cfg.native_lib_dir = lib_dir.c_str();
+    cfg.model_bin_path = model_path.c_str();
+    cfg.noise_profile_path = prof_path.c_str();
+    cfg.enable_opencl = enable_opencl ? 1 : 0;
+    cfg.enable_ion = enable_ion ? 1 : 0;
+
+    char err[512] = {};
+    RawPipeHandle* h = raw_pipe_create(&cfg, err, sizeof(err));
+    if (!h) {
+        JNI_LOGE("nativeCreate failed: %s", err);
+        throw_runtime_or_log(env, err[0] ? err : "raw_pipe_create failed");
+        return 0;
+    }
+    return reinterpret_cast<jlong>(h);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeSelfTest(
+    JNIEnv* env, jclass, jlong handle_ptr) {
+    auto* h = reinterpret_cast<RawPipeHandle*>(handle_ptr);
+    char report[1024] = {};
+    raw_pipe_self_test(h, report, sizeof(report));
+    return env->NewStringUTF(report);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
+    JNIEnv* env, jclass,
+    jlong handle_ptr,
+    jobjectArray j_frame_bufs,
+    jint width,
+    jint height,
+    jintArray j_row_strides,
+    jfloatArray j_black_levels,
+    jfloat white_level,
+    jfloatArray j_noise_profiles,
+    jint cfa_id,
+    jfloat iso,
+    jfloatArray j_as_shot_neutral,
+    jfloatArray j_color_matrix1,
+    jobject j_lsc_buf,
+    jint lsc_w,
+    jint lsc_h,
+    jint orientation_deg,
+    jfloat alpha_shadow,
+    jfloat alpha_highlight,
+    jboolean save_dng,
+    jbyteArray j_dng_template,
+    jobject j_out_rgba_buf,
+    jintArray j_out_dims,
+    jdoubleArray j_out_timings) {
+    auto* h = reinterpret_cast<RawPipeHandle*>(handle_ptr);
+    if (!h || !j_frame_bufs || !j_out_rgba_buf || !j_out_dims || !j_out_timings) {
+        throw_runtime_or_log(env, "nativeProcessBurst: null argument");
+        return nullptr;
+    }
+
+    const int n_frames = env->GetArrayLength(j_frame_bufs);
+    if (n_frames <= 0) {
+        throw_runtime_or_log(env, "nativeProcessBurst: empty burst");
+        return nullptr;
+    }
+
+    std::vector<jint> strides(n_frames, width * 2);
+    if (j_row_strides) {
+        env->GetIntArrayRegion(j_row_strides, 0, n_frames, strides.data());
+    }
+    std::vector<jfloat> bls(static_cast<size_t>(n_frames) * 4, 64.0f);
+    if (j_black_levels) {
+        env->GetFloatArrayRegion(j_black_levels, 0, n_frames * 4, bls.data());
+    }
+    std::vector<jfloat> nps(static_cast<size_t>(n_frames) * 6, 0.0f);
+    if (j_noise_profiles) {
+        env->GetFloatArrayRegion(j_noise_profiles, 0, n_frames * 6, nps.data());
+    }
+
+    std::vector<RawBurstFrameView> views(n_frames);
+    for (int i = 0; i < n_frames; ++i) {
+        jobject buf = env->GetObjectArrayElement(j_frame_bufs, i);
+        auto* ptr = static_cast<uint16_t*>(env->GetDirectBufferAddress(buf));
+        env->DeleteLocalRef(buf);
+        if (!ptr) {
+            throw_runtime_or_log(env, "nativeProcessBurst: frame DirectByteBuffer pointer is null");
+            return nullptr;
+        }
+        views[i].data = ptr;
+        views[i].width = width;
+        views[i].height = height;
+        views[i].row_stride_bytes = strides[i];
+        std::memcpy(views[i].black_level, &bls[static_cast<size_t>(i) * 4], 4 * sizeof(float));
+        views[i].white_level = white_level;
+        std::memcpy(views[i].noise_profile, &nps[static_cast<size_t>(i) * 6], 6 * sizeof(float));
+    }
+
+    PipelineConfig pcfg = {};
+    pcfg.mode = RAW_PIPE_MODE_STANDARD_HDR;
+    pcfg.cfa_id = cfa_id;
+    pcfg.iso = iso;
+    pcfg.as_shot_neutral[0] = 0.5f;
+    pcfg.as_shot_neutral[1] = 1.0f;
+    pcfg.as_shot_neutral[2] = 0.6f;
+    if (j_as_shot_neutral && env->GetArrayLength(j_as_shot_neutral) >= 3) {
+        env->GetFloatArrayRegion(j_as_shot_neutral, 0, 3, pcfg.as_shot_neutral);
+    }
+    if (j_color_matrix1 && env->GetArrayLength(j_color_matrix1) >= 9) {
+        env->GetFloatArrayRegion(j_color_matrix1, 0, 9, pcfg.color_matrix1);
+    }
+    if (j_lsc_buf && lsc_w >= 2 && lsc_h >= 2) {
+        pcfg.lsc_map = static_cast<const float*>(env->GetDirectBufferAddress(j_lsc_buf));
+        pcfg.lsc_w = lsc_w;
+        pcfg.lsc_h = lsc_h;
+    }
+    pcfg.orientation_deg = orientation_deg;
+    pcfg.alpha_shadow = alpha_shadow;
+    pcfg.alpha_highlight = alpha_highlight;
+    pcfg.save_dng = (save_dng && j_dng_template != nullptr) ? 1 : 0;
+
+    RawPipeOutput out = {};
+    char err[512] = {};
+    int rc = raw_pipe_process_burst(h, views.data(), n_frames, &pcfg, &out, err, sizeof(err));
+    if (rc != 0) {
+        raw_pipe_free_output(&out);
+        throw_runtime_or_log(env, err[0] ? err : "raw_pipe_process_burst failed");
+        return nullptr;
+    }
+
+    // Copy SDR RGBA8 into caller's reusable DirectByteBuffer
+    auto* dst_rgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(j_out_rgba_buf));
+    jlong dst_cap = env->GetDirectBufferCapacity(j_out_rgba_buf);
+    const size_t need_bytes = static_cast<size_t>(out.width) * static_cast<size_t>(out.height) * 4;
+    if (dst_rgba && out.sdr_rgba8_out && static_cast<jlong>(need_bytes) <= dst_cap) {
+        std::memcpy(dst_rgba, out.sdr_rgba8_out, need_bytes);
+    } else {
+        raw_pipe_free_output(&out);
+        throw_runtime_or_log(env, "nativeProcessBurst: output RGBA DirectByteBuffer too small");
+        return nullptr;
+    }
+
+    jint dims[4] = {out.width, out.height, out.raw_width, out.raw_height};
+    env->SetIntArrayRegion(j_out_dims, 0, 4, dims);
+
+    jdouble tm[10] = {
+        out.timings.cl_alloc_ms,
+        out.timings.load_pack_ms,
+        out.timings.hdrplus_align_ms,
+        out.timings.hdrplus_wiener_ms,
+        out.timings.hdrplus_dl_ms,
+        out.timings.stage2_wall_ms,
+        out.timings.stage2_npu_ms,
+        out.timings.stage3_develop_ms,
+        out.timings.total_ms,
+        static_cast<jdouble>(out.timings.n_eff)
+    };
+    env->SetDoubleArrayRegion(j_out_timings, 0, 10, tm);
+
+    // Optional in-memory DNG patching
+    jbyteArray j_dng_out = nullptr;
+    if (pcfg.save_dng && out.bayer_u16_out && j_dng_template) {
+        const jsize tpl_len = env->GetArrayLength(j_dng_template);
+        jbyte* tpl_ptr = env->GetByteArrayElements(j_dng_template, nullptr);
+        uint8_t* dng_mem = nullptr;
+        size_t dng_sz = 0;
+        int prc = raw_pipe_patch_dng_mem(reinterpret_cast<const uint8_t*>(tpl_ptr),
+                                         static_cast<size_t>(tpl_len),
+                                         out.bayer_u16_out,
+                                         out.raw_width,
+                                         out.raw_height,
+                                         &dng_mem,
+                                         &dng_sz,
+                                         err,
+                                         sizeof(err));
+        env->ReleaseByteArrayElements(j_dng_template, tpl_ptr, JNI_ABORT);
+        if (prc == 0 && dng_mem && dng_sz > 0) {
+            j_dng_out = env->NewByteArray(static_cast<jsize>(dng_sz));
+            if (j_dng_out) {
+                env->SetByteArrayRegion(j_dng_out, 0, static_cast<jsize>(dng_sz),
+                                        reinterpret_cast<const jbyte*>(dng_mem));
+            }
+            raw_pipe_free_buffer(dng_mem);
+        } else {
+            JNI_LOGE("raw_pipe_patch_dng_mem failed (rc=%d): %s", prc, err);
+        }
+    }
+
+    raw_pipe_free_output(&out);
+    return j_dng_out;
+}
+
+JNIEXPORT void JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeDestroy(
+    JNIEnv*, jclass, jlong handle_ptr) {
+    auto* h = reinterpret_cast<RawPipeHandle*>(handle_ptr);
+    if (h) raw_pipe_destroy(h);
+}
+
+}  // extern "C"

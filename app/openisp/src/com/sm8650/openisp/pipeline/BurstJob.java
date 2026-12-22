@@ -1,0 +1,75 @@
+package com.sm8650.openisp.pipeline;
+
+import java.nio.ByteBuffer;
+
+public final class BurstJob {
+    public final ByteBuffer[] frameBuffers;
+    public final int width;
+    public final int height;
+    public final int[] rowStridesBytes;
+    public final float[] blackLevels;
+    public final float whiteLevel;
+    public final float[] noiseProfiles;
+    public final int cfaId;
+    public final float iso;
+    public final long exposureNs;
+    public final float zoomRatio;
+    public final float[] asShotNeutral;
+    public final float[] colorMatrix1;
+    public final ByteBuffer lscMapBuf;
+    public final int lscW;
+    public final int lscH;
+    public final int orientationDeg;
+    public final float alphaShadow;
+    public final float alphaHighlight;
+    public final boolean saveDng;
+    public final byte[] dngTemplateBytes;
+    public final long captureTimeMs;
+
+    public BurstJob(
+            ByteBuffer[] frameBuffers,
+            int width,
+            int height,
+            int[] rowStridesBytes,
+            float[] blackLevels,
+            float whiteLevel,
+            float[] noiseProfiles,
+            int cfaId,
+            float iso,
+            long exposureNs,
+            float zoomRatio,
+            float[] asShotNeutral,
+            float[] colorMatrix1,
+            ByteBuffer lscMapBuf,
+            int lscW,
+            int lscH,
+            int orientationDeg,
+            float alphaShadow,
+            float alphaHighlight,
+            boolean saveDng,
+            byte[] dngTemplateBytes,
+            long captureTimeMs) {
+        this.frameBuffers = frameBuffers;
+        this.width = width;
+        this.height = height;
+        this.rowStridesBytes = rowStridesBytes;
+        this.blackLevels = blackLevels;
+        this.whiteLevel = whiteLevel;
+        this.noiseProfiles = noiseProfiles;
+        this.cfaId = cfaId;
+        this.iso = iso;
+        this.exposureNs = exposureNs;
+        this.zoomRatio = zoomRatio;
+        this.asShotNeutral = asShotNeutral;
+        this.colorMatrix1 = colorMatrix1;
+        this.lscMapBuf = lscMapBuf;
+        this.lscW = lscW;
+        this.lscH = lscH;
+        this.orientationDeg = orientationDeg;
+        this.alphaShadow = alphaShadow;
+        this.alphaHighlight = alphaHighlight;
+        this.saveDng = saveDng;
+        this.dngTemplateBytes = dngTemplateBytes;
+        this.captureTimeMs = captureTimeMs;
+    }
+}

@@ -24,14 +24,29 @@ set(ENGINE_NPU_SRCS
     npu/qnn_htp_runner.cpp
 )
 
+set(ENGINE_DEVELOP_SRCS
+    develop/isp_stage3.cpp
+)
+
+set(ENGINE_API_SRCS
+    api/raw_pipe_api.cpp
+)
+
 set(ALL_ENGINE_SRCS
     ${ENGINE_CORE_SRCS}
     ${ENGINE_GPU_SRCS}
     ${ENGINE_NPU_SRCS}
+    ${ENGINE_DEVELOP_SRCS}
+    ${ENGINE_API_SRCS}
 )
 
-# Shared library for future Android APK / JNI integration
-add_library(myrawpipe SHARED ${ALL_ENGINE_SRCS})
+# Shared library for Android APK / JNI integration
+set(SHARED_ENGINE_SRCS ${ALL_ENGINE_SRCS})
+set(OPENISP_JNI_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../app/openisp/jni/openisp_jni.cpp")
+if(ANDROID AND EXISTS "${OPENISP_JNI_SRC}")
+    list(APPEND SHARED_ENGINE_SRCS "${OPENISP_JNI_SRC}")
+endif()
+add_library(myrawpipe SHARED ${SHARED_ENGINE_SRCS})
 target_include_directories(myrawpipe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(myrawpipe PRIVATE -O3 -Wall -Wextra)
 

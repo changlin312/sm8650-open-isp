@@ -8,6 +8,7 @@
 #include <cstring>
 
 #if defined(__ANDROID__) && defined(ENABLE_QNN)
+#include <android/log.h>
 #include <dlfcn.h>
 
 #include "HTP/QnnHtpDevice.h"
@@ -33,9 +34,13 @@ double ms_since(Clock::time_point t0) {
 
 void qnn_log_callback(const char* fmt, QnnLog_Level_t level, uint64_t /*timestamp*/, va_list args) {
     if (level > QNN_LOG_LEVEL_ERROR) return;
+    va_list args_copy;
+    va_copy(args_copy, args);
     std::fprintf(stderr, "[QNN-ERR] ");
     std::vfprintf(stderr, fmt, args);
     std::fprintf(stderr, "\n");
+    __android_log_vprint(ANDROID_LOG_ERROR, "OpenISP-QNN", fmt, args_copy);
+    va_end(args_copy);
 }
 
 size_t datatype_bytes(Qnn_DataType_t dt) {

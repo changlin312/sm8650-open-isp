@@ -1,0 +1,494 @@
+#include "raw_pipe_api.h"
+
+#include "../core/bayer_tiler.h"
+#include "../core/dng_io.h"
+#include "../core/hp3_ksigma.h"
+#include "../develop/isp_stage3.h"
+#include "../gpu/hdrplus_opencl.h"
+#include "../npu/qnn_htp_runner.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#define OPENISP_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "OpenISP", __VA_ARGS__)
+#define OPENISP_LOGW(...) __android_log_print(ANDROID_LOG_WARN, "OpenISP", __VA_ARGS__)
+#define OPENISP_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "OpenISP", __VA_ARGS__)
+#else
+#define OPENISP_LOGI(...) do {} while (0)
+#define OPENISP_LOGW(...) do {} while (0)
+#define OPENISP_LOGE(...) do {} while (0)
+#endif
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double ms_since(Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+void write_str_buf(char* buf, int len, const std::string& s) {
+    if (!buf || len <= 0) return;
+    std::snprintf(buf, static_cast<size_t>(len), "%s", s.c_str());
+}
+
+const char* cfa_id_to_str(int32_t cfa_id) {
+    switch (cfa_id & 3) {
+        case 0: return "GBRG";
+        case 1: return "RGGB";
+        case 2: return "GRBG";
+        default: return "BGGR";
+    }
+}
+
+std::string read_proc_attr_current() {
+#ifdef __ANDROID__
+    FILE* fp = std::fopen("/proc/self/attr/current", "r");
+    if (!fp) return "unreadable";
+    char tmp[256] = {};
+    size_t n = std::fread(tmp, 1, sizeof(tmp) - 1, fp);
+    std::fclose(fp);
+    while (n > 0 && (tmp[n - 1] == '\n' || tmp[n - 1] == '\0' || tmp[n - 1] == '\r')) {
+        tmp[--n] = '\0';
+    }
+    return std::string(tmp);
+#else
+    return "host";
+#endif
+}
+
+}  // namespace
+
+struct RawPipeHandle {
+    std::mutex exec_mutex;
+    sm8650::HP3NoiseProfile profile;
+    sm8650::HdrPlusMerger merger;
+    sm8650::QnnHtpRunner npu;
+    std::string opencl_device = "DISABLED";
+    bool opencl_ok = false;
+    bool npu_ok = false;
+    std::string native_lib_dir;
+};
+
+extern "C" {
+
+RawPipeHandle* raw_pipe_create(const RawPipeInitConfig* cfg, char* err_buf, int err_len) {
+    if (!cfg) {
+        write_str_buf(err_buf, err_len, "raw_pipe_create: cfg is NULL");
+        return nullptr;
+    }
+
+    auto* h = new RawPipeHandle();
+    std::string err;
+
+    if (cfg->native_lib_dir && cfg->native_lib_dir[0] != '\0') {
+        h->native_lib_dir = cfg->native_lib_dir;
+#ifdef __ANDROID__
+        std::string dsp_path = h->native_lib_dir +
+            ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp";
+        setenv("ADSP_LIBRARY_PATH", dsp_path.c_str(), 1);
+        setenv("CDSP_LIBRARY_PATH", dsp_path.c_str(), 1);
+        OPENISP_LOGI("Set ADSP/CDSP_LIBRARY_PATH=%s", dsp_path.c_str());
+#endif
+    }
+
+    if (cfg->noise_profile_path && cfg->noise_profile_path[0] != '\0') {
+        if (!sm8650::load_hp3_profile_json(cfg->noise_profile_path, h->profile, &err)) {
+            OPENISP_LOGW("Failed loading noise profile (%s); using built-in HP3 defaults", err.c_str());
+            err.clear();
+        }
+    }
+
+    if (cfg->enable_opencl) {
+        std::string dev_name;
+        if (h->merger.init_opencl(&dev_name, &err)) {
+            h->opencl_ok = true;
+            h->opencl_device = dev_name;
+            OPENISP_LOGI("OpenCL initialized: %s", dev_name.c_str());
+        } else {
+            h->opencl_ok = false;
+            h->opencl_device = "FAILED: " + err;
+            OPENISP_LOGE("OpenCL init FAILED: %s", err.c_str());
+            err.clear();
+        }
+    }
+
+    if (cfg->model_bin_path && cfg->model_bin_path[0] != '\0') {
+        sm8650::QnnHtpConfig qcfg;
+        if (!h->native_lib_dir.empty()) {
+            qcfg.backend_so = h->native_lib_dir + "/libQnnHtp.so";
+            qcfg.system_so = h->native_lib_dir + "/libQnnSystem.so";
+        }
+        qcfg.context_bin_path = cfg->model_bin_path;
+        qcfg.use_ion_zero_copy = (cfg->enable_ion != 0);
+        qcfg.perf_burst = true;
+        if (h->npu.init(qcfg, &err)) {
+            h->npu_ok = true;
+            OPENISP_LOGI("QNN HTP v75 initialized: graph=%s mem=%s init_ms=%.2f bytes=%zu",
+                         h->npu.graph_name().c_str(),
+                         h->npu.mem_mode().c_str(),
+                         h->npu.init_ms(),
+                         h->npu.input_spec().byte_size);
+        } else {
+            h->npu_ok = false;
+            OPENISP_LOGE("QNN HTP init FAILED: %s", err.c_str());
+            write_str_buf(err_buf, err_len, "QNN HTP init failed: " + err);
+            delete h;
+            return nullptr;
+        }
+    } else {
+        write_str_buf(err_buf, err_len, "raw_pipe_create: model_bin_path is empty");
+        delete h;
+        return nullptr;
+    }
+
+    return h;
+}
+
+int raw_pipe_self_test(RawPipeHandle* handle, char* report_buf, int report_len) {
+    if (!handle) {
+        write_str_buf(report_buf, report_len, "FAIL: handle is NULL");
+        return -1;
+    }
+    std::lock_guard<std::mutex> lk(handle->exec_mutex);
+
+    const std::string selinux = read_proc_attr_current();
+    double warm_ms = 0.0;
+    double tile_ms = 0.0;
+    std::string npu_err;
+    bool npu_exec_ok = false;
+
+    if (handle->npu_ok) {
+        std::memset(handle->npu.input_buffer(0), 0x08, handle->npu.input_spec().byte_size);
+        npu_exec_ok = handle->npu.execute_slot(0, &warm_ms, &npu_err);
+        if (npu_exec_ok) {
+            npu_exec_ok = handle->npu.execute_slot(0, &tile_ms, &npu_err);
+        }
+    }
+
+    const bool all_pass = handle->opencl_ok && handle->npu_ok && npu_exec_ok &&
+                          (handle->npu.mem_mode() == "ION_ZERO_COPY");
+
+    std::string report;
+    char line[512];
+    std::snprintf(line, sizeof(line),
+                  "SELF_TEST=%s | selinux=%s | opencl_ok=%d dev=%s | npu_ok=%d mem=%s exec_ok=%d "
+                  "init_ms=%.2f warmup_ms=%.3f tile_ms=%.3f err=%s",
+                  all_pass ? "PASS" : "FAIL",
+                  selinux.c_str(),
+                  handle->opencl_ok ? 1 : 0,
+                  handle->opencl_device.c_str(),
+                  handle->npu_ok ? 1 : 0,
+                  handle->npu.mem_mode().c_str(),
+                  npu_exec_ok ? 1 : 0,
+                  handle->npu.init_ms(),
+                  warm_ms,
+                  tile_ms,
+                  npu_err.empty() ? "none" : npu_err.c_str());
+    report = line;
+    write_str_buf(report_buf, report_len, report);
+    OPENISP_LOGI("%s", report.c_str());
+    return all_pass ? 0 : 1;
+}
+
+int raw_pipe_process_burst(RawPipeHandle* handle,
+                           const RawBurstFrameView* frames,
+                           int num_frames,
+                           const PipelineConfig* cfg,
+                           RawPipeOutput* out,
+                           char* err_buf,
+                           int err_len) {
+    if (!handle || !frames || num_frames <= 0 || !cfg || !out) {
+        write_str_buf(err_buf, err_len, "raw_pipe_process_burst: invalid NULL argument");
+        return -1;
+    }
+    std::memset(out, 0, sizeof(*out));
+    std::lock_guard<std::mutex> lk(handle->exec_mutex);
+
+    const auto t_total0 = Clock::now();
+    const int img_w = frames[0].width;
+    const int img_h = frames[0].height;
+    const std::string cfa = cfa_id_to_str(cfg->cfa_id);
+
+    // Stage 1: HDR+ multi-frame merge directly from uint16 RAW_SENSOR memory
+    std::vector<sm8650::RawU16FrameDesc> descs(static_cast<size_t>(num_frames));
+    for (int i = 0; i < num_frames; ++i) {
+        descs[i].data = frames[i].data;
+        descs[i].width = frames[i].width;
+        descs[i].height = frames[i].height;
+        descs[i].row_stride_bytes = frames[i].row_stride_bytes;
+        std::memcpy(descs[i].black_level, frames[i].black_level, sizeof(descs[i].black_level));
+        descs[i].white_level = frames[i].white_level;
+        std::memcpy(descs[i].noise_profile, frames[i].noise_profile, sizeof(descs[i].noise_profile));
+        descs[i].cfa_id = cfg->cfa_id & 3;
+    }
+
+    sm8650::HdrPlusConfig hcfg;
+    sm8650::MergeTimings mt;
+    std::vector<float> merged_bayer;
+    float n_eff = 1.0f;
+    std::string err;
+
+    bool ok_merge = false;
+    if (handle->opencl_ok) {
+        ok_merge = handle->merger.merge_opencl_u16(descs.data(), num_frames, hcfg,
+                                                   merged_bayer, n_eff, mt, &err);
+        if (!ok_merge) {
+            OPENISP_LOGW("OpenCL u16 merge failed (%s); falling back to CPU", err.c_str());
+            err.clear();
+            ok_merge = sm8650::HdrPlusMerger::merge_cpu_u16(descs.data(), num_frames, hcfg,
+                                                            merged_bayer, n_eff, mt, &err);
+        }
+    } else {
+        ok_merge = sm8650::HdrPlusMerger::merge_cpu_u16(descs.data(), num_frames, hcfg,
+                                                        merged_bayer, n_eff, mt, &err);
+    }
+    if (!ok_merge) {
+        write_str_buf(err_buf, err_len, "Stage 1 merge failed: " + err);
+        return -2;
+    }
+
+    // Stage 2: 2-slot double-buffered ION HTP v75 overlap-tile denoise + adaptive residual blend
+    const double iso = std::max(50.0, static_cast<double>(cfg->iso));
+    const sm8650::KSigmaAffine ks = sm8650::compute_ksigma_affine(handle->profile, iso, std::max(1.0, static_cast<double>(n_eff)));
+
+    auto t_s2_0 = Clock::now();
+    const sm8650::TileGrid grid = sm8650::build_bayer_tile_grid(img_h, img_w, 512, 32);
+    std::vector<float> acc(static_cast<size_t>(grid.padded_h) * grid.padded_w, 0.0f);
+    std::vector<float> wsum(static_cast<size_t>(grid.padded_h) * grid.padded_w, 0.0f);
+    const size_t n_tiles = grid.tiles.size();
+    double npu_ms = 0.0;
+
+    if (n_tiles <= 1) {
+        sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, grid.tiles[0], grid.tile_size,
+                                      ks, handle->npu.input_spec().scale, handle->npu.input_spec().offset,
+                                      handle->npu.input_buffer(0));
+        double ex = 0.0;
+        if (!handle->npu.execute_slot(0, &ex, &err)) {
+            write_str_buf(err_buf, err_len, "Stage 2 NPU tile 0 failed: " + err);
+            return -3;
+        }
+        npu_ms += ex;
+        sm8650::unpack_nchw_u16_and_accumulate(handle->npu.output_buffer(0), grid, grid.tiles[0], cfa, ks,
+                                               handle->npu.output_spec().scale, handle->npu.output_spec().offset,
+                                               acc, wsum);
+    } else {
+        sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, grid.tiles[0], grid.tile_size,
+                                      ks, handle->npu.input_spec().scale, handle->npu.input_spec().offset,
+                                      handle->npu.input_buffer(0));
+
+        std::mutex mtx;
+        std::condition_variable cv;
+        int job_idx = -1;
+        bool job_ready = false;
+        bool stop_worker = false;
+
+        std::thread cpu_worker([&]() {
+            while (true) {
+                int i = -1;
+                {
+                    std::unique_lock<std::mutex> wlk(mtx);
+                    cv.wait(wlk, [&]() { return job_ready || stop_worker; });
+                    if (stop_worker) return;
+                    i = job_idx;
+                    job_ready = false;
+                }
+                const int other = (i & 1) ^ 1;
+                if (i > 0) {
+                    sm8650::unpack_nchw_u16_and_accumulate(
+                        handle->npu.output_buffer(other), grid, grid.tiles[i - 1], cfa, ks,
+                        handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
+                }
+                if (static_cast<size_t>(i + 1) < n_tiles) {
+                    sm8650::pack_tile_to_nchw_u16(
+                        merged_bayer.data(), img_h, img_w, cfa, grid.tiles[i + 1], grid.tile_size,
+                        ks, handle->npu.input_spec().scale, handle->npu.input_spec().offset,
+                        handle->npu.input_buffer(other));
+                }
+                {
+                    std::lock_guard<std::mutex> wlk(mtx);
+                    job_idx = -1;
+                }
+                cv.notify_one();
+            }
+        });
+
+        bool failed = false;
+        for (size_t i = 0; i < n_tiles; ++i) {
+            {
+                std::lock_guard<std::mutex> wlk(mtx);
+                job_idx = static_cast<int>(i);
+                job_ready = true;
+            }
+            cv.notify_one();
+
+            double ex = 0.0;
+            bool ok_exec = handle->npu.execute_slot(static_cast<int>(i & 1), &ex, &err);
+            npu_ms += ex;
+
+            {
+                std::unique_lock<std::mutex> wlk(mtx);
+                cv.wait(wlk, [&]() { return job_idx == -1; });
+            }
+            if (!ok_exec) {
+                failed = true;
+                break;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> wlk(mtx);
+            stop_worker = true;
+        }
+        cv.notify_one();
+        cpu_worker.join();
+        if (failed) {
+            write_str_buf(err_buf, err_len, "Stage 2 NPU execute failed: " + err);
+            return -3;
+        }
+        const int last_slot = static_cast<int>((n_tiles - 1) & 1);
+        sm8650::unpack_nchw_u16_and_accumulate(
+            handle->npu.output_buffer(last_slot), grid, grid.tiles[n_tiles - 1], cfa, ks,
+            handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
+    }
+
+    const size_t n_px = static_cast<size_t>(img_h) * img_w;
+    std::vector<float> final_bayer(n_px);
+    const float a_sh = (cfg->alpha_shadow > 0.0f || cfg->alpha_highlight > 0.0f) ? cfg->alpha_shadow : 0.85f;
+    const float a_hi = (cfg->alpha_shadow > 0.0f || cfg->alpha_highlight > 0.0f) ? cfg->alpha_highlight : 0.15f;
+    sm8650::finalize_and_blend_bayer(grid, acc, wsum, merged_bayer.data(),
+                                     a_sh, a_hi, 0.04f, 0.35f, final_bayer.data());
+    const double stage2_wall_ms = ms_since(t_s2_0);
+
+    // Optional 16-bit linear Bayer output for DNG saving
+    out->raw_width = img_w;
+    out->raw_height = img_h;
+    if (cfg->save_dng) {
+        auto* raw_out = static_cast<uint16_t*>(std::malloc(n_px * sizeof(uint16_t)));
+        if (!raw_out) {
+            write_str_buf(err_buf, err_len, "Out of memory allocating bayer_u16_out");
+            raw_pipe_free_output(out);
+            return -4;
+        }
+        for (size_t i = 0; i < n_px; ++i) {
+            float v = std::min(1.0f, std::max(0.0f, final_bayer[i]));
+            raw_out[i] = static_cast<uint16_t>(std::lround(v * 65535.0f));
+        }
+        out->bayer_u16_out = raw_out;
+    }
+
+    // Stage 3: Minimal sRGB develop (Phase 3A)
+    double stage3_ms = 0.0;
+    if (cfg->mode != RAW_PIPE_MODE_RAW_ONLY) {
+        auto t_s3 = Clock::now();
+        auto* rgba_out = static_cast<uint8_t*>(std::malloc(n_px * 4));
+        if (!rgba_out) {
+            write_str_buf(err_buf, err_len, "Out of memory allocating sdr_rgba8_out");
+            raw_pipe_free_output(out);
+            return -5;
+        }
+        sm8650::Stage3Params sp;
+        sp.width = img_w;
+        sp.height = img_h;
+        sp.cfa_id = cfg->cfa_id & 3;
+        std::memcpy(sp.as_shot_neutral, cfg->as_shot_neutral, sizeof(sp.as_shot_neutral));
+        std::memcpy(sp.color_matrix1, cfg->color_matrix1, sizeof(sp.color_matrix1));
+        sp.lsc_map = cfg->lsc_map;
+        sp.lsc_w = cfg->lsc_w;
+        sp.lsc_h = cfg->lsc_h;
+        sp.orientation_deg = cfg->orientation_deg;
+
+        int ow = 0, oh = 0;
+        if (!sm8650::develop_stage3_srgb(final_bayer.data(), sp, rgba_out, ow, oh)) {
+            std::free(rgba_out);
+            write_str_buf(err_buf, err_len, "Stage 3 develop_stage3_srgb failed");
+            raw_pipe_free_output(out);
+            return -6;
+        }
+        out->sdr_rgba8_out = rgba_out;
+        out->width = ow;
+        out->height = oh;
+        stage3_ms = ms_since(t_s3);
+    } else {
+        out->width = img_w;
+        out->height = img_h;
+    }
+
+    out->timings.cl_alloc_ms = mt.alloc_ms;
+    out->timings.load_pack_ms = mt.upload_ms;
+    out->timings.hdrplus_align_ms = mt.align_ms;
+    out->timings.hdrplus_wiener_ms = mt.wiener_ms;
+    out->timings.hdrplus_dl_ms = mt.download_ms;
+    out->timings.stage2_wall_ms = stage2_wall_ms;
+    out->timings.stage2_npu_ms = npu_ms;
+    out->timings.stage3_develop_ms = stage3_ms;
+    out->timings.total_ms = ms_since(t_total0);
+    out->timings.n_eff = n_eff;
+
+    OPENISP_LOGI("BURST_DONE %dx%d(%df) n_eff=%.3f alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f "
+                 "s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
+                 img_w, img_h, num_frames, n_eff,
+                 mt.alloc_ms, mt.upload_ms, mt.align_ms, mt.wiener_ms, mt.download_ms,
+                 stage2_wall_ms, npu_ms, stage3_ms, out->timings.total_ms);
+    return 0;
+}
+
+int raw_pipe_patch_dng_mem(const uint8_t* template_dng,
+                           size_t template_size,
+                           const uint16_t* bayer_u16,
+                           int width,
+                           int height,
+                           uint8_t** out_dng,
+                           size_t* out_size,
+                           char* err_buf,
+                           int err_len) {
+    if (!out_dng || !out_size) {
+        write_str_buf(err_buf, err_len, "raw_pipe_patch_dng_mem: out pointers NULL");
+        return -1;
+    }
+    *out_dng = nullptr;
+    *out_size = 0;
+    std::vector<uint8_t> patched;
+    std::string err;
+    if (!sm8650::write_bayer_dng_like_mem(template_dng, template_size, bayer_u16, width, height, patched, &err)) {
+        write_str_buf(err_buf, err_len, err);
+        return -2;
+    }
+    auto* mem = static_cast<uint8_t*>(std::malloc(patched.size()));
+    if (!mem) {
+        write_str_buf(err_buf, err_len, "raw_pipe_patch_dng_mem: OOM");
+        return -3;
+    }
+    std::memcpy(mem, patched.data(), patched.size());
+    *out_dng = mem;
+    *out_size = patched.size();
+    return 0;
+}
+
+void raw_pipe_free_output(RawPipeOutput* out) {
+    if (!out) return;
+    std::free(out->bayer_u16_out);
+    std::free(out->sdr_rgba8_out);
+    std::free(out->gainmap_r8_out);
+    std::memset(out, 0, sizeof(*out));
+}
+
+void raw_pipe_free_buffer(void* ptr) {
+    std::free(ptr);
+}
+
+void raw_pipe_destroy(RawPipeHandle* handle) {
+    delete handle;
+}
+
+}  // extern "C"

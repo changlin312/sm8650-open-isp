@@ -264,6 +264,80 @@ void patch_ifd_levels(std::vector<uint8_t>& buf, bool le, size_t ifd_off) {
     }
 }
 
+bool patch_bayer_dng_buffer(std::vector<uint8_t>& buf,
+                            const uint16_t* bayer_u16,
+                            int width,
+                            int height,
+                            const char* tag_label,
+                            std::string* err) {
+    if (buf.size() < 8) {
+        if (err) *err = std::string("DNG template too small: ") + tag_label;
+        return false;
+    }
+    const bool le = (buf[0] == 'I' && buf[1] == 'I');
+    if (!le && !(buf[0] == 'M' && buf[1] == 'M')) {
+        if (err) *err = std::string("Invalid TIFF endian marker: ") + tag_label;
+        return false;
+    }
+    uint32_t ifd0_off = read_u32(buf.data() + 4, le);
+    size_t raw_ifd_off = 0;
+    std::map<uint16_t, IfdEntry> ifd0, raw_ifd;
+    find_raw_ifd(buf, le, ifd0_off, raw_ifd_off, ifd0, raw_ifd);
+
+    if (!raw_ifd.count(256) || !raw_ifd.count(257)) {
+        if (err) *err = std::string("DNG template missing width/height tags: ") + tag_label;
+        return false;
+    }
+    const int rw = static_cast<int>(read_entry_as_u32(buf, le, raw_ifd[256])[0]);
+    const int rh = static_cast<int>(read_entry_as_u32(buf, le, raw_ifd[257])[0]);
+    if (rw != width || rh != height) {
+        if (err) {
+            *err = "write_bayer_dng_like shape mismatch: expected " + std::to_string(rw) + "x" +
+                   std::to_string(rh) + ", got " + std::to_string(width) + "x" + std::to_string(height);
+        }
+        return false;
+    }
+
+    if (!raw_ifd.count(273) || !raw_ifd.count(279)) {
+        if (err) *err = std::string("Reference DNG is not strip-based: ") + tag_label;
+        return false;
+    }
+    auto offs = read_entry_as_u32(buf, le, raw_ifd[273]);
+    auto cnts = read_entry_as_u32(buf, le, raw_ifd[279]);
+    const size_t n_px = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t expected_bytes = n_px * 2;
+    size_t cursor = 0;
+    for (size_t i = 0; i < offs.size() && i < cnts.size(); ++i) {
+        if (static_cast<size_t>(offs[i]) + cnts[i] > buf.size() || cursor + cnts[i] > expected_bytes) {
+            if (err) *err = "Strip write out of bounds";
+            return false;
+        }
+        if (le) {
+            std::memcpy(buf.data() + offs[i],
+                        reinterpret_cast<const uint8_t*>(bayer_u16) + cursor,
+                        cnts[i]);
+        } else {
+            const size_t px_start = cursor / 2;
+            const size_t px_cnt = cnts[i] / 2;
+            uint8_t* dst = buf.data() + offs[i];
+            for (size_t p = 0; p < px_cnt; ++p) {
+                write_u16(dst + p * 2, bayer_u16[px_start + p], false);
+            }
+        }
+        cursor += cnts[i];
+    }
+    if (cursor != expected_bytes) {
+        if (err) *err = "Strip byte total mismatch";
+        return false;
+    }
+
+    patch_ifd_levels(buf, le, ifd0_off);
+    if (raw_ifd_off != ifd0_off) {
+        patch_ifd_levels(buf, le, raw_ifd_off);
+    }
+    return true;
+}
+
 }  // namespace
 
 bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out, std::string* err) {
@@ -535,55 +609,33 @@ bool write_bayer_dng_like(const std::string& ref_dng_path,
                           std::string* err) {
     std::vector<uint8_t> buf;
     if (!read_file_bytes(ref_dng_path, buf, err)) return false;
-    const bool le = (buf[0] == 'I' && buf[1] == 'I');
-    uint32_t ifd0_off = read_u32(buf.data() + 4, le);
-    size_t raw_ifd_off = 0;
-    std::map<uint16_t, IfdEntry> ifd0, raw_ifd;
-    find_raw_ifd(buf, le, ifd0_off, raw_ifd_off, ifd0, raw_ifd);
-
-    const int rw = static_cast<int>(read_entry_as_u32(buf, le, raw_ifd[256])[0]);
-    const int rh = static_cast<int>(read_entry_as_u32(buf, le, raw_ifd[257])[0]);
-    if (rw != width || rh != height) {
-        if (err) {
-            *err = "write_bayer_dng_like shape mismatch: expected " + std::to_string(rw) + "x" +
-                   std::to_string(rh) + ", got " + std::to_string(width) + "x" + std::to_string(height);
-        }
-        return false;
-    }
 
     const size_t n_px = static_cast<size_t>(width) * static_cast<size_t>(height);
-    std::vector<uint8_t> raw_bytes(n_px * 2);
+    std::vector<uint16_t> raw_u16(n_px);
     for (size_t i = 0; i < n_px; ++i) {
         float v = std::min(1.0f, std::max(0.0f, bayer_01[i]));
-        uint16_t u = static_cast<uint16_t>(std::lround(v * 65535.0f));
-        write_u16(raw_bytes.data() + i * 2, u, le);
+        raw_u16[i] = static_cast<uint16_t>(std::lround(v * 65535.0f));
     }
 
-    if (!raw_ifd.count(273) || !raw_ifd.count(279)) {
-        if (err) *err = "Reference DNG is not strip-based: " + ref_dng_path;
+    if (!patch_bayer_dng_buffer(buf, raw_u16.data(), width, height, ref_dng_path.c_str(), err)) {
         return false;
-    }
-    auto offs = read_entry_as_u32(buf, le, raw_ifd[273]);
-    auto cnts = read_entry_as_u32(buf, le, raw_ifd[279]);
-    size_t cursor = 0;
-    for (size_t i = 0; i < offs.size() && i < cnts.size(); ++i) {
-        if (static_cast<size_t>(offs[i]) + cnts[i] > buf.size() || cursor + cnts[i] > raw_bytes.size()) {
-            if (err) *err = "Strip write out of bounds";
-            return false;
-        }
-        std::memcpy(buf.data() + offs[i], raw_bytes.data() + cursor, cnts[i]);
-        cursor += cnts[i];
-    }
-    if (cursor != raw_bytes.size()) {
-        if (err) *err = "Strip byte total mismatch";
-        return false;
-    }
-
-    patch_ifd_levels(buf, le, ifd0_off);
-    if (raw_ifd_off != ifd0_off) {
-        patch_ifd_levels(buf, le, raw_ifd_off);
     }
     return write_file_bytes(out_dng_path, buf.data(), buf.size(), err);
+}
+
+bool write_bayer_dng_like_mem(const uint8_t* template_dng_bytes,
+                              size_t template_size,
+                              const uint16_t* bayer_u16,
+                              int width,
+                              int height,
+                              std::vector<uint8_t>& out_dng_bytes,
+                              std::string* err) {
+    if (!template_dng_bytes || template_size < 8 || !bayer_u16) {
+        if (err) *err = "write_bayer_dng_like_mem invalid null/small argument";
+        return false;
+    }
+    out_dng_bytes.assign(template_dng_bytes, template_dng_bytes + template_size);
+    return patch_bayer_dng_buffer(out_dng_bytes, bayer_u16, width, height, "<mem_template>", err);
 }
 
 void pack_bayer_4ch_planar(const float* bayer,

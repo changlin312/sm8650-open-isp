@@ -46,6 +46,17 @@ bool write_bayer_dng_like(const std::string& ref_dng_path,
                           const std::string& out_dng_path,
                           std::string* err = nullptr);
 
+// In-memory variant: clone uncompressed 16-bit DNG template bytes (e.g. from Android DngCreator),
+// write pre-quantized linear [0, 65535] u16 bayer pixels into raw strips, and patch
+// BlackLevel -> 0 / WhiteLevel -> 65535 in both IFD0 and Raw SubIFD.
+bool write_bayer_dng_like_mem(const uint8_t* template_dng_bytes,
+                              size_t template_size,
+                              const uint16_t* bayer_u16,
+                              int width,
+                              int height,
+                              std::vector<uint8_t>& out_dng_bytes,
+                              std::string* err = nullptr);
+
 // Pack (H, W) Bayer into canonical planar 4-ch (4, H/2, W/2) order [R, Gr, Gb, B].
 void pack_bayer_4ch_planar(const float* bayer,
                            int width,
