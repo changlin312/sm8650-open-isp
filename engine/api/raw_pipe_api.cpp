@@ -3,6 +3,7 @@
 #include "../core/bayer_tiler.h"
 #include "../core/dng_io.h"
 #include "../core/hp3_ksigma.h"
+#include "../develop/hdr_iso21496.h"
 #include "../develop/isp_stage3.h"
 #include "../gpu/hdrplus_opencl.h"
 #include "../npu/qnn_htp_runner.h"
@@ -387,9 +388,72 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         out->bayer_u16_out = raw_out;
     }
 
-    // Stage 3: Minimal sRGB develop (Phase 3A)
+    // Stage 3: HNCS-inspired Display P3 + optional ISO 21496-1 Gain Map (Phase 3B)
     double stage3_ms = 0.0;
-    if (cfg->mode != RAW_PIPE_MODE_RAW_ONLY) {
+    int ccm_mode_used = -1;
+    float p3_mat_log[9] = {};
+    if (cfg->mode == RAW_PIPE_MODE_STANDARD_HDR) {
+        auto t_s3 = Clock::now();
+        auto* rgba_out = static_cast<uint8_t*>(std::malloc(n_px * 4));
+        if (!rgba_out) {
+            write_str_buf(err_buf, err_len, "Out of memory allocating sdr_rgba8_out");
+            raw_pipe_free_output(out);
+            return -5;
+        }
+        const bool want_gm = (cfg->hdr_headroom_stops > 0.01f);
+        uint8_t* gm_out = nullptr;
+        if (want_gm) {
+            const size_t gm_bytes = static_cast<size_t>(img_w / 2) * static_cast<size_t>(img_h / 2);
+            gm_out = static_cast<uint8_t*>(std::malloc(gm_bytes));
+            if (!gm_out) {
+                std::free(rgba_out);
+                write_str_buf(err_buf, err_len, "Out of memory allocating gainmap_r8_out");
+                raw_pipe_free_output(out);
+                return -5;
+            }
+        }
+        sm8650::HdrDevelopParams hp;
+        hp.width = img_w;
+        hp.height = img_h;
+        hp.cfa_id = cfg->cfa_id & 3;
+        std::memcpy(hp.as_shot_neutral, cfg->as_shot_neutral, sizeof(hp.as_shot_neutral));
+        std::memcpy(hp.color_matrix1, cfg->color_matrix1, sizeof(hp.color_matrix1));
+        std::memcpy(hp.color_matrix2, cfg->color_matrix2, sizeof(hp.color_matrix2));
+        std::memcpy(hp.color_correction_transform, cfg->color_correction_transform,
+                    sizeof(hp.color_correction_transform));
+        hp.lsc_map = cfg->lsc_map;
+        hp.lsc_w = cfg->lsc_w;
+        hp.lsc_h = cfg->lsc_h;
+        hp.orientation_deg = cfg->orientation_deg;
+        hp.hdr_headroom_stops = cfg->hdr_headroom_stops;
+        const float boost = (cfg->post_raw_boost > 0.0f) ? cfg->post_raw_boost : 1.0f;
+        hp.exposure_scale = std::min(2.5f, std::max(1.0f, boost * 1.18f));
+
+        int ow = 0, oh = 0;
+        sm8650::HdrGainMapMeta gm_meta;
+        if (!sm8650::develop_stage3_hncs_hdr(final_bayer.data(), hp, rgba_out, ow, oh, gm_out, gm_meta)) {
+            std::free(rgba_out);
+            std::free(gm_out);
+            write_str_buf(err_buf, err_len, "Stage 3 develop_stage3_hncs_hdr failed");
+            raw_pipe_free_output(out);
+            return -6;
+        }
+        out->sdr_rgba8_out = rgba_out;
+        out->gainmap_r8_out = gm_out;
+        out->width = ow;
+        out->height = oh;
+        out->gainmap_w = gm_meta.gainmap_w;
+        out->gainmap_h = gm_meta.gainmap_h;
+        out->gm_ratio_min = gm_meta.ratio_min;
+        out->gm_ratio_max = gm_meta.ratio_max;
+        out->gm_gamma = gm_meta.gamma;
+        out->gm_offset_sdr = gm_meta.eps_sdr;
+        out->gm_offset_hdr = gm_meta.eps_hdr;
+        out->gm_headroom_stops = gm_meta.headroom_stops;
+        ccm_mode_used = gm_meta.ccm_mode_used;
+        std::memcpy(p3_mat_log, gm_meta.resolved_p3_matrix, sizeof(p3_mat_log));
+        stage3_ms = ms_since(t_s3);
+    } else if (cfg->mode == RAW_PIPE_MODE_FILM_SIM) {
         auto t_s3 = Clock::now();
         auto* rgba_out = static_cast<uint8_t*>(std::malloc(n_px * 4));
         if (!rgba_out) {
@@ -435,9 +499,15 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     out->timings.total_ms = ms_since(t_total0);
     out->timings.n_eff = n_eff;
 
-    OPENISP_LOGI("BURST_DONE %dx%d(%df) n_eff=%.3f alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f "
-                 "s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
-                 img_w, img_h, num_frames, n_eff,
+    const char* ccm_name = (ccm_mode_used == 1) ? "DYNAMIC_CCT"
+                         : ((ccm_mode_used == 2) ? "DNG_CM1_CM2_BRADFORD"
+                         : ((ccm_mode_used == 0) ? "IDENTITY" : "N/A"));
+    (void)ccm_name;
+    OPENISP_LOGI("BURST_DONE %dx%d(%df) n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
+                 "alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
+                 img_w, img_h, num_frames, n_eff, ccm_name,
+                 p3_mat_log[0], p3_mat_log[1], p3_mat_log[2],
+                 p3_mat_log[0], p3_mat_log[4], p3_mat_log[8],
                  mt.alloc_ms, mt.upload_ms, mt.align_ms, mt.wiener_ms, mt.download_ms,
                  stage2_wall_ms, npu_ms, stage3_ms, out->timings.total_ms);
     return 0;

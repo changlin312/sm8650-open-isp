@@ -1,0 +1,788 @@
+#include "hdr_iso21496.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+namespace sm8650 {
+
+namespace {
+
+inline float clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+inline float clamp01(float v) {
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
+inline int clamp_i(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+inline float smoothstep(float e0, float e1, float x) {
+    float t = clamp01((x - e0) / std::max(1e-6f, e1 - e0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline float lerpf(float a, float b, float t) {
+    return a + (b - a) * t;
+}
+
+const uint8_t* get_p3_srgb_lut() {
+    static uint8_t lut[4096];
+    static bool init = false;
+    if (!init) {
+        for (int i = 0; i < 4096; ++i) {
+            double x = static_cast<double>(i) / 4095.0;
+            double y = (x <= 0.0031308) ? (12.92 * x)
+                                        : (1.055 * std::pow(x, 1.0 / 2.4) - 0.055);
+            int q = static_cast<int>(std::llround(std::min(1.0, std::max(0.0, y)) * 255.0));
+            lut[i] = static_cast<uint8_t>(clamp_i(q, 0, 255));
+        }
+        init = true;
+    }
+    return lut;
+}
+
+bool invert_3x3(const double m[9], double inv[9]) {
+    const double a = m[0], b = m[1], c = m[2];
+    const double d = m[3], e = m[4], f = m[5];
+    const double g = m[6], h = m[7], i = m[8];
+
+    const double A = (e * i - f * h);
+    const double B = -(d * i - f * g);
+    const double C = (d * h - e * g);
+    const double D = -(b * i - c * h);
+    const double E = (a * i - c * g);
+    const double F = -(a * h - b * g);
+    const double G = (b * f - c * e);
+    const double H = -(a * f - c * d);
+    const double I = (a * e - b * d);
+
+    const double det = a * A + b * B + c * C;
+    if (std::fabs(det) < 1e-6) return false;
+    const double idet = 1.0 / det;
+
+    inv[0] = A * idet; inv[1] = D * idet; inv[2] = G * idet;
+    inv[3] = B * idet; inv[4] = E * idet; inv[5] = H * idet;
+    inv[6] = C * idet; inv[7] = F * idet; inv[8] = I * idet;
+    return true;
+}
+
+void mat3_mul(const double a[9], const double b[9], double out[9]) {
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            double s = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                s += a[r * 3 + k] * b[k * 3 + c];
+            }
+            out[r * 3 + c] = s;
+        }
+    }
+}
+
+double xyz_to_cct_mccamy(const double xyz[3]) {
+    const double sum = xyz[0] + xyz[1] + xyz[2];
+    if (sum < 1e-8) return 5000.0;
+    const double x = xyz[0] / sum;
+    const double y = xyz[1] / sum;
+    const double denom = 0.1858 - y;
+    if (std::fabs(denom) < 1e-6) return 5000.0;
+    const double n = (x - 0.3320) / denom;
+    double cct = 449.0 * n * n * n + 3525.0 * n * n + 6823.3 * n + 5520.33;
+    return std::min(15000.0, std::max(1800.0, cct));
+}
+
+// Resolve WB_Camera -> Linear Display P3 (D65) matrix.
+// Priority 1 (DYNAMIC_CCT=1): Camera2 dynamic COLOR_CORRECTION_TRANSFORM (WB_Cam -> Linear sRGB)
+//   left-multiplied by exact M_sRGB_to_DisplayP3 (preserves wide gamut without premature sRGB clip).
+// Priority 2 (DNG_CM1_CM2_BRADFORD=2): DNG Ch.6 CM1<->CM2 inverse-CCT interpolation + Bradford
+//   chromatic adaptation + right-multiply diag(ASN), scaled by a single scalar (no row-norm hack).
+// Priority 3 (IDENTITY=0): Fallback M_sRGB_to_DisplayP3.
+int build_wb_cam_to_display_p3_matrix(const HdrDevelopParams& p, float out_m[9]) {
+    static const double kSrgbToDisplayP3[9] = {
+        0.8224621, 0.1775380, 0.0000000,
+        0.0331941, 0.9668058, 0.0000000,
+        0.0170827, 0.0723974, 0.9105199
+    };
+    static const double kXyzD50ToDisplayP3[9] = {
+         2.4041230, -0.9898427, -0.3976370,
+        -0.8422146,  1.7988147,  0.0160547,
+         0.0481762, -0.0973554,  1.2732340
+    };
+    static const double kBradford[9] = {
+         0.8951,  0.2664, -0.1614,
+        -0.7502,  1.7135,  0.0367,
+         0.0389, -0.0685,  1.0296
+    };
+    static const double kBradfordInv[9] = {
+         0.9869929, -0.1470543,  0.1599627,
+         0.4323053,  0.5183603,  0.0492912,
+        -0.0085287,  0.0400428,  0.9684867
+    };
+
+    // Priority 1: Dynamic COLOR_CORRECTION_TRANSFORM (WB_Cam -> Linear sRGB)
+    bool cct_finite = true;
+    double l1_from_id = 0.0;
+    double cct_row_sums[3] = {};
+    double cct[9];
+    for (int i = 0; i < 9; ++i) {
+        cct[i] = static_cast<double>(p.color_correction_transform[i]);
+        if (!std::isfinite(cct[i])) cct_finite = false;
+    }
+    if (cct_finite) {
+        for (int r = 0; r < 3; ++r) {
+            double rs = cct[r * 3 + 0] + cct[r * 3 + 1] + cct[r * 3 + 2];
+            cct_row_sums[r] = rs;
+            for (int c = 0; c < 3; ++c) {
+                double id = (r == c) ? 1.0 : 0.0;
+                l1_from_id += std::fabs(cct[r * 3 + c] - id);
+            }
+        }
+        bool valid_rows = (cct_row_sums[0] >= 0.80 && cct_row_sums[0] <= 1.20 &&
+                           cct_row_sums[1] >= 0.80 && cct_row_sums[1] <= 1.20 &&
+                           cct_row_sums[2] >= 0.80 && cct_row_sums[2] <= 1.20);
+        if (valid_rows && l1_from_id > 0.05) {
+            double cct_n[9];
+            for (int r = 0; r < 3; ++r) {
+                double irs = 1.0 / cct_row_sums[r];
+                cct_n[r * 3 + 0] = cct[r * 3 + 0] * irs;
+                cct_n[r * 3 + 1] = cct[r * 3 + 1] * irs;
+                cct_n[r * 3 + 2] = cct[r * 3 + 2] * irs;
+            }
+            double prod[9];
+            mat3_mul(kSrgbToDisplayP3, cct_n, prod);
+            for (int i = 0; i < 9; ++i) out_m[i] = static_cast<float>(prod[i]);
+            return 1;
+        }
+    }
+
+    // Priority 2: DNG Ch.6 CM1 <-> CM2 CCT interpolation + Bradford + diag(ASN)
+    bool has_cm1 = false, has_cm2 = false;
+    double cm1[9], cm2[9];
+    for (int i = 0; i < 9; ++i) {
+        cm1[i] = static_cast<double>(p.color_matrix1[i]);
+        cm2[i] = static_cast<double>(p.color_matrix2[i]);
+        if (std::fabs(cm1[i]) > 1e-6) has_cm1 = true;
+        if (std::fabs(cm2[i]) > 1e-6) has_cm2 = true;
+    }
+    if (has_cm1) {
+        const double asn[3] = {
+            std::max(1e-4, static_cast<double>(p.as_shot_neutral[0])),
+            std::max(1e-4, static_cast<double>(p.as_shot_neutral[1])),
+            std::max(1e-4, static_cast<double>(p.as_shot_neutral[2]))
+        };
+        double cm[9];
+        double cm_inv[9];
+        std::memcpy(cm, cm1, sizeof(cm));
+        if (has_cm2) {
+            double T = 5000.0;
+            const double inv_T1 = 1.0 / 6504.0;  // D65
+            const double inv_T2 = 1.0 / 2856.0;  // StdA
+            for (int it = 0; it < 8; ++it) {
+                double g = ((1.0 / T) - inv_T1) / (inv_T2 - inv_T1);
+                g = std::min(1.0, std::max(0.0, g));
+                for (int i = 0; i < 9; ++i) {
+                    cm[i] = (1.0 - g) * cm1[i] + g * cm2[i];
+                }
+                if (!invert_3x3(cm, cm_inv)) break;
+                double xyz_w[3] = {
+                    cm_inv[0] * asn[0] + cm_inv[1] * asn[1] + cm_inv[2] * asn[2],
+                    cm_inv[3] * asn[0] + cm_inv[4] * asn[1] + cm_inv[5] * asn[2],
+                    cm_inv[6] * asn[0] + cm_inv[7] * asn[1] + cm_inv[8] * asn[2]
+                };
+                T = xyz_to_cct_mccamy(xyz_w);
+            }
+        }
+        if (invert_3x3(cm, cm_inv)) {
+            double xyz_w[3] = {
+                cm_inv[0] * asn[0] + cm_inv[1] * asn[1] + cm_inv[2] * asn[2],
+                cm_inv[3] * asn[0] + cm_inv[4] * asn[1] + cm_inv[5] * asn[2],
+                cm_inv[6] * asn[0] + cm_inv[7] * asn[1] + cm_inv[8] * asn[2]
+            };
+            if (std::fabs(xyz_w[1]) > 1e-6) {
+                xyz_w[0] /= xyz_w[1];
+                xyz_w[2] /= xyz_w[1];
+                xyz_w[1] = 1.0;
+
+                static const double kD50[3] = {0.96422, 1.0, 0.82521};
+                double src_c[3], dst_c[3];
+                for (int r = 0; r < 3; ++r) {
+                    src_c[r] = kBradford[r * 3 + 0] * xyz_w[0] +
+                               kBradford[r * 3 + 1] * xyz_w[1] +
+                               kBradford[r * 3 + 2] * xyz_w[2];
+                    dst_c[r] = kBradford[r * 3 + 0] * kD50[0] +
+                               kBradford[r * 3 + 1] * kD50[1] +
+                               kBradford[r * 3 + 2] * kD50[2];
+                }
+                if (std::fabs(src_c[0]) > 1e-6 && std::fabs(src_c[1]) > 1e-6 && std::fabs(src_c[2]) > 1e-6) {
+                    double diag_b[9] = {
+                        (dst_c[0] / src_c[0]) * kBradford[0], (dst_c[0] / src_c[0]) * kBradford[1], (dst_c[0] / src_c[0]) * kBradford[2],
+                        (dst_c[1] / src_c[1]) * kBradford[3], (dst_c[1] / src_c[1]) * kBradford[4], (dst_c[1] / src_c[1]) * kBradford[5],
+                        (dst_c[2] / src_c[2]) * kBradford[6], (dst_c[2] / src_c[2]) * kBradford[7], (dst_c[2] / src_c[2]) * kBradford[8]
+                    };
+                    double m_ca[9], m_cam_d50[9], m_p3_unwb[9];
+                    mat3_mul(kBradfordInv, diag_b, m_ca);
+                    mat3_mul(m_ca, cm_inv, m_cam_d50);
+                    mat3_mul(kXyzD50ToDisplayP3, m_cam_d50, m_p3_unwb);
+                    // Right-multiply by diag(ASN) to cancel pre-applied WB diag(1/ASN)
+                    double prod[9];
+                    for (int r = 0; r < 3; ++r) {
+                        prod[r * 3 + 0] = m_p3_unwb[r * 3 + 0] * asn[0];
+                        prod[r * 3 + 1] = m_p3_unwb[r * 3 + 1] * asn[1];
+                        prod[r * 3 + 2] = m_p3_unwb[r * 3 + 2] * asn[2];
+                    }
+                    double mean_rs = ((prod[0] + prod[1] + prod[2]) +
+                                      (prod[3] + prod[4] + prod[5]) +
+                                      (prod[6] + prod[7] + prod[8])) / 3.0;
+                    if (std::fabs(mean_rs) > 1e-6) {
+                        double scale = 1.0 / mean_rs;
+                        for (int i = 0; i < 9; ++i) out_m[i] = static_cast<float>(prod[i] * scale);
+                        return 2;
+                    }
+                }
+            }
+        }
+    }
+
+    // Priority 3: Identity sRGB -> Display P3
+    for (int i = 0; i < 9; ++i) out_m[i] = static_cast<float>(kSrgbToDisplayP3[i]);
+    return 0;
+}
+
+inline int cfa_phase(int y, int x, int cfa_id) {
+    const int idx = ((y & 1) << 1) | (x & 1);
+    static const int kLut[4][4] = {
+        {2, 3, 0, 1},  // cfa_id=0 GBRG: (0,0)=G_B, (0,1)=B,   (1,0)=R,   (1,1)=G_R
+        {0, 1, 2, 3},  // cfa_id=1 RGGB: (0,0)=R,   (0,1)=G_R, (1,0)=G_B, (1,1)=B
+        {1, 0, 3, 2},  // cfa_id=2 GRBG: (0,0)=G_R, (0,1)=R,   (1,0)=B,   (1,1)=G_B
+        {3, 2, 1, 0},  // cfa_id=3 BGGR: (0,0)=B,   (0,1)=G_B, (1,0)=G_R, (1,1)=R
+    };
+    return kLut[cfa_id & 3][idx];
+}
+
+inline int lsc_channel_for_phase(int phase) {
+    switch (phase) {
+        case 0: return 0;  // R
+        case 1: return 1;  // G_R / G_even
+        case 2: return 2;  // G_B / G_odd
+        default: return 3; // B
+    }
+}
+
+inline float sample_lsc_gain(const float* lsc_map, int lsc_w, int lsc_h,
+                             float u, float v, int ch) {
+    float fx = u * static_cast<float>(lsc_w - 1);
+    float fy = v * static_cast<float>(lsc_h - 1);
+    int x0 = clamp_i(static_cast<int>(fx), 0, lsc_w - 2);
+    int y0 = clamp_i(static_cast<int>(fy), 0, lsc_h - 2);
+    float tx = fx - static_cast<float>(x0);
+    float ty = fy - static_cast<float>(y0);
+
+    float g00 = lsc_map[(y0 * lsc_w + x0) * 4 + ch];
+    float g10 = lsc_map[(y0 * lsc_w + x0 + 1) * 4 + ch];
+    float g01 = lsc_map[((y0 + 1) * lsc_w + x0) * 4 + ch];
+    float g11 = lsc_map[((y0 + 1) * lsc_w + x0 + 1) * 4 + ch];
+
+    float g0 = g00 + (g10 - g00) * tx;
+    float g1 = g01 + (g11 - g01) * tx;
+    return g0 + (g1 - g0) * ty;
+}
+
+inline void malvar_demosaic_pixel(const float* src, int W, int H, int y, int x, int cfa_id,
+                                  float& r_cam, float& g_cam, float& b_cam) {
+    const int ym2 = clamp_i(y - 2, 0, H - 1);
+    const int ym1 = clamp_i(y - 1, 0, H - 1);
+    const int yp1 = clamp_i(y + 1, 0, H - 1);
+    const int yp2 = clamp_i(y + 2, 0, H - 1);
+    const int xm2 = clamp_i(x - 2, 0, W - 1);
+    const int xm1 = clamp_i(x - 1, 0, W - 1);
+    const int xp1 = clamp_i(x + 1, 0, W - 1);
+    const int xp2 = clamp_i(x + 2, 0, W - 1);
+
+    const float* rm2 = src + static_cast<size_t>(ym2) * W;
+    const float* rm1 = src + static_cast<size_t>(ym1) * W;
+    const float* r0  = src + static_cast<size_t>(y)   * W;
+    const float* rp1 = src + static_cast<size_t>(yp1) * W;
+    const float* rp2 = src + static_cast<size_t>(yp2) * W;
+
+    const float C  = r0[x];
+    const float N  = rm1[x];
+    const float S  = rp1[x];
+    const float Wp = r0[xm1];
+    const float E  = r0[xp1];
+    const float NN = rm2[x];
+    const float SS = rp2[x];
+    const float WW = r0[xm2];
+    const float EE = r0[xp2];
+    const float NW = rm1[xm1];
+    const float NE = rm1[xp1];
+    const float SW = rp1[xm1];
+    const float SE = rp1[xp1];
+
+    const int ph = cfa_phase(y, x, cfa_id);
+    if (ph == 0) {
+        r_cam = C;
+        g_cam = (4.0f * C + 2.0f * (N + S + E + Wp) - (NN + SS + EE + WW)) * 0.125f;
+        b_cam = (12.0f * C + 4.0f * (NW + NE + SW + SE) - 3.0f * (NN + SS + EE + WW)) * 0.0625f;
+    } else if (ph == 1) {
+        g_cam = C;
+        r_cam = (10.0f * C + 8.0f * (Wp + E) - 2.0f * (NW + NE + SW + SE + WW + EE) + (NN + SS)) * 0.0625f;
+        b_cam = (10.0f * C + 8.0f * (N + S) - 2.0f * (NW + NE + SW + SE + NN + SS) + (WW + EE)) * 0.0625f;
+    } else if (ph == 2) {
+        g_cam = C;
+        r_cam = (10.0f * C + 8.0f * (N + S) - 2.0f * (NW + NE + SW + SE + NN + SS) + (WW + EE)) * 0.0625f;
+        b_cam = (10.0f * C + 8.0f * (Wp + E) - 2.0f * (NW + NE + SW + SE + WW + EE) + (NN + SS)) * 0.0625f;
+    } else {
+        b_cam = C;
+        g_cam = (4.0f * C + 2.0f * (N + S + E + Wp) - (NN + SS + EE + WW)) * 0.125f;
+        r_cam = (12.0f * C + 4.0f * (NW + NE + SW + SE) - 3.0f * (NN + SS + EE + WW)) * 0.0625f;
+    }
+}
+
+// HNCS-inspired C1 continuous photographic S-curve:
+//   - Grounded power-law toe/midtone contrast around x_ref=0.22 (gamma_s=1.20)
+//   - Exact C1-matched rational shoulder above knee k=0.50 (soft highlight roll-off)
+inline float hncs_sdr_curve(float x) {
+    constexpr float x_ref = 0.22f;
+    constexpr float gamma_s = 1.20f;
+    constexpr float k = 0.50f;
+    constexpr float head = 1.0f - k; // 0.50
+    if (x <= 0.0f) return 0.0f;
+    const float x_s = x_ref * std::pow(x / x_ref, gamma_s);
+    if (x_s <= k) return x_s;
+    const float t = x_s - k;
+    return k + head * t / (t + head);
+}
+
+// HDR highlight extension curve (zero fake midtone/shadow lift)
+inline float hncs_hdr_curve(float x, float y_sdr, float max_hdr) {
+    constexpr float k_hdr = 0.62f;
+    if (x <= k_hdr || max_hdr <= 1.01f) return y_sdr;
+    const float y0 = hncs_sdr_curve(k_hdr);
+    const float t = x - k_hdr;
+    const float span = std::max(0.05f, max_hdr - y0);
+    return y0 + span * t / (t + span);
+}
+
+const float* apply_unclamped_lsc_if_enabled(const float* bayer_01,
+                                            const HdrDevelopParams& p,
+                                            std::vector<float>& lsc_buf) {
+    const int W = p.width;
+    const int H = p.height;
+    const int cfa_id = p.cfa_id & 3;
+    if (!(p.lsc_map != nullptr && p.lsc_w >= 2 && p.lsc_h >= 2)) {
+        return bayer_01;
+    }
+    lsc_buf.resize(static_cast<size_t>(H) * W);
+    const float inv_wm1 = 1.0f / static_cast<float>(W - 1);
+    const float inv_hm1 = 1.0f / static_cast<float>(H - 1);
+    const int n_threads = std::min<int>(6, std::max<int>(1, H / 128));
+    auto lsc_worker = [&](int t) {
+        int y0 = (H * t) / n_threads;
+        int y1 = (H * (t + 1)) / n_threads;
+        for (int y = y0; y < y1; ++y) {
+            float v = static_cast<float>(y) * inv_hm1;
+            size_t row_off = static_cast<size_t>(y) * W;
+            for (int x = 0; x < W; ++x) {
+                float u = static_cast<float>(x) * inv_wm1;
+                int ch = lsc_channel_for_phase(cfa_phase(y, x, cfa_id));
+                float g = sample_lsc_gain(p.lsc_map, p.lsc_w, p.lsc_h, u, v, ch);
+                lsc_buf[row_off + x] = std::max(0.0f, bayer_01[row_off + x] * g);
+            }
+        }
+    };
+    if (n_threads <= 1) {
+        lsc_worker(0);
+    } else {
+        std::vector<std::thread> ths;
+        ths.reserve(n_threads);
+        for (int t = 0; t < n_threads; ++t) ths.emplace_back(lsc_worker, t);
+        for (auto& th : ths) th.join();
+    }
+    return lsc_buf.data();
+}
+
+void compute_normalized_wb_gains(const float as_shot_neutral[3],
+                                 float& wb_r, float& wb_g, float& wb_b) {
+    wb_r = 1.0f / std::max(as_shot_neutral[0], 1e-4f);
+    wb_g = 1.0f / std::max(as_shot_neutral[1], 1e-4f);
+    wb_b = 1.0f / std::max(as_shot_neutral[2], 1e-4f);
+    const float wb_min = std::min(wb_r, std::min(wb_g, wb_b));
+    if (wb_min > 1e-6f) {
+        wb_r /= wb_min;
+        wb_g /= wb_min;
+        wb_b /= wb_min;
+    }
+}
+
+}  // namespace
+
+bool develop_linear_display_p3_f32(const float* bayer_01,
+                                   const HdrDevelopParams& p,
+                                   float* out_p3_rgb_f32,
+                                   int* out_ccm_mode,
+                                   float* out_resolved_p3_matrix) {
+    if (!bayer_01 || !out_p3_rgb_f32 || p.width < 4 || p.height < 4) return false;
+    const int W = p.width;
+    const int H = p.height;
+    const int cfa_id = p.cfa_id & 3;
+
+    std::vector<float> lsc_buf;
+    const float* src = apply_unclamped_lsc_if_enabled(bayer_01, p, lsc_buf);
+
+    float wb_r, wb_g, wb_b;
+    compute_normalized_wb_gains(p.as_shot_neutral, wb_r, wb_g, wb_b);
+
+    float ccm[9];
+    const int ccm_mode = build_wb_cam_to_display_p3_matrix(p, ccm);
+    if (out_ccm_mode) *out_ccm_mode = ccm_mode;
+    if (out_resolved_p3_matrix) std::memcpy(out_resolved_p3_matrix, ccm, sizeof(ccm));
+
+    const int n_threads = std::min<int>(6, std::max<int>(1, H / 128));
+    auto worker = [&](int t) {
+        int y0 = (H * t) / n_threads;
+        int y1 = (H * (t + 1)) / n_threads;
+        for (int y = y0; y < y1; ++y) {
+            float* dst = out_p3_rgb_f32 + static_cast<size_t>(y) * W * 3;
+            for (int x = 0; x < W; ++x) {
+                float rc, gc, bc;
+                malvar_demosaic_pixel(src, W, H, y, x, cfa_id, rc, gc, bc);
+                float rw = std::max(0.0f, rc) * wb_r;
+                float gw = std::max(0.0f, gc) * wb_g;
+                float bw = std::max(0.0f, bc) * wb_b;
+                float clip_t = smoothstep(0.92f, 0.995f, gc);
+                if (clip_t > 0.0f) {
+                    rw = lerpf(rw, std::min(rw, gw), clip_t);
+                    bw = lerpf(bw, std::min(bw, gw), clip_t);
+                }
+                dst[x * 3 + 0] = std::max(0.0f, ccm[0] * rw + ccm[1] * gw + ccm[2] * bw);
+                dst[x * 3 + 1] = std::max(0.0f, ccm[3] * rw + ccm[4] * gw + ccm[5] * bw);
+                dst[x * 3 + 2] = std::max(0.0f, ccm[6] * rw + ccm[7] * gw + ccm[8] * bw);
+            }
+        }
+    };
+    if (n_threads <= 1) {
+        worker(0);
+    } else {
+        std::vector<std::thread> ths;
+        ths.reserve(n_threads);
+        for (int t = 0; t < n_threads; ++t) ths.emplace_back(worker, t);
+        for (auto& th : ths) th.join();
+    }
+    return true;
+}
+
+bool develop_stage3_hncs_hdr(const float* bayer_01,
+                             const HdrDevelopParams& p,
+                             uint8_t* out_rgba8,
+                             int& out_w,
+                             int& out_h,
+                             uint8_t* out_gainmap_r8,
+                             HdrGainMapMeta& out_gm) {
+    out_gm = {};
+    if (!bayer_01 || !out_rgba8 || p.width < 4 || p.height < 4) return false;
+
+    const int W = p.width;
+    const int H = p.height;
+    const int cfa_id = p.cfa_id & 3;
+    const int rot = ((p.orientation_deg % 360) + 360) % 360;
+    if (rot == 90 || rot == 270) {
+        out_w = H;
+        out_h = W;
+    } else {
+        out_w = W;
+        out_h = H;
+    }
+
+    const bool hdr_on = (out_gainmap_r8 != nullptr && p.hdr_headroom_stops > 0.01f);
+    const float max_hdr = hdr_on ? std::exp2(clampf(p.hdr_headroom_stops, 0.2f, 3.0f)) : 1.0f;
+    const float exp_scale = clampf(p.exposure_scale, 1.0f, 2.5f);
+    constexpr float kEpsSdr = 1.0f / 64.0f;
+    constexpr float kEpsHdr = 1.0f / 64.0f;
+
+    // 1. Unclamped bilinear LSC (preserves corner highlight headroom > 1.0)
+    std::vector<float> lsc_buf;
+    const float* src = apply_unclamped_lsc_if_enabled(bayer_01, p, lsc_buf);
+
+    // Highlight-safe WB gains normalized by min(wb) (G=1.0 on HP3)
+    float wb_r, wb_g, wb_b;
+    compute_normalized_wb_gains(p.as_shot_neutral, wb_r, wb_g, wb_b);
+
+    float ccm[9];
+    const int ccm_mode_used = build_wb_cam_to_display_p3_matrix(p, ccm);
+    out_gm.ccm_mode_used = ccm_mode_used;
+    std::memcpy(out_gm.resolved_p3_matrix, ccm, sizeof(ccm));
+
+    auto cam_to_p3_luma = [&](float r_raw, float g_raw, float b_raw,
+                              float& pr, float& pg, float& pb, float& y_p3) {
+        float rw = std::max(0.0f, r_raw) * wb_r;
+        float gw = std::max(0.0f, g_raw) * wb_g;
+        float bw = std::max(0.0f, b_raw) * wb_b;
+        // Smooth magenta-clip guard only near sensor green saturation
+        float clip_t = smoothstep(0.92f, 0.995f, g_raw);
+        if (clip_t > 0.0f) {
+            rw = lerpf(rw, std::min(rw, gw), clip_t);
+            bw = lerpf(bw, std::min(bw, gw), clip_t);
+        }
+        pr = std::max(0.0f, ccm[0] * rw + ccm[1] * gw + ccm[2] * bw);
+        pg = std::max(0.0f, ccm[3] * rw + ccm[4] * gw + ccm[5] * bw);
+        pb = std::max(0.0f, ccm[6] * rw + ccm[7] * gw + ccm[8] * bw);
+        y_p3 = 0.2289746f * pr + 0.6917385f * pg + 0.0792869f * pb;
+    };
+
+    // 2. Pass 1: Fast strided scene analysis (black-point anchor + adaptive ratio_max)
+    const int step_y = std::max(1, H / 64);
+    const int step_x = std::max(1, W / 72);
+    std::vector<float> samples;
+    samples.reserve(((H + step_y - 1) / step_y) * ((W + step_x - 1) / step_x));
+    for (int y = 0; y < H; y += step_y) {
+        for (int x = 0; x < W; x += step_x) {
+            float rc, gc, bc, pr, pg, pb, yp;
+            malvar_demosaic_pixel(src, W, H, y, x, cfa_id, rc, gc, bc);
+            cam_to_p3_luma(rc, gc, bc, pr, pg, pb, yp);
+            samples.push_back(yp);
+        }
+    }
+    std::sort(samples.begin(), samples.end());
+    float y_p05 = samples.empty() ? 0.0f
+                                  : samples[static_cast<size_t>(samples.size() * 0.005)];
+    const float black_floor = clampf(y_p05 * 0.55f, 0.0f, 0.008f);
+    const float inv_bf = 1.0f / std::max(1e-4f, 1.0f - black_floor);
+
+    auto luminance_to_x = [&](float y_in) -> float {
+        float y_clean = std::max(0.0f, (y_in - black_floor) * inv_bf);
+        float y_toe = (y_clean * y_clean) / (y_clean + 0.0035f);
+        return y_toe * exp_scale;
+    };
+
+    float ratio_max = 1.0f;
+    if (hdr_on) {
+        float max_ratio_est = 1.0f;
+        for (float yp : samples) {
+            float x = luminance_to_x(yp);
+            float ys = hncs_sdr_curve(x);
+            float yh = hncs_hdr_curve(x, ys, max_hdr);
+            float r = (yh + kEpsHdr) / (ys + kEpsSdr);
+            if (r > max_ratio_est) max_ratio_est = r;
+        }
+        ratio_max = clampf(max_ratio_est, 1.25f, max_hdr);
+    }
+    const float inv_log2_rmax = hdr_on ? (1.0f / std::max(1e-5f, std::log2(ratio_max))) : 0.0f;
+
+    // 3. Pass 2: 6-thread full-res HNCS Display P3 develop + half-res ISO 21496-1 Gain Map
+    const uint8_t* lut = get_p3_srgb_lut();
+    const int ow = out_w;
+    const int gm_raw_w = W / 2;
+    const int gm_raw_h = H / 2;
+    const int gm_ow = out_w / 2;
+    const int gm_oh = out_h / 2;
+
+    if (hdr_on) {
+        out_gm.gainmap_w = gm_ow;
+        out_gm.gainmap_h = gm_oh;
+        out_gm.ratio_min = 1.0f;
+        out_gm.ratio_max = ratio_max;
+        out_gm.gamma = 1.0f;
+        out_gm.eps_sdr = kEpsSdr;
+        out_gm.eps_hdr = kEpsHdr;
+        out_gm.headroom_stops = std::log2(ratio_max);
+    }
+
+    auto eval_pixel = [&](int y, int x, float& out_gnorm) -> uint32_t {
+        float rc, gc, bc, pr, pg, pb, yp;
+        malvar_demosaic_pixel(src, W, H, y, x, cfa_id, rc, gc, bc);
+        cam_to_p3_luma(rc, gc, bc, pr, pg, pb, yp);
+
+        const float xv = luminance_to_x(yp);
+        const float y_sdr = hncs_sdr_curve(xv);
+        const float gain = (yp > 1e-6f) ? (y_sdr / yp) : 0.0f;
+
+        // Hybrid 70% luminance-preserving + 30% per-channel filmic contrast
+        // (adds natural filmic color richness while keeping neutrals exact 0 chroma)
+        const float r_lum = pr * gain;
+        const float g_lum = pg * gain;
+        const float b_lum = pb * gain;
+        const float r_ch = hncs_sdr_curve(luminance_to_x(pr));
+        const float g_ch = hncs_sdr_curve(luminance_to_x(pg));
+        const float b_ch = hncs_sdr_curve(luminance_to_x(pb));
+
+        float r = lerpf(r_lum, r_ch, 0.30f);
+        float g = lerpf(g_lum, g_ch, 0.30f);
+        float b = lerpf(b_lum, b_ch, 0.30f);
+
+        // Subtle organic foliage separation (shifts harsh yellow-green toward rich natural green)
+        if (g > r && g > b && r > b) {
+            float sat_g = (g - b) / std::max(1e-4f, g);
+            float w = smoothstep(0.10f, 0.35f, sat_g) * smoothstep(0.04f, 0.16f, y_sdr) *
+                      (1.0f - smoothstep(0.70f, 0.95f, y_sdr));
+            float delta = g - b;
+            r = std::max(0.0f, r - 0.035f * w * delta);
+            b = std::max(0.0f, b + 0.015f * w * delta);
+        }
+
+        // Natural midtone saturation + adaptive vibrance with gentle skin-tone restraint
+        const float y_cur = 0.2289746f * r + 0.6917385f * g + 0.0792869f * b;
+        const float mx = std::max(r, std::max(g, b));
+        const float mn = std::min(r, std::min(g, b));
+        const float chroma = (mx > 1e-4f) ? ((mx - mn) / mx) : 0.0f;
+        const float tone_gate = smoothstep(0.03f, 0.14f, y_cur) * (1.0f - smoothstep(0.76f, 0.96f, y_cur));
+        float sat_boost = (0.14f + 0.14f * (1.0f - smoothstep(0.45f, 0.88f, chroma))) * tone_gate;
+        if (r > g && g > b && chroma < 0.55f) {
+            float hue_rg = (r - g) / std::max(1e-4f, r - b);
+            if (hue_rg >= 0.25f && hue_rg <= 0.55f) {
+                sat_boost *= 0.78f;  // Protect skin tones from turning orange
+            }
+        }
+        if (sat_boost > 0.0f) {
+            const float s = 1.0f + sat_boost;
+            r = std::max(0.0f, y_cur + (r - y_cur) * s);
+            g = std::max(0.0f, y_cur + (g - y_cur) * s);
+            b = std::max(0.0f, y_cur + (b - y_cur) * s);
+        }
+
+        // Gentle highlight desaturation (preserves warm wood, skin tones, and highlights)
+        if (y_sdr > 0.82f) {
+            float desat = 0.18f * smoothstep(0.82f, 0.99f, y_sdr);
+            r = lerpf(r, y_sdr, desat);
+            g = lerpf(g, y_sdr, desat);
+            b = lerpf(b, y_sdr, desat);
+        }
+
+        if (hdr_on) {
+            const float y_hdr = hncs_hdr_curve(xv, y_sdr, max_hdr);
+            const float ratio = (y_hdr + kEpsHdr) / (y_sdr + kEpsSdr);
+            out_gnorm = (ratio > 1.0f) ? clamp01(std::log2(ratio) * inv_log2_rmax) : 0.0f;
+        } else {
+            out_gnorm = 0.0f;
+        }
+
+        uint32_t sr = lut[static_cast<int>(clamp01(r) * 4095.0f + 0.5f)];
+        uint32_t sg = lut[static_cast<int>(clamp01(g) * 4095.0f + 0.5f)];
+        uint32_t sb = lut[static_cast<int>(clamp01(b) * 4095.0f + 0.5f)];
+        return sr | (sg << 8) | (sb << 16) | 0xFF000000u;
+    };
+
+    auto* dst_u32 = reinterpret_cast<uint32_t*>(out_rgba8);
+    // Align thread bands to even rows so 2x2 gainmap blocks never straddle threads
+    const int n_half_rows = H / 2;
+    const int n_threads = std::min<int>(6, std::max<int>(1, n_half_rows / 64));
+
+    auto run_band = [&](int hy_start, int hy_end) {
+        const int y_start = hy_start * 2;
+        const int y_end = (hy_end == n_half_rows) ? H : (hy_end * 2);
+
+        if (rot == 90 || rot == 270) {
+            uint32_t blk[32][32];
+            float gblk[32][32];
+            for (int by = y_start; by < y_end; by += 32) {
+                const int bh = std::min(32, y_end - by);
+                for (int bx = 0; bx < W; bx += 32) {
+                    const int bw = std::min(32, W - bx);
+                    for (int ly = 0; ly < bh; ++ly) {
+                        for (int lx = 0; lx < bw; ++lx) {
+                            blk[ly][lx] = eval_pixel(by + ly, bx + lx, gblk[ly][lx]);
+                        }
+                    }
+                    if (rot == 90) {
+                        for (int lx = 0; lx < bw; ++lx) {
+                            uint32_t* drow = dst_u32 + static_cast<size_t>(bx + lx) * ow;
+                            for (int ly = bh - 1; ly >= 0; --ly) {
+                                drow[H - 1 - (by + ly)] = blk[ly][lx];
+                            }
+                        }
+                        if (hdr_on) {
+                            const int gh = bh / 2;
+                            const int gw = bw / 2;
+                            for (int lx = 0; lx < gw; ++lx) {
+                                uint8_t* grow = out_gainmap_r8 + static_cast<size_t>((bx / 2) + lx) * gm_ow;
+                                for (int ly = gh - 1; ly >= 0; --ly) {
+                                    float gavg = 0.25f * (gblk[ly * 2][lx * 2] + gblk[ly * 2][lx * 2 + 1] +
+                                                          gblk[ly * 2 + 1][lx * 2] + gblk[ly * 2 + 1][lx * 2 + 1]);
+                                    grow[gm_raw_h - 1 - ((by / 2) + ly)] =
+                                        static_cast<uint8_t>(clamp_i(static_cast<int>(std::llround(gavg * 255.0f)), 0, 255));
+                                }
+                            }
+                        }
+                    } else {
+                        for (int lx = 0; lx < bw; ++lx) {
+                            uint32_t* drow = dst_u32 + static_cast<size_t>(W - 1 - (bx + lx)) * ow;
+                            for (int ly = 0; ly < bh; ++ly) {
+                                drow[by + ly] = blk[ly][lx];
+                            }
+                        }
+                        if (hdr_on) {
+                            const int gh = bh / 2;
+                            const int gw = bw / 2;
+                            for (int lx = 0; lx < gw; ++lx) {
+                                uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(gm_raw_w - 1 - ((bx / 2) + lx)) * gm_ow;
+                                for (int ly = 0; ly < gh; ++ly) {
+                                    float gavg = 0.25f * (gblk[ly * 2][lx * 2] + gblk[ly * 2][lx * 2 + 1] +
+                                                          gblk[ly * 2 + 1][lx * 2] + gblk[ly * 2 + 1][lx * 2 + 1]);
+                                    grow[(by / 2) + ly] =
+                                        static_cast<uint8_t>(clamp_i(static_cast<int>(std::llround(gavg * 255.0f)), 0, 255));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (rot == 180) {
+            std::vector<float> gr0(W), gr1(W);
+            for (int y = y_start; y + 1 < y_end; y += 2) {
+                uint32_t* d0 = dst_u32 + static_cast<size_t>(H - 1 - y) * ow;
+                uint32_t* d1 = dst_u32 + static_cast<size_t>(H - 2 - y) * ow;
+                for (int x = 0; x < W; ++x) {
+                    d0[W - 1 - x] = eval_pixel(y, x, gr0[x]);
+                    d1[W - 1 - x] = eval_pixel(y + 1, x, gr1[x]);
+                }
+                if (hdr_on) {
+                    uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(gm_raw_h - 1 - (y / 2)) * gm_ow;
+                    for (int x = 0; x < gm_raw_w; ++x) {
+                        float gavg = 0.25f * (gr0[x * 2] + gr0[x * 2 + 1] + gr1[x * 2] + gr1[x * 2 + 1]);
+                        grow[gm_raw_w - 1 - x] =
+                            static_cast<uint8_t>(clamp_i(static_cast<int>(std::llround(gavg * 255.0f)), 0, 255));
+                    }
+                }
+            }
+        } else {
+            std::vector<float> gr0(W), gr1(W);
+            for (int y = y_start; y + 1 < y_end; y += 2) {
+                uint32_t* d0 = dst_u32 + static_cast<size_t>(y) * ow;
+                uint32_t* d1 = dst_u32 + static_cast<size_t>(y + 1) * ow;
+                for (int x = 0; x < W; ++x) {
+                    d0[x] = eval_pixel(y, x, gr0[x]);
+                    d1[x] = eval_pixel(y + 1, x, gr1[x]);
+                }
+                if (hdr_on) {
+                    uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(y / 2) * gm_ow;
+                    for (int x = 0; x < gm_raw_w; ++x) {
+                        float gavg = 0.25f * (gr0[x * 2] + gr0[x * 2 + 1] + gr1[x * 2] + gr1[x * 2 + 1]);
+                        grow[x] =
+                            static_cast<uint8_t>(clamp_i(static_cast<int>(std::llround(gavg * 255.0f)), 0, 255));
+                    }
+                }
+            }
+        }
+    };
+
+    if (n_threads <= 1) {
+        run_band(0, n_half_rows);
+    } else {
+        std::vector<std::thread> ths;
+        ths.reserve(n_threads);
+        for (int t = 0; t < n_threads; ++t) {
+            int hy0 = (n_half_rows * t) / n_threads;
+            int hy1 = (n_half_rows * (t + 1)) / n_threads;
+            ths.emplace_back(run_band, hy0, hy1);
+        }
+        for (auto& th : ths) th.join();
+    }
+
+    return true;
+}
+
+}  // namespace sm8650

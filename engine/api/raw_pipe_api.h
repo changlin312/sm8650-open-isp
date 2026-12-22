@@ -39,12 +39,15 @@ typedef struct {
     float iso;
     float as_shot_neutral[3];
     float color_matrix1[9];
+    float color_matrix2[9];
+    float color_correction_transform[9]; // dynamic Camera2 COLOR_CORRECTION_TRANSFORM (WB_Cam -> Linear sRGB)
     const float* lsc_map;           // optional (lsc_w * lsc_h * 4), NULL if unused
     int32_t lsc_w, lsc_h;
     int32_t orientation_deg;        // 0 / 90 / 180 / 270
     float alpha_shadow;             // default 0.85f
     float alpha_highlight;          // default 0.15f
-    float hdr_headroom_stops;       // default 1.5f-2.0f (Phase 3B)
+    float hdr_headroom_stops;       // 0.0f = SDR-only; default 1.8f (Phase 3B HNCS ISO 21496-1)
+    float post_raw_boost;           // Camera2 CONTROL_POST_RAW_SENSITIVITY_BOOST / 100.0f (0 -> 1.0f)
     int32_t save_dng;               // 1 = fill stage2 linear 16-bit bayer output
     // Film mode (Phase 3C SpectraLab LookPreset overrides)
     const char* film_preset_id;
