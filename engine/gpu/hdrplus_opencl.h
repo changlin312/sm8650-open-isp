@@ -17,6 +17,17 @@ struct HdrPlusConfig {
     int max_shift = 64;
 };
 
+struct RawU16FrameDesc {
+    const uint16_t* data = nullptr;
+    int width = 0;
+    int height = 0;
+    int row_stride_bytes = 0;
+    float black_level[4] = {64.0f, 64.0f, 64.0f, 64.0f};
+    float white_level = 1023.0f;
+    float noise_profile[6] = {1e-4f, 1e-6f, 1e-4f, 1e-6f, 1e-4f, 1e-6f};
+    int cfa_id = 0;  // 0=GBRG, 1=RGGB, 2=GRBG, 3=BGGR
+};
+
 struct MergeTimings {
     double cl_init_ms = 0.0;
     double alloc_ms = 0.0;
@@ -48,6 +59,16 @@ public:
                       MergeTimings& timings,
                       std::string* err = nullptr);
 
+    // Run HDR+ merge on Adreno 750 OpenCL GPU directly from uint16 RAW_SENSOR memory pointers.
+    // Halves host->GPU bandwidth (24 MB vs 48 MB/frame) and eliminates CPU float conversion.
+    bool merge_opencl_u16(const RawU16FrameDesc* frames,
+                          int n_frames,
+                          const HdrPlusConfig& cfg,
+                          std::vector<float>& merged_bayer,
+                          float& out_n_eff,
+                          MergeTimings& timings,
+                          std::string* err = nullptr);
+
     // Exact CPU reference implementation (used for host unit tests & fallback).
     static bool merge_cpu(const std::vector<RawImage>& frames,
                           const HdrPlusConfig& cfg,
@@ -56,13 +77,22 @@ public:
                           MergeTimings& timings,
                           std::string* err = nullptr);
 
+    static bool merge_cpu_u16(const RawU16FrameDesc* frames,
+                              int n_frames,
+                              const HdrPlusConfig& cfg,
+                              std::vector<float>& merged_bayer,
+                              float& out_n_eff,
+                              MergeTimings& timings,
+                              std::string* err = nullptr);
+
     // Public helper for unit testing 32x32 2D radix-2 FFT round-trip error.
     static void cpu_fft2d_32x32(float* re, float* im, bool inverse);
 
 private:
     void release_buffers();
     bool ensure_buffers(int n_frames, int img_h, int img_w, int hp, int wp, int ny, int nx,
-                        int pyramid_levels, const std::vector<float>& win2d, std::string* err);
+                        int pyramid_levels, size_t min_bayer_in_bytes,
+                        const std::vector<float>& win2d, std::string* err);
 
     OpenCLApi cl_;
     cl_context ctx_ = nullptr;
@@ -71,6 +101,7 @@ private:
     cl_program program_ = nullptr;
     cl_kernel k_zero_ = nullptr;
     cl_kernel k_pack_ = nullptr;
+    cl_kernel k_pack_u16_ = nullptr;
     cl_kernel k_down_ = nullptr;
     cl_kernel k_align_ = nullptr;
     cl_kernel k_npow_ = nullptr;
@@ -80,8 +111,9 @@ private:
     std::string device_name_;
 
     // Persistent OpenCL buffer cache (avoids ~500 MB reallocation per burst)
-    int buf_n_frames_ = 0, buf_h_ = 0, buf_w_ = 0, buf_hp_ = 0, buf_wp_ = 0;
+    int buf_max_frames_ = 0, buf_h_ = 0, buf_w_ = 0, buf_hp_ = 0, buf_wp_ = 0;
     int buf_ny_ = 0, buf_nx_ = 0, buf_levels_ = 0;
+    size_t buf_bayer_in_bytes_ = 0;
     cl_mem d_bayer_in_ = nullptr;
     cl_mem d_ref_4ch_ = nullptr;
     cl_mem d_alt_stack_ = nullptr;

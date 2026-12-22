@@ -93,6 +93,59 @@ __kernel void pack_4ch_and_luma(
     out_luma[idx] = 0.25f * (r + gr + gb + b);
 }
 
+// Direct uint16 RAW_SENSOR upload kernel: subtracts per-position dynamic black level,
+// normalizes to [0, 1], reflect-pads, packs canonical 4ch [R, Gr, Gb, B] directly into
+// frame_slot, and computes level-0 luma. Halves host->GPU bandwidth (24 MB vs 48 MB/frame).
+__kernel void pack_u16_4ch_and_luma(
+    __global const ushort* raw_u16,
+    __global float* out_4ch_base,
+    __global float* out_luma,
+    int img_h,
+    int img_w,
+    int row_stride_u16,
+    int h2,
+    int w2,
+    int hp,
+    int wp,
+    int cfa_id,
+    int frame_slot,
+    float bl0,
+    float bl1,
+    float bl2,
+    float bl3,
+    float inv_denom)
+{
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+    if (x >= wp || y >= hp) return;
+
+    int sy = reflect_idx(y, h2);
+    int sx = reflect_idx(x, w2);
+    int by = sy * 2;
+    int bx = sx * 2;
+    size_t row0 = (size_t)by * (size_t)row_stride_u16;
+    size_t row1 = row0 + (size_t)row_stride_u16;
+    float p00 = clamp(((float)raw_u16[row0 + bx]     - bl0) * inv_denom, 0.0f, 1.0f);
+    float p01 = clamp(((float)raw_u16[row0 + bx + 1] - bl1) * inv_denom, 0.0f, 1.0f);
+    float p10 = clamp(((float)raw_u16[row1 + bx]     - bl2) * inv_denom, 0.0f, 1.0f);
+    float p11 = clamp(((float)raw_u16[row1 + bx + 1] - bl3) * inv_denom, 0.0f, 1.0f);
+
+    float r, gr, gb, b;
+    if (cfa_id == 0) { r = p10; gr = p00; gb = p11; b = p01; }       // GBRG
+    else if (cfa_id == 1) { r = p00; gr = p01; gb = p10; b = p11; }  // RGGB
+    else if (cfa_id == 2) { r = p01; gr = p00; gb = p11; b = p10; }  // GRBG
+    else { r = p11; gr = p10; gb = p01; b = p00; }                   // BGGR
+
+    int plane = hp * wp;
+    int idx = y * wp + x;
+    __global float* dst = out_4ch_base + (size_t)frame_slot * 4 * (size_t)plane;
+    dst[idx] = r;
+    dst[plane + idx] = gr;
+    dst[2 * plane + idx] = gb;
+    dst[3 * plane + idx] = b;
+    out_luma[idx] = 0.25f * (r + gr + gb + b);
+}
+
 // 2x2 average pooling downsample for alignment pyramid.
 __kernel void downsample_2x2(
     __global const float* src,
