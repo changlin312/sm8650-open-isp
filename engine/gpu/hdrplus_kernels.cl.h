@@ -2,9 +2,29 @@
 
 namespace sm8650 {
 
-// Embedded OpenCL C kernels for Adreno 750 HDR+ pyramid alignment & 32x32 2D FFT Wiener merge.
+// Embedded OpenCL C kernels for Adreno 750 HDR+ (Phase 2D optimized).
 // Matches research/src/hdrplus_merge.py math exactly in canonical [R, Gr, Gb, B] linear [0, 1] domain.
 static const char* kHdrPlusOpenCLKernels = R"CL(
+
+// Precomputed twiddle factors exp(-2*pi*i*k/32) for k = 0..15 (zero runtime cos/sin).
+__constant float2 kTwiddle32[16] = {
+    (float2)( 1.00000000f,  0.00000000f),
+    (float2)( 0.98078528f, -0.19509032f),
+    (float2)( 0.92387953f, -0.38268343f),
+    (float2)( 0.83146961f, -0.55557023f),
+    (float2)( 0.70710678f, -0.70710678f),
+    (float2)( 0.55557023f, -0.83146961f),
+    (float2)( 0.38268343f, -0.92387953f),
+    (float2)( 0.19509032f, -0.98078528f),
+    (float2)( 0.00000000f, -1.00000000f),
+    (float2)(-0.19509032f, -0.98078528f),
+    (float2)(-0.38268343f, -0.92387953f),
+    (float2)(-0.55557023f, -0.83146961f),
+    (float2)(-0.70710678f, -0.70710678f),
+    (float2)(-0.83146961f, -0.55557023f),
+    (float2)(-0.92387953f, -0.38268343f),
+    (float2)(-0.98078528f, -0.19509032f)
+};
 
 inline int reflect_idx(int i, int n) {
     if (n <= 1) return 0;
@@ -19,12 +39,21 @@ inline int clamp_i(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+inline int bitrev5(int i) {
+    return ((i & 1) << 4) | ((i & 2) << 2) | (i & 4) | ((i & 8) >> 2) | ((i & 16) >> 4);
+}
+
+__kernel void zero_float_buf(__global float* buf, int count) {
+    int i = get_global_id(0);
+    if (i < count) buf[i] = 0.0f;
+}
+
 // Convert normalized linear Bayer (H, W) into reflect-padded 4ch (4, hp, wp) [R, Gr, Gb, B]
-// and compute level-0 luma (hp, wp).
+// directly at frame_slot (eliminates alt_stack host round-trip!) and compute level-0 luma.
 // cfa_id: 0=GBRG, 1=RGGB, 2=GRBG, 3=BGGR
 __kernel void pack_4ch_and_luma(
     __global const float* bayer,
-    __global float* out_4ch,
+    __global float* out_4ch_base,
     __global float* out_luma,
     int img_h,
     int img_w,
@@ -32,7 +61,8 @@ __kernel void pack_4ch_and_luma(
     int w2,
     int hp,
     int wp,
-    int cfa_id)
+    int cfa_id,
+    int frame_slot)
 {
     int x = get_global_id(0);
     int y = get_global_id(1);
@@ -55,10 +85,11 @@ __kernel void pack_4ch_and_luma(
 
     int plane = hp * wp;
     int idx = y * wp + x;
-    out_4ch[idx] = r;
-    out_4ch[plane + idx] = gr;
-    out_4ch[2 * plane + idx] = gb;
-    out_4ch[3 * plane + idx] = b;
+    __global float* dst = out_4ch_base + (size_t)frame_slot * 4 * (size_t)plane;
+    dst[idx] = r;
+    dst[plane + idx] = gr;
+    dst[2 * plane + idx] = gb;
+    dst[3 * plane + idx] = b;
     out_luma[idx] = 0.25f * (r + gr + gb + b);
 }
 
@@ -81,12 +112,14 @@ __kernel void downsample_2x2(
     dst[y * dst_w + x] = 0.25f * s;
 }
 
-// Coarse-to-fine L1 SAD alignment kernel (one thread per tile in grid ny x nx).
-__kernel void align_pyramid_level(
+// 64-thread work-group cooperative coarse-to-fine L1 SAD alignment.
+// Work-group size MUST be (64, 1, 1); group grid = (nx, ny, 1).
+// Writes directly into dy_buf/dx_buf at shift_slot (zero host round-trip).
+__kernel void align_pyramid_level_wg(
     __global const float* ref,
     __global const float* alt,
-    __global int* dy_buf,
-    __global int* dx_buf,
+    __global int* dy_buf_base,
+    __global int* dx_buf_base,
     int hl,
     int wl,
     int ny,
@@ -96,15 +129,35 @@ __kernel void align_pyramid_level(
     int scale,
     int t_lvl,
     int rad,
-    int is_coarsest)
+    int is_coarsest,
+    int shift_slot)
 {
-    int c = get_global_id(0);
-    int r = get_global_id(1);
+    int tid = get_local_id(0);
+    int c = get_group_id(0);
+    int r = get_group_id(1);
     if (c >= nx || r >= ny) return;
 
-    int tid = r * nx + c;
-    int dy0 = is_coarsest ? 0 : (dy_buf[tid] * 2);
-    int dx0 = is_coarsest ? 0 : (dx_buf[tid] * 2);
+    int tile_idx = r * nx + c;
+    int slot_off = shift_slot * ny * nx;
+    __global int* dy_buf = dy_buf_base + slot_off;
+    __global int* dx_buf = dx_buf_base + slot_off;
+
+    __local float ref_s[1024];  // max 32x32
+    __local float alt_s[1296];  // max (32+4)x(32+4) = 36x36
+    __local float red_err[64];
+    __local int red_dy[64];
+    __local int red_dx[64];
+    __local int dy0_s;
+    __local int dx0_s;
+
+    if (tid == 0) {
+        dy0_s = is_coarsest ? 0 : (dy_buf[tile_idx] * 2);
+        dx0_s = is_coarsest ? 0 : (dx_buf[tile_idx] * 2);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int dy0 = dy0_s;
+    int dx0 = dx0_s;
 
     int ys0 = r * stride0;
     int xs0 = c * stride0;
@@ -113,125 +166,269 @@ __kernel void align_pyramid_level(
     int y0 = clamp_i(yc - t_lvl / 2, 0, max(0, hl - t_lvl));
     int x0 = clamp_i(xc - t_lvl / 2, 0, max(0, wl - t_lvl));
 
-    float best_err = 1e30f;
-    int best_dy = dy0;
-    int best_dx = dx0;
+    // Cooperatively load ref patch (t_lvl x t_lvl)
+    int ref_n = t_lvl * t_lvl;
+    for (int i = tid; i < ref_n; i += 64) {
+        int py = i / t_lvl;
+        int px = i - py * t_lvl;
+        ref_s[i] = ref[(y0 + py) * wl + (x0 + px)];
+    }
 
-    for (int oy = -rad; oy <= rad; ++oy) {
-        int cdy = dy0 + oy;
-        int ay0 = y0 + cdy;
-        for (int ox = -rad; ox <= rad; ++ox) {
-            int cdx = dx0 + ox;
-            int ax0 = x0 + cdx;
+    // Cooperatively load alt search window ((t_lvl + 2*rad) x (t_lvl + 2*rad))
+    int aw = t_lvl + 2 * rad;
+    int alt_n = aw * aw;
+    int ay_base = y0 + dy0 - rad;
+    int ax_base = x0 + dx0 - rad;
+    for (int i = tid; i < alt_n; i += 64) {
+        int py = i / aw;
+        int px = i - py * aw;
+        int ay = clamp_i(ay_base + py, 0, hl - 1);
+        int ax = clamp_i(ax_base + px, 0, wl - 1);
+        alt_s[i] = alt[ay * wl + ax];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int side = 2 * rad + 1;
+    int n_cand = side * side;
+
+    if (t_lvl <= 16) {
+        // Coarse levels: each thread evaluates 1 or 2 full candidates from shared memory
+        float my_best = 1e30f;
+        int my_dy = dy0;
+        int my_dx = dx0;
+        for (int cand = tid; cand < n_cand; cand += 64) {
+            int oy_i = cand / side;
+            int ox_i = cand - oy_i * side;
             float sum = 0.0f;
             for (int py = 0; py < t_lvl; ++py) {
-                int ry = y0 + py;
-                int ay = clamp_i(ay0 + py, 0, hl - 1);
-                __global const float* ref_row = ref + ry * wl;
-                __global const float* alt_row = alt + ay * wl;
+                int r_off = py * t_lvl;
+                int a_off = (py + oy_i) * aw + ox_i;
                 for (int px = 0; px < t_lvl; ++px) {
-                    int ax = clamp_i(ax0 + px, 0, wl - 1);
-                    sum += fabs(ref_row[x0 + px] - alt_row[ax]);
+                    sum += fabs(ref_s[r_off + px] - alt_s[a_off + px]);
                 }
             }
-            if (sum < best_err) {
-                best_err = sum;
-                best_dy = cdy;
-                best_dx = cdx;
+            if (sum < my_best) {
+                my_best = sum;
+                my_dy = dy0 + (oy_i - rad);
+                my_dx = dx0 + (ox_i - rad);
             }
         }
-    }
-    dy_buf[tid] = best_dy;
-    dx_buf[tid] = best_dx;
-}
+        red_err[tid] = my_best;
+        red_dy[tid] = my_dy;
+        red_dx[tid] = my_dx;
+        barrier(CLK_LOCAL_MEM_FENCE);
 
-inline int bitrev5(int i) {
-    return ((i & 1) << 4) | ((i & 2) << 2) | (i & 4) | ((i & 8) >> 2) | ((i & 16) >> 4);
-}
-
-// Pure __local in-place 32x32 2D radix-2 DIT FFT.
-// Zero private float2[32] arrays and zero pointer passing (avoids Adreno OpenCL LLVM miscompile).
-inline void fft2d_32x32(__local float2 smem[32][33], int tid, int inverse) {
-    const float sign = inverse ? 1.0f : -1.0f;
-    const float kTwoPiOver32 = 0.19634954084936207740f;
-
-    // --- Row FFT (thread tid owns row tid) ---
-    for (int i = 0; i < 32; ++i) {
-        int j = bitrev5(i);
-        if (i < j) {
-            float2 t = smem[tid][i];
-            smem[tid][i] = smem[tid][j];
-            smem[tid][j] = t;
+        for (int stride = 32; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                float oe = red_err[tid + stride];
+                if (oe < red_err[tid]) {
+                    red_err[tid] = oe;
+                    red_dy[tid] = red_dy[tid + stride];
+                    red_dx[tid] = red_dx[tid + stride];
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
         }
-    }
-    for (int len = 2; len <= 32; len <<= 1) {
-        int half_len = len >> 1;
-        int step = 32 / len;
-        for (int i = 0; i < 32; i += len) {
-            for (int j = 0; j < half_len; ++j) {
-                float ang = sign * kTwoPiOver32 * (float)(j * step);
-                float wr = cos(ang);
-                float wi = sin(ang);
-                float2 u = smem[tid][i + j];
-                float2 v = smem[tid][i + j + half_len];
-                float tr = v.x * wr - v.y * wi;
-                float ti = v.x * wi + v.y * wr;
-                smem[tid][i + j] = (float2)(u.x + tr, u.y + ti);
-                smem[tid][i + j + half_len] = (float2)(u.x - tr, u.y - ti);
+        if (tid == 0) {
+            dy_buf[tile_idx] = red_dy[0];
+            dx_buf[tile_idx] = red_dx[0];
+        }
+    } else {
+        // Fine level (t_lvl=32, rad=2, 25 candidates): all 64 threads cooperate per candidate
+        float best_err = 1e30f;
+        int best_dy = dy0;
+        int best_dx = dx0;
+        for (int oy_i = 0; oy_i < side; ++oy_i) {
+            for (int ox_i = 0; ox_i < side; ++ox_i) {
+                float part = 0.0f;
+                for (int i = tid; i < ref_n; i += 64) {
+                    int py = i >> 5;
+                    int px = i & 31;
+                    part += fabs(ref_s[i] - alt_s[(py + oy_i) * aw + (px + ox_i)]);
+                }
+                red_err[tid] = part;
+                barrier(CLK_LOCAL_MEM_FENCE);
+                for (int stride = 32; stride > 0; stride >>= 1) {
+                    if (tid < stride) red_err[tid] += red_err[tid + stride];
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                }
+                if (tid == 0 && red_err[0] < best_err) {
+                    best_err = red_err[0];
+                    best_dy = dy0 + (oy_i - rad);
+                    best_dx = dx0 + (ox_i - rad);
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
             }
         }
+        if (tid == 0) {
+            dy_buf[tile_idx] = best_dy;
+            dx_buf[tile_idx] = best_dx;
+        }
     }
-    if (inverse) {
-        const float inv_n = 1.0f / 32.0f;
-        for (int x = 0; x < 32; ++x) smem[tid][x] *= inv_n;
+}
+
+// Compute per-tile Wiener noise power across all 4 channels.
+// Work-group size = (64, 1, 1); groups = (nx, ny, 1).
+__kernel void compute_tile_noise_pow(
+    __global const float* ref_4ch,
+    __global float* noise_pow_out,
+    int hp,
+    int wp,
+    int ny,
+    int nx,
+    int stride,
+    float a_avg,
+    float b_avg,
+    float wiener_c,
+    float win_energy)
+{
+    int tid = get_local_id(0);
+    int c = get_group_id(0);
+    int r = get_group_id(1);
+    if (c >= nx || r >= ny) return;
+
+    int y0 = r * stride;
+    int x0 = c * stride;
+    int plane = hp * wp;
+
+    float part = 0.0f;
+    for (int ch = 0; ch < 4; ++ch) {
+        int ch_off = ch * plane + y0 * wp + x0;
+        for (int i = tid; i < 1024; i += 64) {
+            int py = i >> 5;
+            int px = i & 31;
+            part += ref_4ch[ch_off + py * wp + px];
+        }
     }
+    __local float red[64];
+    red[tid] = part;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = 32; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid == 0) {
+        float tile_mean = max(0.0f, red[0] / (4.0f * 1024.0f));
+        float var_spatial = max(a_avg * tile_mean + b_avg, 1e-9f);
+        noise_pow_out[r * nx + c] = wiener_c * var_spatial * win_energy;
+    }
+}
+
+// Helper: one parallel butterfly on a single row inside __local float2 smem[32][33].
+inline void butterfly_row(__local float2 smem[32][33], int row, int idx0, int idx1, float2 tw) {
+    float2 u = smem[row][idx0];
+    float2 v = smem[row][idx1];
+    float tr = v.x * tw.x - v.y * tw.y;
+    float ti = v.x * tw.y + v.y * tw.x;
+    smem[row][idx0] = (float2)(u.x + tr, u.y + ti);
+    smem[row][idx1] = (float2)(u.x - tr, u.y - ti);
+}
+
+inline void butterfly_col(__local float2 smem[32][33], int col, int idx0, int idx1, float2 tw) {
+    float2 u = smem[idx0][col];
+    float2 v = smem[idx1][col];
+    float tr = v.x * tw.x - v.y * tw.y;
+    float ti = v.x * tw.y + v.y * tw.x;
+    smem[idx0][col] = (float2)(u.x + tr, u.y + ti);
+    smem[idx1][col] = (float2)(u.x - tr, u.y - ti);
+}
+
+// 128-thread parallel 32x32 2D radix-2 DIT FFT in a SINGLE __local float2 smem[32][33] (8.25 KB).
+// Work-group MUST be (16, 8, 1): lx in 0..15, ly in 0..7.
+inline void fft2d_32x32_par(__local float2 smem[32][33], int lx, int ly, int inverse) {
+    int r0 = ly, r1 = ly + 8, r2 = ly + 16, r3 = ly + 24;
+    int lx16 = lx + 16;
+    int br0 = bitrev5(lx);
+    int br1 = bitrev5(lx16);
+
+    // Row bit-reversal (in-place via 8 scalar registers)
+    float2 a0 = smem[r0][lx], a1 = smem[r0][lx16];
+    float2 a2 = smem[r1][lx], a3 = smem[r1][lx16];
+    float2 a4 = smem[r2][lx], a5 = smem[r2][lx16];
+    float2 a6 = smem[r3][lx], a7 = smem[r3][lx16];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    smem[r0][br0] = a0; smem[r0][br1] = a1;
+    smem[r1][br0] = a2; smem[r1][br1] = a3;
+    smem[r2][br0] = a4; smem[r2][br1] = a5;
+    smem[r3][br0] = a6; smem[r3][br1] = a7;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // --- Col FFT (thread tid owns col tid) ---
-    for (int i = 0; i < 32; ++i) {
-        int j = bitrev5(i);
-        if (i < j) {
-            float2 t = smem[i][tid];
-            smem[i][tid] = smem[j][tid];
-            smem[j][tid] = t;
-        }
+    // 5 parallel row butterfly stages
+    for (int s = 0; s < 5; ++s) {
+        int half_len = 1 << s;
+        int len = half_len << 1;
+        int j = lx & (half_len - 1);
+        int idx0 = (lx >> s) * len + j;
+        int idx1 = idx0 + half_len;
+        float2 tw = kTwiddle32[j << (4 - s)];
+        if (inverse) tw.y = -tw.y;
+        butterfly_row(smem, r0, idx0, idx1, tw);
+        butterfly_row(smem, r1, idx0, idx1, tw);
+        butterfly_row(smem, r2, idx0, idx1, tw);
+        butterfly_row(smem, r3, idx0, idx1, tw);
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
-    for (int len = 2; len <= 32; len <<= 1) {
-        int half_len = len >> 1;
-        int step = 32 / len;
-        for (int i = 0; i < 32; i += len) {
-            for (int j = 0; j < half_len; ++j) {
-                float ang = sign * kTwoPiOver32 * (float)(j * step);
-                float wr = cos(ang);
-                float wi = sin(ang);
-                float2 u = smem[i + j][tid];
-                float2 v = smem[i + j + half_len][tid];
-                float tr = v.x * wr - v.y * wi;
-                float ti = v.x * wi + v.y * wr;
-                smem[i + j][tid] = (float2)(u.x + tr, u.y + ti);
-                smem[i + j + half_len][tid] = (float2)(u.x - tr, u.y - ti);
-            }
-        }
-    }
-    if (inverse) {
-        const float inv_n = 1.0f / 32.0f;
-        for (int y = 0; y < 32; ++y) smem[y][tid] *= inv_n;
-    }
+
+    // Col bit-reversal (cols c0..c3 == r0..r3)
+    float2 b0 = smem[lx][r0], b1 = smem[lx16][r0];
+    float2 b2 = smem[lx][r1], b3 = smem[lx16][r1];
+    float2 b4 = smem[lx][r2], b5 = smem[lx16][r2];
+    float2 b6 = smem[lx][r3], b7 = smem[lx16][r3];
     barrier(CLK_LOCAL_MEM_FENCE);
+    smem[br0][r0] = b0; smem[br1][r0] = b1;
+    smem[br0][r1] = b2; smem[br1][r1] = b3;
+    smem[br0][r2] = b4; smem[br1][r2] = b5;
+    smem[br0][r3] = b6; smem[br1][r3] = b7;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 5 parallel col butterfly stages
+    for (int s = 0; s < 5; ++s) {
+        int half_len = 1 << s;
+        int len = half_len << 1;
+        int j = lx & (half_len - 1);
+        int idx0 = (lx >> s) * len + j;
+        int idx1 = idx0 + half_len;
+        float2 tw = kTwiddle32[j << (4 - s)];
+        if (inverse) tw.y = -tw.y;
+        butterfly_col(smem, r0, idx0, idx1, tw);
+        butterfly_col(smem, r1, idx0, idx1, tw);
+        butterfly_col(smem, r2, idx0, idx1, tw);
+        butterfly_col(smem, r3, idx0, idx1, tw);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (inverse) {
+        const float inv_1024 = 1.0f / 1024.0f;
+        smem[r0][lx] *= inv_1024; smem[r0][lx16] *= inv_1024;
+        smem[r1][lx] *= inv_1024; smem[r1][lx16] *= inv_1024;
+        smem[r2][lx] *= inv_1024; smem[r2][lx16] *= inv_1024;
+        smem[r3][lx] *= inv_1024; smem[r3][lx16] *= inv_1024;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
 }
 
-// Lock-free checkerboard-phased 32x32 2D FFT Wiener merge.
-// Work-group size MUST be (32, 1, 1). Number of groups = (nx_p, ny_p, 1).
-// All alt frames are stacked in alt_4ch_stack: (n_frames - 1, 4, hp, wp).
-__kernel void wiener_merge_32x32_phase(
+inline void wiener_accum(float2 rf, float2 af, float noise_pow, float2* mrg, float* neff_acc) {
+    float dr = af.x - rf.x;
+    float di = af.y - rf.y;
+    float diff_pow = dr * dr + di * di;
+    float az = clamp(noise_pow / (diff_pow + noise_pow), 0.0f, 1.0f);
+    mrg->x += az * af.x + (1.0f - az) * rf.x;
+    mrg->y += az * af.y + (1.0f - az) * rf.y;
+    *neff_acc += az;
+}
+
+// 128-thread register-resident parallel 32x32 2D FFT Wiener merge.
+// Work-group size MUST be (16, 8, 1); global groups = (nx_p, ny_p, 4) -> 1 group per (tile, ch).
+__kernel void wiener_merge_32x32_fast(
     __global const float* ref_4ch,
     __global const float* alt_4ch_stack,
     __global const int* shifts_dy,
     __global const int* shifts_dx,
+    __global const float* noise_pow_buf,
     __global const float* win2d,
     __global float* acc_4ch,
     __global float* wsum,
-    __global float* tile_neff_out,
+    __global float* ch_neff_out,
     int n_frames,
     int hp,
     int wp,
@@ -240,15 +437,15 @@ __kernel void wiener_merge_32x32_phase(
     int phase_y,
     int phase_x,
     int stride,
-    float a_avg,
-    float b_avg,
-    float wiener_c,
-    float win_energy,
     int max_shift)
 {
-    int tid = get_local_id(0);
+    int lx = get_local_id(0);  // 0..15
+    int ly = get_local_id(1);  // 0..7
+    int tid = ly * 16 + lx;    // 0..127
     int gx = get_group_id(0);
     int gy = get_group_id(1);
+    int ch = get_group_id(2);  // 0..3
+
     int c = phase_x + gx * 2;
     int r = phase_y + gy * 2;
     if (c >= nx || r >= ny) return;
@@ -256,113 +453,120 @@ __kernel void wiener_merge_32x32_phase(
     int y0 = r * stride;
     int x0 = c * stride;
     int plane = hp * wp;
+    int ch_off = ch * plane;
     int tile_idx = r * nx + c;
 
-    __local float2 ref_s[32][33];
-    __local float2 mrg_s[32][33];
-    __local float2 alt_s[32][33];
-    __local float row_sum[32];
-    __local float neff_row[32];
-    __local float noise_pow_s;
+    int r0 = ly, r1 = ly + 8, r2 = ly + 16, r3 = ly + 24;
+    int lx16 = lx + 16;
 
-    // 1. Compute tile_mean across all 4 channels (matches research/src/hdrplus_merge.py)
-    float local_sum = 0.0f;
-    for (int ch = 0; ch < 4; ++ch) {
-        int base = ch * plane + (y0 + tid) * wp + x0;
-        for (int x = 0; x < 32; ++x) local_sum += ref_4ch[base + x];
-    }
-    row_sum[tid] = local_sum;
+    __local float2 smem[32][33];
+    __local float red_neff[128];
+
+    // Load window weights into registers once
+    float w0 = win2d[r0 * 32 + lx], w1 = win2d[r0 * 32 + lx16];
+    float w2 = win2d[r1 * 32 + lx], w3 = win2d[r1 * 32 + lx16];
+    float w4 = win2d[r2 * 32 + lx], w5 = win2d[r2 * 32 + lx16];
+    float w6 = win2d[r3 * 32 + lx], w7 = win2d[r3 * 32 + lx16];
+
+    // 1. Load reference tile -> smem -> forward 2D FFT -> keep 8 bins in registers
+    smem[r0][lx] = (float2)(ref_4ch[ch_off + (y0 + r0) * wp + x0 + lx] * w0, 0.0f);
+    smem[r0][lx16] = (float2)(ref_4ch[ch_off + (y0 + r0) * wp + x0 + lx16] * w1, 0.0f);
+    smem[r1][lx] = (float2)(ref_4ch[ch_off + (y0 + r1) * wp + x0 + lx] * w2, 0.0f);
+    smem[r1][lx16] = (float2)(ref_4ch[ch_off + (y0 + r1) * wp + x0 + lx16] * w3, 0.0f);
+    smem[r2][lx] = (float2)(ref_4ch[ch_off + (y0 + r2) * wp + x0 + lx] * w4, 0.0f);
+    smem[r2][lx16] = (float2)(ref_4ch[ch_off + (y0 + r2) * wp + x0 + lx16] * w5, 0.0f);
+    smem[r3][lx] = (float2)(ref_4ch[ch_off + (y0 + r3) * wp + x0 + lx] * w6, 0.0f);
+    smem[r3][lx16] = (float2)(ref_4ch[ch_off + (y0 + r3) * wp + x0 + lx16] * w7, 0.0f);
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (tid == 0) {
-        float total = 0.0f;
-        for (int i = 0; i < 32; ++i) total += row_sum[i];
-        float tile_mean = max(0.0f, total / (4.0f * 1024.0f));
-        float var_spatial = max(a_avg * tile_mean + b_avg, 1e-9f);
-        noise_pow_s = wiener_c * var_spatial * win_energy;
-    }
+    fft2d_32x32_par(smem, lx, ly, 0);
+
+    float2 ref0 = smem[r0][lx], ref1 = smem[r0][lx16];
+    float2 ref2 = smem[r1][lx], ref3 = smem[r1][lx16];
+    float2 ref4 = smem[r2][lx], ref5 = smem[r2][lx16];
+    float2 ref6 = smem[r3][lx], ref7 = smem[r3][lx16];
+    float2 mrg0 = ref0, mrg1 = ref1, mrg2 = ref2, mrg3 = ref3;
+    float2 mrg4 = ref4, mrg5 = ref5, mrg6 = ref6, mrg7 = ref7;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    const float noise_pow = noise_pow_s;
-    const float inv_nframes = 1.0f / (float)n_frames;
+    const float noise_pow = noise_pow_buf[tile_idx];
+    const int num_alts = n_frames - 1;
+    const size_t frame_stride = (size_t)4 * (size_t)plane;
     float neff_acc = 0.0f;
-    int num_alts = n_frames - 1;
-    int frame_stride = 4 * plane;
 
-    // 2. Process each Bayer channel [R, Gr, Gb, B] in shared memory
-    for (int ch = 0; ch < 4; ++ch) {
-        int ch_off = ch * plane;
-        int ref_row_off = ch_off + (y0 + tid) * wp + x0;
-        int win_row_off = tid * 32;
+    // 2. Accumulate aligned alt frames in frequency domain
+    for (int k = 0; k < num_alts; ++k) {
+        int dy = clamp_i(shifts_dy[k * ny * nx + tile_idx], -max_shift, max_shift);
+        int dx = clamp_i(shifts_dx[k * ny * nx + tile_idx], -max_shift, max_shift);
+        __global const float* alt_ch = alt_4ch_stack + (size_t)k * frame_stride + ch_off;
 
-        for (int x = 0; x < 32; ++x) {
-            float v = ref_4ch[ref_row_off + x] * win2d[win_row_off + x];
-            ref_s[tid][x] = (float2)(v, 0.0f);
-        }
+        int ay0 = clamp_i(y0 + dy + r0, 0, hp - 1);
+        int ay1 = clamp_i(y0 + dy + r1, 0, hp - 1);
+        int ay2 = clamp_i(y0 + dy + r2, 0, hp - 1);
+        int ay3 = clamp_i(y0 + dy + r3, 0, hp - 1);
+        int ax0 = clamp_i(x0 + dx + lx, 0, wp - 1);
+        int ax1 = clamp_i(x0 + dx + lx16, 0, wp - 1);
+
+        smem[r0][lx] = (float2)(alt_ch[ay0 * wp + ax0] * w0, 0.0f);
+        smem[r0][lx16] = (float2)(alt_ch[ay0 * wp + ax1] * w1, 0.0f);
+        smem[r1][lx] = (float2)(alt_ch[ay1 * wp + ax0] * w2, 0.0f);
+        smem[r1][lx16] = (float2)(alt_ch[ay1 * wp + ax1] * w3, 0.0f);
+        smem[r2][lx] = (float2)(alt_ch[ay2 * wp + ax0] * w4, 0.0f);
+        smem[r2][lx16] = (float2)(alt_ch[ay2 * wp + ax1] * w5, 0.0f);
+        smem[r3][lx] = (float2)(alt_ch[ay3 * wp + ax0] * w6, 0.0f);
+        smem[r3][lx16] = (float2)(alt_ch[ay3 * wp + ax1] * w7, 0.0f);
         barrier(CLK_LOCAL_MEM_FENCE);
-        fft2d_32x32(ref_s, tid, 0);
+        fft2d_32x32_par(smem, lx, ly, 0);
 
-        for (int x = 0; x < 32; ++x) {
-            mrg_s[tid][x] = ref_s[tid][x];
-        }
+        wiener_accum(ref0, smem[r0][lx],   noise_pow, &mrg0, &neff_acc);
+        wiener_accum(ref1, smem[r0][lx16], noise_pow, &mrg1, &neff_acc);
+        wiener_accum(ref2, smem[r1][lx],   noise_pow, &mrg2, &neff_acc);
+        wiener_accum(ref3, smem[r1][lx16], noise_pow, &mrg3, &neff_acc);
+        wiener_accum(ref4, smem[r2][lx],   noise_pow, &mrg4, &neff_acc);
+        wiener_accum(ref5, smem[r2][lx16], noise_pow, &mrg5, &neff_acc);
+        wiener_accum(ref6, smem[r3][lx],   noise_pow, &mrg6, &neff_acc);
+        wiener_accum(ref7, smem[r3][lx16], noise_pow, &mrg7, &neff_acc);
         barrier(CLK_LOCAL_MEM_FENCE);
-
-        for (int k = 0; k < num_alts; ++k) {
-            int dy = clamp_i(shifts_dy[k * ny * nx + tile_idx], -max_shift, max_shift);
-            int dx = clamp_i(shifts_dx[k * ny * nx + tile_idx], -max_shift, max_shift);
-            int ay = clamp_i(y0 + dy + tid, 0, hp - 1);
-            int alt_base = k * frame_stride + ch_off + ay * wp;
-
-            for (int x = 0; x < 32; ++x) {
-                int ax = clamp_i(x0 + dx + x, 0, wp - 1);
-                float av = alt_4ch_stack[alt_base + ax] * win2d[win_row_off + x];
-                alt_s[tid][x] = (float2)(av, 0.0f);
-            }
-            barrier(CLK_LOCAL_MEM_FENCE);
-            fft2d_32x32(alt_s, tid, 0);
-
-            for (int x = 0; x < 32; ++x) {
-                float2 rf = ref_s[tid][x];
-                float2 af = alt_s[tid][x];
-                float dr = af.x - rf.x;
-                float di = af.y - rf.y;
-                float diff_pow = dr * dr + di * di;
-                float az = clamp(noise_pow / (diff_pow + noise_pow), 0.0f, 1.0f);
-                mrg_s[tid][x].x += az * af.x + (1.0f - az) * rf.x;
-                mrg_s[tid][x].y += az * af.y + (1.0f - az) * rf.y;
-                neff_acc += az;
-            }
-            barrier(CLK_LOCAL_MEM_FENCE);
-        }
-
-        for (int x = 0; x < 32; ++x) {
-            mrg_s[tid][x] *= inv_nframes;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        fft2d_32x32(mrg_s, tid, 1);
-
-        // Synthesis windowing & lock-free accumulation (non-overlapping within phase)
-        int acc_row_off = ch_off + (y0 + tid) * wp + x0;
-        for (int x = 0; x < 32; ++x) {
-            float w = win2d[win_row_off + x];
-            acc_4ch[acc_row_off + x] += mrg_s[tid][x].x * w;
-        }
     }
 
-    // Update wsum once per tile (identical across all 4 channels)
-    int wsum_row_off = (y0 + tid) * wp + x0;
-    int win_row_off = tid * 32;
-    for (int x = 0; x < 32; ++x) {
-        float w = win2d[win_row_off + x];
-        wsum[wsum_row_off + x] += w * w;
-    }
-
-    neff_row[tid] = neff_acc;
+    // 3. Inverse 2D FFT
+    const float inv_nf = 1.0f / (float)n_frames;
+    smem[r0][lx] = mrg0 * inv_nf; smem[r0][lx16] = mrg1 * inv_nf;
+    smem[r1][lx] = mrg2 * inv_nf; smem[r1][lx16] = mrg3 * inv_nf;
+    smem[r2][lx] = mrg4 * inv_nf; smem[r2][lx16] = mrg5 * inv_nf;
+    smem[r3][lx] = mrg6 * inv_nf; smem[r3][lx16] = mrg7 * inv_nf;
     barrier(CLK_LOCAL_MEM_FENCE);
+    fft2d_32x32_par(smem, lx, ly, 1);
+
+    // 4. Synthesis window & lock-free accumulation (non-overlapping within phase)
+    acc_4ch[ch_off + (y0 + r0) * wp + x0 + lx]   += smem[r0][lx].x * w0;
+    acc_4ch[ch_off + (y0 + r0) * wp + x0 + lx16] += smem[r0][lx16].x * w1;
+    acc_4ch[ch_off + (y0 + r1) * wp + x0 + lx]   += smem[r1][lx].x * w2;
+    acc_4ch[ch_off + (y0 + r1) * wp + x0 + lx16] += smem[r1][lx16].x * w3;
+    acc_4ch[ch_off + (y0 + r2) * wp + x0 + lx]   += smem[r2][lx].x * w4;
+    acc_4ch[ch_off + (y0 + r2) * wp + x0 + lx16] += smem[r2][lx16].x * w5;
+    acc_4ch[ch_off + (y0 + r3) * wp + x0 + lx]   += smem[r3][lx].x * w6;
+    acc_4ch[ch_off + (y0 + r3) * wp + x0 + lx16] += smem[r3][lx16].x * w7;
+
+    if (ch == 0) {
+        wsum[(y0 + r0) * wp + x0 + lx]   += w0 * w0;
+        wsum[(y0 + r0) * wp + x0 + lx16] += w1 * w1;
+        wsum[(y0 + r1) * wp + x0 + lx]   += w2 * w2;
+        wsum[(y0 + r1) * wp + x0 + lx16] += w3 * w3;
+        wsum[(y0 + r2) * wp + x0 + lx]   += w4 * w4;
+        wsum[(y0 + r2) * wp + x0 + lx16] += w5 * w5;
+        wsum[(y0 + r3) * wp + x0 + lx]   += w6 * w6;
+        wsum[(y0 + r3) * wp + x0 + lx16] += w7 * w7;
+    }
+
+    // 5. Reduce per-channel N_eff contribution
+    red_neff[tid] = neff_acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = 64; s > 0; s >>= 1) {
+        if (tid < s) red_neff[tid] += red_neff[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
     if (tid == 0) {
-        float total_az = 0.0f;
-        for (int i = 0; i < 32; ++i) total_az += neff_row[i];
-        // Average over 4 * 32 * 32 bins, matching az.mean(dim=(-3,-2,-1))
-        tile_neff_out[tile_idx] = 1.0f + total_az / (4.0f * 1024.0f);
+        ch_neff_out[tile_idx * 4 + ch] = red_neff[0] / 1024.0f;
     }
 }
 

@@ -5,8 +5,22 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
 ## [Unreleased]
 
 ### Planned
-- Phase 2D end-to-end engine acceleration (`feat/phase2d-opencl-neon-opt`): zero-copy GPU pack/align, 64-thread work-group cooperative pyramid alignment, 128-thread parallel `32×32` 2D FFT Wiener merge, 2-slot double-buffered ION HTP pipelining, and parallel DNG I/O.
-- Phase 3 standalone Camera2 integration app using `libmyrawpipe.so`.
+- Phase 3 (`docs/01-phase3-handover.md`):
+  - **3A**: `engine/api/raw_pipe_api.h` C ABI, in-memory `uint16` OpenCL upload, standalone `com.sm8650.openisp` MVP app (Day-0 `untrusted_app` linker namespace gate + persistent `Engine` + `CaptureQueue` + minimal sRGB JPG & optional 16-bit DNG).
+  - **3B**: Natural linear-feel **ISO 21496-1** HDR JPEG inspired by **Hasselblad Natural Colour Solution (HNCS)** tonal/color principles (`LSC` + Android `Gainmap`).
+  - **3C**: Film simulation mode reusing **SpectraLab** (Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette, unified GLES preview & final pass).
+  - **3D (last)**: Minimal Camera2 + `MediaRecorder` `VIDEO` slot.
+
+## [0.5.0] - 2026-12-22
+
+### Added
+- **M3c — Phase 2D End-to-End Engine Acceleration (`feat/phase2d-opencl-neon-opt`)**:
+  - Zero-copy GPU pack/align (`frame_slot`/`shift_slot`), GPU `zero_float_buf`, and persistent OpenCL buffer cache (eliminated `7×96 MB` host round-trips; `upload_ms`: `573.5 → 20.5 ms`).
+  - 64-thread work-group cooperative pyramid alignment (`align_pyramid_level_wg`): **`2,686 → 426.6 ms`** (`6.3×`).
+  - 128-thread register-resident parallel `32×32` 2D FFT Wiener merge with precomputed `kTwiddle32` (`wiener_merge_32x32_fast`): **`6,340 → 650–893 ms`** (`7.1–9.8×`).
+  - 2-slot double-buffered ION HTP pipelining (single persistent worker thread), fused `KSigma + uFxp_16` FMA, 4-thread fused `finalize_and_blend_bayer`, and parallel DNG burst load (`stage2_ms`: **`380.8 → 192.7 ms`**, `1.98×`; `pack_ms`: `97.8 → 29.5 ms`, `3.3×`).
+  - Verified zero accuracy loss on Meizu 21 (`reports/phase2d_engine_optimization.md`): `Tile ION vs RAW = 0 LSB`, Stage-2 **`78.57 dB`**, OpenCL HDR+ **`63.62 dB`** (`MAE = 0.0217 DN`, `n_eff = 6.514`), E2E **`64.04 dB`**, steady-state 12MP 8-frame E2E compute **`~1.34–1.56 s`** (`6.5–7.5×` faster).
+- **Phase 3 Handover Architecture Spec** (`docs/01-phase3-handover.md`): C ABI contract (`raw_pipe_api.h`), HNCS-inspired natural ISO 21496-1 HDR roadmap, SpectraLab film mode reuse plan, `untrusted_app` Day-0 gate, and copy-paste starter prompt.
 
 ## [0.4.0] - 2026-12-21
 

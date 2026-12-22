@@ -19,6 +19,7 @@ struct HdrPlusConfig {
 
 struct MergeTimings {
     double cl_init_ms = 0.0;
+    double alloc_ms = 0.0;
     double upload_ms = 0.0;
     double align_ms = 0.0;
     double wiener_ms = 0.0;
@@ -59,18 +60,42 @@ public:
     static void cpu_fft2d_32x32(float* re, float* im, bool inverse);
 
 private:
+    void release_buffers();
+    bool ensure_buffers(int n_frames, int img_h, int img_w, int hp, int wp, int ny, int nx,
+                        int pyramid_levels, const std::vector<float>& win2d, std::string* err);
+
     OpenCLApi cl_;
     cl_context ctx_ = nullptr;
     cl_command_queue queue_ = nullptr;
     cl_device_id device_ = nullptr;
     cl_program program_ = nullptr;
+    cl_kernel k_zero_ = nullptr;
     cl_kernel k_pack_ = nullptr;
     cl_kernel k_down_ = nullptr;
     cl_kernel k_align_ = nullptr;
+    cl_kernel k_npow_ = nullptr;
     cl_kernel k_wiener_ = nullptr;
     cl_kernel k_unpack_ = nullptr;
     bool cl_ready_ = false;
     std::string device_name_;
+
+    // Persistent OpenCL buffer cache (avoids ~500 MB reallocation per burst)
+    int buf_n_frames_ = 0, buf_h_ = 0, buf_w_ = 0, buf_hp_ = 0, buf_wp_ = 0;
+    int buf_ny_ = 0, buf_nx_ = 0, buf_levels_ = 0;
+    cl_mem d_bayer_in_ = nullptr;
+    cl_mem d_ref_4ch_ = nullptr;
+    cl_mem d_alt_stack_ = nullptr;
+    cl_mem d_acc_ = nullptr;
+    cl_mem d_wsum_ = nullptr;
+    cl_mem d_win_ = nullptr;
+    cl_mem d_noise_pow_ = nullptr;
+    cl_mem d_ch_neff_ = nullptr;
+    cl_mem d_shifts_dy_ = nullptr;
+    cl_mem d_shifts_dx_ = nullptr;
+    std::vector<cl_mem> ref_pyr_;
+    std::vector<cl_mem> alt_pyr_;
+    std::vector<int> pyr_h_;
+    std::vector<int> pyr_w_;
 };
 
 }  // namespace sm8650

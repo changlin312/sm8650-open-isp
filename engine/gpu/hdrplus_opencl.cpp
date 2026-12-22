@@ -123,11 +123,93 @@ HdrPlusMerger::~HdrPlusMerger() {
     shutdown_opencl();
 }
 
-void HdrPlusMerger::shutdown_opencl() {
+void HdrPlusMerger::release_buffers() {
     if (cl_.is_loaded()) {
+        auto rel = [&](cl_mem& m) { if (m) { cl_.clReleaseMemObject(m); m = nullptr; } };
+        rel(d_bayer_in_); rel(d_ref_4ch_); rel(d_alt_stack_);
+        rel(d_acc_); rel(d_wsum_); rel(d_win_);
+        rel(d_noise_pow_); rel(d_ch_neff_);
+        rel(d_shifts_dy_); rel(d_shifts_dx_);
+        for (auto& m : ref_pyr_) rel(m);
+        for (auto& m : alt_pyr_) rel(m);
+    }
+    ref_pyr_.clear();
+    alt_pyr_.clear();
+    pyr_h_.clear();
+    pyr_w_.clear();
+    buf_n_frames_ = buf_h_ = buf_w_ = buf_hp_ = buf_wp_ = 0;
+    buf_ny_ = buf_nx_ = buf_levels_ = 0;
+}
+
+bool HdrPlusMerger::ensure_buffers(int n_frames, int img_h, int img_w, int hp, int wp,
+                                   int ny, int nx, int pyramid_levels,
+                                   const std::vector<float>& win2d, std::string* err) {
+    if (d_bayer_in_ && buf_n_frames_ == n_frames && buf_h_ == img_h && buf_w_ == img_w &&
+        buf_hp_ == hp && buf_wp_ == wp && buf_ny_ == ny && buf_nx_ == nx &&
+        buf_levels_ == pyramid_levels) {
+        return true;
+    }
+    release_buffers();
+
+    const int num_alts = n_frames - 1;
+    const size_t bayer_bytes = static_cast<size_t>(img_h) * img_w * sizeof(float);
+    const size_t plane = static_cast<size_t>(hp) * wp;
+    const size_t frame4_bytes = 4 * plane * sizeof(float);
+
+    auto mk = [&](cl_mem_flags flags, size_t bytes, void* host, const char* tag) -> cl_mem {
+        cl_int rc = CL_SUCCESS;
+        cl_mem m = cl_.clCreateBuffer(ctx_, flags, bytes, host, &rc);
+        if (rc != CL_SUCCESS || !m) {
+            if (err) *err = std::string("clCreateBuffer(") + tag + ") rc=" + std::to_string(rc);
+            return nullptr;
+        }
+        return m;
+    };
+
+    d_bayer_in_ = mk(CL_MEM_READ_WRITE, bayer_bytes, nullptr, "bayer_in");
+    d_ref_4ch_ = mk(CL_MEM_READ_WRITE, frame4_bytes, nullptr, "ref_4ch");
+    d_alt_stack_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * frame4_bytes, nullptr, "alt_stack");
+    d_acc_ = mk(CL_MEM_READ_WRITE, frame4_bytes, nullptr, "acc");
+    d_wsum_ = mk(CL_MEM_READ_WRITE, plane * sizeof(float), nullptr, "wsum");
+    d_win_ = mk(CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, win2d.size() * sizeof(float),
+                const_cast<float*>(win2d.data()), "win");
+    d_noise_pow_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(ny) * nx * sizeof(float), nullptr, "noise_pow");
+    d_ch_neff_ = mk(CL_MEM_WRITE_ONLY, static_cast<size_t>(ny) * nx * 4 * sizeof(float), nullptr, "ch_neff");
+    d_shifts_dy_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(int), nullptr, "shifts_dy");
+    d_shifts_dx_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(int), nullptr, "shifts_dx");
+    if (!d_bayer_in_ || !d_ref_4ch_ || !d_alt_stack_ || !d_acc_ || !d_wsum_ ||
+        !d_win_ || !d_noise_pow_ || !d_ch_neff_ || !d_shifts_dy_ || !d_shifts_dx_) {
+        release_buffers();
+        return false;
+    }
+
+    ref_pyr_.assign(pyramid_levels, nullptr);
+    alt_pyr_.assign(pyramid_levels, nullptr);
+    pyr_h_.resize(pyramid_levels);
+    pyr_w_.resize(pyramid_levels);
+    for (int l = 0; l < pyramid_levels; ++l) {
+        pyr_h_[l] = (l == 0) ? hp : (pyr_h_[l - 1] / 2);
+        pyr_w_[l] = (l == 0) ? wp : (pyr_w_[l - 1] / 2);
+        size_t lb = static_cast<size_t>(pyr_h_[l]) * pyr_w_[l] * sizeof(float);
+        ref_pyr_[l] = mk(CL_MEM_READ_WRITE, lb, nullptr, "ref_pyr");
+        alt_pyr_[l] = mk(CL_MEM_READ_WRITE, lb, nullptr, "alt_pyr");
+        if (!ref_pyr_[l] || !alt_pyr_[l]) { release_buffers(); return false; }
+    }
+
+    buf_n_frames_ = n_frames; buf_h_ = img_h; buf_w_ = img_w;
+    buf_hp_ = hp; buf_wp_ = wp; buf_ny_ = ny; buf_nx_ = nx;
+    buf_levels_ = pyramid_levels;
+    return true;
+}
+
+void HdrPlusMerger::shutdown_opencl() {
+    release_buffers();
+    if (cl_.is_loaded()) {
+        if (k_zero_) cl_.clReleaseKernel(k_zero_);
         if (k_pack_) cl_.clReleaseKernel(k_pack_);
         if (k_down_) cl_.clReleaseKernel(k_down_);
         if (k_align_) cl_.clReleaseKernel(k_align_);
+        if (k_npow_) cl_.clReleaseKernel(k_npow_);
         if (k_wiener_) cl_.clReleaseKernel(k_wiener_);
         if (k_unpack_) cl_.clReleaseKernel(k_unpack_);
         if (program_) cl_.clReleaseProgram(program_);
@@ -135,7 +217,7 @@ void HdrPlusMerger::shutdown_opencl() {
         if (ctx_) cl_.clReleaseContext(ctx_);
         cl_.unload();
     }
-    k_pack_ = k_down_ = k_align_ = k_wiener_ = k_unpack_ = nullptr;
+    k_zero_ = k_pack_ = k_down_ = k_align_ = k_npow_ = k_wiener_ = k_unpack_ = nullptr;
     program_ = nullptr;
     queue_ = nullptr;
     ctx_ = nullptr;
@@ -224,12 +306,14 @@ bool HdrPlusMerger::init_opencl(std::string* device_name, std::string* err) {
         return false;
     }
 
+    k_zero_ = cl_.clCreateKernel(program_, "zero_float_buf", &rc);
     k_pack_ = cl_.clCreateKernel(program_, "pack_4ch_and_luma", &rc);
     k_down_ = cl_.clCreateKernel(program_, "downsample_2x2", &rc);
-    k_align_ = cl_.clCreateKernel(program_, "align_pyramid_level", &rc);
-    k_wiener_ = cl_.clCreateKernel(program_, "wiener_merge_32x32_phase", &rc);
+    k_align_ = cl_.clCreateKernel(program_, "align_pyramid_level_wg", &rc);
+    k_npow_ = cl_.clCreateKernel(program_, "compute_tile_noise_pow", &rc);
+    k_wiener_ = cl_.clCreateKernel(program_, "wiener_merge_32x32_fast", &rc);
     k_unpack_ = cl_.clCreateKernel(program_, "normalize_and_unpack_bayer", &rc);
-    if (!k_pack_ || !k_down_ || !k_align_ || !k_wiener_ || !k_unpack_) {
+    if (!k_zero_ || !k_pack_ || !k_down_ || !k_align_ || !k_npow_ || !k_wiener_ || !k_unpack_) {
         if (err) *err = "clCreateKernel failed for one or more HDR+ kernels";
         shutdown_opencl();
         return false;
@@ -290,61 +374,36 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
     float win_energy = 0.0f;
     std::vector<float> win2d = build_raised_cosine_win2d(T, win_energy);
 
-    // Helper for tracked CL buffers
-    std::vector<cl_mem> allocs;
-    auto mk_buf = [&](cl_mem_flags flags, size_t bytes, void* host = nullptr, const char* tag = "buf") -> cl_mem {
-        cl_int rc = CL_SUCCESS;
-        cl_mem m = cl_.clCreateBuffer(ctx_, flags, bytes, host, &rc);
-        if (rc != CL_SUCCESS || !m) {
-            std::fprintf(stderr, "[OCL-ERR] clCreateBuffer(%s, %zu bytes) rc=%d\n", tag, bytes, rc);
-        } else {
-            allocs.push_back(m);
-        }
-        return m;
-    };
-    auto cleanup = [&]() {
-        for (auto m : allocs) cl_.clReleaseMemObject(m);
-        allocs.clear();
-    };
-
     const size_t bayer_bytes = static_cast<size_t>(img_h) * img_w * sizeof(float);
     const size_t plane = static_cast<size_t>(hp) * wp;
-    const size_t frame4_bytes = 4 * plane * sizeof(float);
+
+    auto t_alloc0 = Clock::now();
+    if (!ensure_buffers(n_frames, img_h, img_w, hp, wp, ny, nx, cfg.pyramid_levels, win2d, err)) {
+        return false;
+    }
+    timings.alloc_ms = ms_since(t_alloc0);
 
     auto t_up0 = Clock::now();
-    cl_mem d_bayer_in = mk_buf(CL_MEM_READ_WRITE, bayer_bytes, nullptr, "bayer_in");
-    cl_mem d_ref_4ch = mk_buf(CL_MEM_READ_WRITE, frame4_bytes, nullptr, "ref_4ch");
-    cl_mem d_alt_stack = mk_buf(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * frame4_bytes, nullptr, "alt_stack");
-    cl_mem d_acc = mk_buf(CL_MEM_READ_WRITE, frame4_bytes, nullptr, "acc");
-    cl_mem d_wsum = mk_buf(CL_MEM_READ_WRITE, plane * sizeof(float), nullptr, "wsum");
-    cl_mem d_win = mk_buf(CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, win2d.size() * sizeof(float), win2d.data(), "win");
-    cl_mem d_tile_neff = mk_buf(CL_MEM_WRITE_ONLY, static_cast<size_t>(ny) * nx * sizeof(float), nullptr, "tile_neff");
-    cl_mem d_shifts_dy = mk_buf(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(int), nullptr, "shifts_dy");
-    cl_mem d_shifts_dx = mk_buf(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(int), nullptr, "shifts_dx");
+    // Zero acc & wsum directly on GPU (eliminates 48 MB CPU alloc & upload)
+    auto gpu_zero = [&](cl_mem buf, size_t n_floats) {
+        int cnt = static_cast<int>(n_floats);
+        cl_.clSetKernelArg(k_zero_, 0, sizeof(cl_mem), &buf);
+        cl_.clSetKernelArg(k_zero_, 1, sizeof(int), &cnt);
+        size_t zgs = ((n_floats + 255) / 256) * 256;
+        size_t zls = 256;
+        cl_.clEnqueueNDRangeKernel(queue_, k_zero_, 1, nullptr, &zgs, &zls, 0, nullptr, nullptr);
+    };
+    gpu_zero(d_acc_, 4 * plane);
+    gpu_zero(d_wsum_, plane);
 
-    std::vector<cl_mem> ref_pyr(cfg.pyramid_levels, nullptr);
-    std::vector<cl_mem> alt_pyr(cfg.pyramid_levels, nullptr);
-    std::vector<int> pyr_h(cfg.pyramid_levels), pyr_w(cfg.pyramid_levels);
-    for (int l = 0; l < cfg.pyramid_levels; ++l) {
-        pyr_h[l] = (l == 0) ? hp : (pyr_h[l - 1] / 2);
-        pyr_w[l] = (l == 0) ? wp : (pyr_w[l - 1] / 2);
-        size_t lb = static_cast<size_t>(pyr_h[l]) * pyr_w[l] * sizeof(float);
-        ref_pyr[l] = mk_buf(CL_MEM_READ_WRITE, lb);
-        alt_pyr[l] = mk_buf(CL_MEM_READ_WRITE, lb);
-    }
-
-    // Zero acc & wsum
-    std::vector<float> zero4(4 * plane, 0.0f);
-    cl_.clEnqueueWriteBuffer(queue_, d_acc, CL_FALSE, 0, frame4_bytes, zero4.data(), 0, nullptr, nullptr);
-    cl_.clEnqueueWriteBuffer(queue_, d_wsum, CL_FALSE, 0, plane * sizeof(float), zero4.data(), 0, nullptr, nullptr);
-
-    auto run_pack_and_pyr = [&](const RawImage& img, cl_mem d_out4, std::vector<cl_mem>& pyr) -> bool {
-        cl_int rc = cl_.clEnqueueWriteBuffer(queue_, d_bayer_in, CL_FALSE, 0, bayer_bytes,
+    auto run_pack_and_pyr = [&](const RawImage& img, cl_mem d_out_base, int frame_slot,
+                                std::vector<cl_mem>& pyr) -> bool {
+        cl_int rc = cl_.clEnqueueWriteBuffer(queue_, d_bayer_in_, CL_FALSE, 0, bayer_bytes,
                                              img.bayer.data(), 0, nullptr, nullptr);
         if (rc != CL_SUCCESS) return false;
         cl_uint arg = 0;
-        cl_.clSetKernelArg(k_pack_, arg++, sizeof(cl_mem), &d_bayer_in);
-        cl_.clSetKernelArg(k_pack_, arg++, sizeof(cl_mem), &d_out4);
+        cl_.clSetKernelArg(k_pack_, arg++, sizeof(cl_mem), &d_bayer_in_);
+        cl_.clSetKernelArg(k_pack_, arg++, sizeof(cl_mem), &d_out_base);
         cl_.clSetKernelArg(k_pack_, arg++, sizeof(cl_mem), &pyr[0]);
         cl_.clSetKernelArg(k_pack_, arg++, sizeof(int), &img_h);
         cl_.clSetKernelArg(k_pack_, arg++, sizeof(int), &img_w);
@@ -353,6 +412,7 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
         cl_.clSetKernelArg(k_pack_, arg++, sizeof(int), &hp);
         cl_.clSetKernelArg(k_pack_, arg++, sizeof(int), &wp);
         cl_.clSetKernelArg(k_pack_, arg++, sizeof(int), &cfa_id);
+        cl_.clSetKernelArg(k_pack_, arg++, sizeof(int), &frame_slot);
         size_t gs[2] = {static_cast<size_t>(wp), static_cast<size_t>(hp)};
         rc = cl_.clEnqueueNDRangeKernel(queue_, k_pack_, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
         if (rc != CL_SUCCESS) return false;
@@ -361,45 +421,31 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
             arg = 0;
             cl_.clSetKernelArg(k_down_, arg++, sizeof(cl_mem), &pyr[l - 1]);
             cl_.clSetKernelArg(k_down_, arg++, sizeof(cl_mem), &pyr[l]);
-            cl_.clSetKernelArg(k_down_, arg++, sizeof(int), &pyr_h[l - 1]);
-            cl_.clSetKernelArg(k_down_, arg++, sizeof(int), &pyr_w[l - 1]);
-            cl_.clSetKernelArg(k_down_, arg++, sizeof(int), &pyr_h[l]);
-            cl_.clSetKernelArg(k_down_, arg++, sizeof(int), &pyr_w[l]);
-            size_t dgs[2] = {static_cast<size_t>(pyr_w[l]), static_cast<size_t>(pyr_h[l])};
+            cl_.clSetKernelArg(k_down_, arg++, sizeof(int), &pyr_h_[l - 1]);
+            cl_.clSetKernelArg(k_down_, arg++, sizeof(int), &pyr_w_[l - 1]);
+            cl_.clSetKernelArg(k_down_, arg++, sizeof(int), &pyr_h_[l]);
+            cl_.clSetKernelArg(k_down_, arg++, sizeof(int), &pyr_w_[l]);
+            size_t dgs[2] = {static_cast<size_t>(pyr_w_[l]), static_cast<size_t>(pyr_h_[l])};
             rc = cl_.clEnqueueNDRangeKernel(queue_, k_down_, 2, nullptr, dgs, nullptr, 0, nullptr, nullptr);
             if (rc != CL_SUCCESS) return false;
         }
         return true;
     };
 
-    // Pack ref frame and build reference pyramid
-    if (!run_pack_and_pyr(frames[0], d_ref_4ch, ref_pyr)) {
+    // Pack ref frame (slot 0 of d_ref_4ch_) and build reference pyramid (no mid-stream sync!)
+    if (!run_pack_and_pyr(frames[0], d_ref_4ch_, 0, ref_pyr_)) {
         if (err) *err = "Failed packing reference frame on OpenCL";
-        cleanup();
         return false;
     }
-    cl_.clFinish(queue_);
     timings.upload_ms = ms_since(t_up0);
 
-    // Align each alt frame (and pack into alt_stack sub-regions via temporary buffer write? Better: use cl_mem sub-buffer or pack directly!)
-    // To stay strictly OpenCL 1.2 portable with zero sub-buffer alignment risk, pack into a single temp buffer and enqueue copy into alt_stack.
+    // Pack each alt frame directly into d_alt_stack_ slot k & run 64-thread work-group alignment
     auto t_al0 = Clock::now();
-    cl_mem d_alt_tmp = mk_buf(CL_MEM_READ_WRITE, frame4_bytes);
-    cl_mem d_dy_tmp = mk_buf(CL_MEM_READ_WRITE, static_cast<size_t>(ny) * nx * sizeof(int));
-    cl_mem d_dx_tmp = mk_buf(CL_MEM_READ_WRITE, static_cast<size_t>(ny) * nx * sizeof(int));
-    std::vector<float> host_tmp4(4 * plane);
-    std::vector<int> host_dy(static_cast<size_t>(ny) * nx), host_dx(static_cast<size_t>(ny) * nx);
-
     for (int k = 0; k < num_alts; ++k) {
-        if (!run_pack_and_pyr(frames[k + 1], d_alt_tmp, alt_pyr)) {
+        if (!run_pack_and_pyr(frames[k + 1], d_alt_stack_, k, alt_pyr_)) {
             if (err) *err = "Failed packing alt frame on OpenCL";
-            cleanup();
             return false;
         }
-        // Copy alt_4ch into alt_stack slot k (CPU-free DMA via read->write or copy? We keep simple read->write if no clEnqueueCopyBuffer)
-        cl_.clEnqueueReadBuffer(queue_, d_alt_tmp, CL_TRUE, 0, frame4_bytes, host_tmp4.data(), 0, nullptr, nullptr);
-        cl_.clEnqueueWriteBuffer(queue_, d_alt_stack, CL_FALSE, static_cast<size_t>(k) * frame4_bytes,
-                                 frame4_bytes, host_tmp4.data(), 0, nullptr, nullptr);
 
         for (int l = cfg.pyramid_levels - 1; l >= 0; --l) {
             int scale = 1 << l;
@@ -407,12 +453,12 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
             int rad = (l > 0) ? cfg.search_radius : 2;
             int is_coarsest = (l == cfg.pyramid_levels - 1) ? 1 : 0;
             cl_uint arg = 0;
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &ref_pyr[l]);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &alt_pyr[l]);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_dy_tmp);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_dx_tmp);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &pyr_h[l]);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &pyr_w[l]);
+            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &ref_pyr_[l]);
+            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &alt_pyr_[l]);
+            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_dy_);
+            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_dx_);
+            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &pyr_h_[l]);
+            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &pyr_w_[l]);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &ny);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &nx);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &T);
@@ -421,27 +467,44 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
             cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &t_lvl);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &rad);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &is_coarsest);
-            size_t gs[2] = {static_cast<size_t>(nx), static_cast<size_t>(ny)};
-            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_align_, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &k);
+            size_t ls[2] = {64, 1};
+            size_t gs[2] = {static_cast<size_t>(nx) * 64, static_cast<size_t>(ny)};
+            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_align_, 2, nullptr, gs, ls, 0, nullptr, nullptr);
             if (rc != CL_SUCCESS) {
-                if (err) *err = "align_pyramid_level failed (rc=" + std::to_string(rc) + ")";
-                cleanup();
+                if (err) *err = "align_pyramid_level_wg failed (rc=" + std::to_string(rc) + ")";
                 return false;
             }
         }
-        const size_t shift_bytes = static_cast<size_t>(ny) * nx * sizeof(int);
-        cl_.clEnqueueReadBuffer(queue_, d_dy_tmp, CL_TRUE, 0, shift_bytes, host_dy.data(), 0, nullptr, nullptr);
-        cl_.clEnqueueReadBuffer(queue_, d_dx_tmp, CL_TRUE, 0, shift_bytes, host_dx.data(), 0, nullptr, nullptr);
-        cl_.clEnqueueWriteBuffer(queue_, d_shifts_dy, CL_FALSE, static_cast<size_t>(k) * shift_bytes,
-                                 shift_bytes, host_dy.data(), 0, nullptr, nullptr);
-        cl_.clEnqueueWriteBuffer(queue_, d_shifts_dx, CL_FALSE, static_cast<size_t>(k) * shift_bytes,
-                                 shift_bytes, host_dx.data(), 0, nullptr, nullptr);
     }
     cl_.clFinish(queue_);
     timings.align_ms = ms_since(t_al0);
 
-    // 4-phase lock-free 32x32 2D FFT Wiener merge
+    // Pre-pass: compute per-tile Wiener noise power
     auto t_w0 = Clock::now();
+    {
+        cl_uint arg = 0;
+        cl_.clSetKernelArg(k_npow_, arg++, sizeof(cl_mem), &d_ref_4ch_);
+        cl_.clSetKernelArg(k_npow_, arg++, sizeof(cl_mem), &d_noise_pow_);
+        cl_.clSetKernelArg(k_npow_, arg++, sizeof(int), &hp);
+        cl_.clSetKernelArg(k_npow_, arg++, sizeof(int), &wp);
+        cl_.clSetKernelArg(k_npow_, arg++, sizeof(int), &ny);
+        cl_.clSetKernelArg(k_npow_, arg++, sizeof(int), &nx);
+        cl_.clSetKernelArg(k_npow_, arg++, sizeof(int), &S);
+        cl_.clSetKernelArg(k_npow_, arg++, sizeof(float), &a_avg);
+        cl_.clSetKernelArg(k_npow_, arg++, sizeof(float), &b_avg);
+        cl_.clSetKernelArg(k_npow_, arg++, sizeof(float), &cfg.wiener_c);
+        cl_.clSetKernelArg(k_npow_, arg++, sizeof(float), &win_energy);
+        size_t ls[2] = {64, 1};
+        size_t gs[2] = {static_cast<size_t>(nx) * 64, static_cast<size_t>(ny)};
+        cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_npow_, 2, nullptr, gs, ls, 0, nullptr, nullptr);
+        if (rc != CL_SUCCESS) {
+            if (err) *err = "compute_tile_noise_pow failed (rc=" + std::to_string(rc) + ")";
+            return false;
+        }
+    }
+
+    // 4-phase lock-free 128-thread parallel 32x32 2D FFT Wiener merge (1 WG per (tile, ch))
     for (int py = 0; py < 2; ++py) {
         for (int px = 0; px < 2; ++px) {
             int ny_p = (ny - py + 1) / 2;
@@ -449,14 +512,15 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
             if (ny_p <= 0 || nx_p <= 0) continue;
 
             cl_uint arg = 0;
-            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_ref_4ch);
-            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_alt_stack);
-            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_shifts_dy);
-            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_shifts_dx);
-            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_win);
-            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_acc);
-            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_wsum);
-            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_tile_neff);
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_ref_4ch_);
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_alt_stack_);
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_shifts_dy_);
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_shifts_dx_);
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_noise_pow_);
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_win_);
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_acc_);
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_wsum_);
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_ch_neff_);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(int), &n_frames);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(int), &hp);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(int), &wp);
@@ -465,18 +529,13 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(int), &py);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(int), &px);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(int), &S);
-            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(float), &a_avg);
-            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(float), &b_avg);
-            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(float), &cfg.wiener_c);
-            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(float), &win_energy);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(int), &cfg.max_shift);
 
-            size_t ls[2] = {32, 1};
-            size_t gs[2] = {static_cast<size_t>(nx_p) * 32, static_cast<size_t>(ny_p)};
-            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_wiener_, 2, nullptr, gs, ls, 0, nullptr, nullptr);
+            size_t ls[3] = {16, 8, 1};
+            size_t gs[3] = {static_cast<size_t>(nx_p) * 16, static_cast<size_t>(ny_p) * 8, 4};
+            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_wiener_, 3, nullptr, gs, ls, 0, nullptr, nullptr);
             if (rc != CL_SUCCESS) {
-                if (err) *err = "wiener_merge_32x32_phase failed (rc=" + std::to_string(rc) + ")";
-                cleanup();
+                if (err) *err = "wiener_merge_32x32_fast failed (rc=" + std::to_string(rc) + ")";
                 return false;
             }
         }
@@ -484,9 +543,9 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
 
     // Normalize & unpack back to Bayer
     cl_uint arg = 0;
-    cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_acc);
-    cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_wsum);
-    cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_bayer_in);
+    cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_acc_);
+    cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_wsum_);
+    cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_bayer_in_);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &img_h);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &img_w);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &h2);
@@ -498,7 +557,6 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
     cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_unpack_, 2, nullptr, ugs, nullptr, 0, nullptr, nullptr);
     if (rc != CL_SUCCESS) {
         if (err) *err = "normalize_and_unpack_bayer failed (rc=" + std::to_string(rc) + ")";
-        cleanup();
         return false;
     }
     cl_.clFinish(queue_);
@@ -506,17 +564,16 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
 
     auto t_dl0 = Clock::now();
     merged_bayer.resize(static_cast<size_t>(img_h) * img_w);
-    cl_.clEnqueueReadBuffer(queue_, d_bayer_in, CL_TRUE, 0, bayer_bytes, merged_bayer.data(), 0, nullptr, nullptr);
+    cl_.clEnqueueReadBuffer(queue_, d_bayer_in_, CL_TRUE, 0, bayer_bytes, merged_bayer.data(), 0, nullptr, nullptr);
 
-    std::vector<float> neff_tiles(static_cast<size_t>(ny) * nx);
-    cl_.clEnqueueReadBuffer(queue_, d_tile_neff, CL_TRUE, 0, neff_tiles.size() * sizeof(float),
-                            neff_tiles.data(), 0, nullptr, nullptr);
-    double sum_neff = 0.0;
-    for (float v : neff_tiles) sum_neff += v;
-    out_n_eff = static_cast<float>(sum_neff / std::max<size_t>(1, neff_tiles.size()));
+    std::vector<float> ch_neff(static_cast<size_t>(ny) * nx * 4);
+    cl_.clEnqueueReadBuffer(queue_, d_ch_neff_, CL_TRUE, 0, ch_neff.size() * sizeof(float),
+                            ch_neff.data(), 0, nullptr, nullptr);
+    double sum_az = 0.0;
+    for (float v : ch_neff) sum_az += v;
+    out_n_eff = static_cast<float>(1.0 + sum_az / std::max<size_t>(1, ch_neff.size()));
     timings.download_ms = ms_since(t_dl0);
 
-    cleanup();
     timings.total_ms = ms_since(t_total0);
     return true;
 }

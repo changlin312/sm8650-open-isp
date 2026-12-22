@@ -361,7 +361,7 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
     }
     graph_handle_ = g_h;
 
-    // 7. Allocate persistent IO buffers: prefer rpcmem/ION zero-copy, fallback to aligned RAW
+    // 7. Allocate 2-slot double-buffered persistent IO buffers: prefer rpcmem/ION zero-copy, fallback to RAW
     bool ion_ok = false;
     if (cfg.use_ion_zero_copy && iface->memRegister) {
         const char* rpc_candidates[] = {"libcdsprpc.so", "/vendor/lib64/libcdsprpc.so"};
@@ -374,84 +374,106 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
             auto fn_free = reinterpret_cast<RpcmemFreeFn>(dlsym(lib_rpc_, "rpcmem_free"));
             auto fn_to_fd = reinterpret_cast<RpcmemToFdFn>(dlsym(lib_rpc_, "rpcmem_to_fd"));
             if (fn_alloc && fn_free && fn_to_fd) {
-                void* ib = fn_alloc(25 /* RPCMEM_HEAP_ID_SYSTEM */, 1 /* RPCMEM_DEFAULT_FLAGS */,
-                                    static_cast<int>(in_spec_.byte_size));
-                void* ob = fn_alloc(25, 1, static_cast<int>(out_spec_.byte_size));
-                if (ib && ob) {
-                    int ifd = fn_to_fd(ib);
-                    int ofd = fn_to_fd(ob);
-                    if (ifd >= 0 && ofd >= 0) {
-                        Qnn_MemDescriptor_t descs[2] = {QNN_MEM_DESCRIPTOR_INIT, QNN_MEM_DESCRIPTOR_INIT};
-                        descs[0].memShape.numDim = in_spec_.rank;
-                        descs[0].memShape.dimSize = in_spec_.dims.data();
-                        descs[0].dataType = static_cast<Qnn_DataType_t>(in_spec_.data_type);
-                        descs[0].memType = QNN_MEM_TYPE_ION;
-                        descs[0].ionInfo.fd = ifd;
+                void* ib[kNumSlots] = {nullptr, nullptr};
+                void* ob[kNumSlots] = {nullptr, nullptr};
+                int ifd[kNumSlots] = {-1, -1};
+                int ofd[kNumSlots] = {-1, -1};
+                bool alloc_ok = true;
+                for (int s = 0; s < kNumSlots; ++s) {
+                    ib[s] = fn_alloc(25 /* RPCMEM_HEAP_ID_SYSTEM */, 1 /* RPCMEM_DEFAULT_FLAGS */,
+                                     static_cast<int>(in_spec_.byte_size));
+                    ob[s] = fn_alloc(25, 1, static_cast<int>(out_spec_.byte_size));
+                    if (!ib[s] || !ob[s]) { alloc_ok = false; break; }
+                    ifd[s] = fn_to_fd(ib[s]);
+                    ofd[s] = fn_to_fd(ob[s]);
+                    if (ifd[s] < 0 || ofd[s] < 0) { alloc_ok = false; break; }
+                }
+                if (alloc_ok) {
+                    Qnn_MemDescriptor_t descs[kNumSlots * 2];
+                    Qnn_MemHandle_t handles[kNumSlots * 2];
+                    for (int s = 0; s < kNumSlots; ++s) {
+                        descs[s * 2] = QNN_MEM_DESCRIPTOR_INIT;
+                        descs[s * 2].memShape.numDim = in_spec_.rank;
+                        descs[s * 2].memShape.dimSize = in_spec_.dims.data();
+                        descs[s * 2].dataType = static_cast<Qnn_DataType_t>(in_spec_.data_type);
+                        descs[s * 2].memType = QNN_MEM_TYPE_ION;
+                        descs[s * 2].ionInfo.fd = ifd[s];
 
-                        descs[1].memShape.numDim = out_spec_.rank;
-                        descs[1].memShape.dimSize = out_spec_.dims.data();
-                        descs[1].dataType = static_cast<Qnn_DataType_t>(out_spec_.data_type);
-                        descs[1].memType = QNN_MEM_TYPE_ION;
-                        descs[1].ionInfo.fd = ofd;
+                        descs[s * 2 + 1] = QNN_MEM_DESCRIPTOR_INIT;
+                        descs[s * 2 + 1].memShape.numDim = out_spec_.rank;
+                        descs[s * 2 + 1].memShape.dimSize = out_spec_.dims.data();
+                        descs[s * 2 + 1].dataType = static_cast<Qnn_DataType_t>(out_spec_.data_type);
+                        descs[s * 2 + 1].memType = QNN_MEM_TYPE_ION;
+                        descs[s * 2 + 1].ionInfo.fd = ofd[s];
 
-                        Qnn_MemHandle_t handles[2] = {nullptr, nullptr};
-                        if (iface->memRegister(ctx_h, descs, 2, handles) == QNN_SUCCESS &&
-                            handles[0] && handles[1]) {
-                            in_buf_ = ib;
-                            out_buf_ = ob;
-                            in_fd_ = ifd;
-                            out_fd_ = ofd;
-                            in_mem_handle_ = handles[0];
-                            out_mem_handle_ = handles[1];
+                        handles[s * 2] = nullptr;
+                        handles[s * 2 + 1] = nullptr;
+                    }
+                    if (iface->memRegister(ctx_h, descs, kNumSlots * 2, handles) == QNN_SUCCESS) {
+                        bool all_valid = true;
+                        for (int i = 0; i < kNumSlots * 2; ++i) {
+                            if (!handles[i]) all_valid = false;
+                        }
+                        if (all_valid) {
+                            for (int s = 0; s < kNumSlots; ++s) {
+                                in_buf_[s] = ib[s];
+                                out_buf_[s] = ob[s];
+                                in_fd_[s] = ifd[s];
+                                out_fd_[s] = ofd[s];
+                                in_mem_handle_[s] = handles[s * 2];
+                                out_mem_handle_[s] = handles[s * 2 + 1];
+                            }
                             buf_is_rpcmem_ = true;
                             ion_ok = true;
                             mem_mode_ = "ION_ZERO_COPY";
-                        } else {
-                            fn_free(ib);
-                            fn_free(ob);
                         }
-                    } else {
-                        fn_free(ib);
-                        fn_free(ob);
                     }
-                } else {
-                    if (ib) fn_free(ib);
-                    if (ob) fn_free(ob);
+                }
+                if (!ion_ok) {
+                    for (int s = 0; s < kNumSlots; ++s) {
+                        if (ib[s]) fn_free(ib[s]);
+                        if (ob[s]) fn_free(ob[s]);
+                    }
                 }
             }
         }
     }
 
     if (!ion_ok) {
-        if (posix_memalign(&in_buf_, 64, in_spec_.byte_size) != 0 ||
-            posix_memalign(&out_buf_, 64, out_spec_.byte_size) != 0) {
-            if (err) *err = "Failed to allocate aligned RAW IO buffers";
-            shutdown();
-            return false;
+        for (int s = 0; s < kNumSlots; ++s) {
+            if (posix_memalign(&in_buf_[s], 64, in_spec_.byte_size) != 0 ||
+                posix_memalign(&out_buf_[s], 64, out_spec_.byte_size) != 0) {
+                if (err) *err = "Failed to allocate aligned RAW IO buffers";
+                shutdown();
+                return false;
+            }
         }
         buf_is_rpcmem_ = false;
         mem_mode_ = "RAW_REUSED";
     }
 
-    std::memset(in_buf_, 0, in_spec_.byte_size);
-    std::memset(out_buf_, 0, out_spec_.byte_size);
+    for (int s = 0; s < kNumSlots; ++s) {
+        std::memset(in_buf_[s], 0, in_spec_.byte_size);
+        std::memset(out_buf_[s], 0, out_spec_.byte_size);
+    }
 
     init_ms_ = ms_since(t0);
     ready_ = true;
     return true;
 }
 
-bool QnnHtpRunner::execute(double* exec_ms, std::string* err) {
+bool QnnHtpRunner::execute_slot(int slot, double* exec_ms, std::string* err) {
     if (!ready_) {
         if (err) *err = "QnnHtpRunner not initialized";
         return false;
     }
+    const int s = slot & 1;
     const auto* iface = static_cast<const QNN_INTERFACE_VER_TYPE*>(qnn_iface_);
     Qnn_Tensor_t in_t, out_t;
     fill_qnn_tensor(in_t, in_spec_, QNN_TENSOR_TYPE_APP_WRITE,
-                    in_buf_, static_cast<Qnn_MemHandle_t>(in_mem_handle_));
+                    in_buf_[s], static_cast<Qnn_MemHandle_t>(in_mem_handle_[s]));
     fill_qnn_tensor(out_t, out_spec_, QNN_TENSOR_TYPE_APP_READ,
-                    out_buf_, static_cast<Qnn_MemHandle_t>(out_mem_handle_));
+                    out_buf_[s], static_cast<Qnn_MemHandle_t>(out_mem_handle_[s]));
 
     auto t0 = Clock::now();
     Qnn_ErrorHandle_t qrc = iface->graphExecute(
@@ -468,15 +490,15 @@ bool QnnHtpRunner::execute(double* exec_ms, std::string* err) {
 void QnnHtpRunner::shutdown() {
     if (qnn_iface_) {
         const auto* iface = static_cast<const QNN_INTERFACE_VER_TYPE*>(qnn_iface_);
-        if (in_mem_handle_ || out_mem_handle_) {
-            Qnn_MemHandle_t handles[2];
-            uint32_t cnt = 0;
-            if (in_mem_handle_) handles[cnt++] = static_cast<Qnn_MemHandle_t>(in_mem_handle_);
-            if (out_mem_handle_) handles[cnt++] = static_cast<Qnn_MemHandle_t>(out_mem_handle_);
-            if (cnt > 0 && iface->memDeRegister) iface->memDeRegister(handles, cnt);
-            in_mem_handle_ = nullptr;
-            out_mem_handle_ = nullptr;
+        Qnn_MemHandle_t handles[kNumSlots * 2];
+        uint32_t cnt = 0;
+        for (int s = 0; s < kNumSlots; ++s) {
+            if (in_mem_handle_[s]) handles[cnt++] = static_cast<Qnn_MemHandle_t>(in_mem_handle_[s]);
+            if (out_mem_handle_[s]) handles[cnt++] = static_cast<Qnn_MemHandle_t>(out_mem_handle_[s]);
+            in_mem_handle_[s] = nullptr;
+            out_mem_handle_[s] = nullptr;
         }
+        if (cnt > 0 && iface->memDeRegister) iface->memDeRegister(handles, cnt);
         if (ctx_handle_ && iface->contextFree) {
             iface->contextFree(static_cast<Qnn_ContextHandle_t>(ctx_handle_), nullptr);
             ctx_handle_ = nullptr;
@@ -510,15 +532,21 @@ void QnnHtpRunner::shutdown() {
     if (buf_is_rpcmem_ && lib_rpc_) {
         auto fn_free = reinterpret_cast<RpcmemFreeFn>(dlsym(lib_rpc_, "rpcmem_free"));
         if (fn_free) {
-            if (in_buf_) fn_free(in_buf_);
-            if (out_buf_) fn_free(out_buf_);
+            for (int s = 0; s < kNumSlots; ++s) {
+                if (in_buf_[s]) fn_free(in_buf_[s]);
+                if (out_buf_[s]) fn_free(out_buf_[s]);
+            }
         }
     } else {
-        std::free(in_buf_);
-        std::free(out_buf_);
+        for (int s = 0; s < kNumSlots; ++s) {
+            std::free(in_buf_[s]);
+            std::free(out_buf_[s]);
+        }
     }
-    in_buf_ = out_buf_ = nullptr;
-    in_fd_ = out_fd_ = -1;
+    for (int s = 0; s < kNumSlots; ++s) {
+        in_buf_[s] = out_buf_[s] = nullptr;
+        in_fd_[s] = out_fd_[s] = -1;
+    }
     buf_is_rpcmem_ = false;
     graph_handle_ = nullptr;
 
@@ -537,7 +565,7 @@ bool QnnHtpRunner::init(const QnnHtpConfig&, std::string* err) {
     return false;
 }
 void QnnHtpRunner::shutdown() {}
-bool QnnHtpRunner::execute(double*, std::string* err) {
+bool QnnHtpRunner::execute_slot(int, double*, std::string* err) {
     if (err) *err = "QNN HTP backend is disabled in this build";
     return false;
 }

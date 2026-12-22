@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <thread>
 
 namespace sm8650 {
 
@@ -93,19 +94,53 @@ void pack_tile_to_nchw_u16(const float* bayer_01,
     bool flip_y = false, flip_x = false;
     cfa_flip_flags(cfa, flip_y, flip_x);
 
+    // Fuse KSigma forward + uFxp_16 quantize into single float32 FMA:
+    //   q = clamp(floor(v * q_mul + q_add + 0.5f), 0, 65535)
     const double inv_q_scale = 1.0 / q_in_scale;
-    const double q_off = static_cast<double>(q_in_offset);
+    const float q_mul = static_cast<float>(static_cast<double>(ksigma.fwd_mul) * inv_q_scale);
+    const float q_add = static_cast<float>(static_cast<double>(ksigma.fwd_add) * inv_q_scale -
+                                           static_cast<double>(q_in_offset) + 0.5);
 
     uint16_t* p0 = out_nchw_u16;
     uint16_t* p1 = out_nchw_u16 + plane;
     uint16_t* p2 = out_nchw_u16 + 2 * plane;
     uint16_t* p3 = out_nchw_u16 + 3 * plane;
 
+    const bool interior = (coord.y >= 0 && coord.x >= 0 &&
+                           coord.y + tile_size <= img_h && coord.x + tile_size <= img_w);
+
+    auto quant_u16 = [&](float v) -> uint16_t {
+        float c = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+        float q = c * q_mul + q_add;
+        if (q <= 0.0f) return 0u;
+        if (q >= 65535.0f) return 65535u;
+        return static_cast<uint16_t>(q);
+    };
+
+    if (interior && flip_y && !flip_x) {
+        // Fast path for GBRG interior tiles (48/63 tiles on 4000x3000!)
+        for (int ty2 = 0; ty2 < h2; ++ty2) {
+            const int iy0 = coord.y + (tile_size - 1 - (ty2 * 2));
+            const int iy1 = iy0 - 1;
+            const float* row0 = bayer_01 + static_cast<size_t>(iy0) * img_w + coord.x;
+            const float* row1 = bayer_01 + static_cast<size_t>(iy1) * img_w + coord.x;
+            const size_t dst_row = static_cast<size_t>(ty2) * w2;
+            for (int tx2 = 0; tx2 < w2; ++tx2) {
+                const int cx = tx2 * 2;
+                p0[dst_row + tx2] = quant_u16(row0[cx]);
+                p1[dst_row + tx2] = quant_u16(row0[cx + 1]);
+                p2[dst_row + tx2] = quant_u16(row1[cx]);
+                p3[dst_row + tx2] = quant_u16(row1[cx + 1]);
+            }
+        }
+        return;
+    }
+
     for (int ty2 = 0; ty2 < h2; ++ty2) {
         const int r0 = flip_y ? (tile_size - 1 - (ty2 * 2)) : (ty2 * 2);
         const int r1 = flip_y ? (tile_size - 1 - (ty2 * 2 + 1)) : (ty2 * 2 + 1);
-        const int iy0 = reflect_idx(coord.y + r0, img_h);
-        const int iy1 = reflect_idx(coord.y + r1, img_h);
+        const int iy0 = interior ? (coord.y + r0) : reflect_idx(coord.y + r0, img_h);
+        const int iy1 = interior ? (coord.y + r1) : reflect_idx(coord.y + r1, img_h);
         const float* row0 = bayer_01 + static_cast<size_t>(iy0) * img_w;
         const float* row1 = bayer_01 + static_cast<size_t>(iy1) * img_w;
         const size_t dst_row = static_cast<size_t>(ty2) * w2;
@@ -113,20 +148,13 @@ void pack_tile_to_nchw_u16(const float* bayer_01,
         for (int tx2 = 0; tx2 < w2; ++tx2) {
             const int c0 = flip_x ? (tile_size - 1 - (tx2 * 2)) : (tx2 * 2);
             const int c1 = flip_x ? (tile_size - 1 - (tx2 * 2 + 1)) : (tx2 * 2 + 1);
-            const int ix0 = reflect_idx(coord.x + c0, img_w);
-            const int ix1 = reflect_idx(coord.x + c1, img_w);
+            const int ix0 = interior ? (coord.x + c0) : reflect_idx(coord.x + c0, img_w);
+            const int ix1 = interior ? (coord.x + c1) : reflect_idx(coord.x + c1, img_w);
 
-            const float vals[4] = {row0[ix0], row0[ix1], row1[ix0], row1[ix1]};
-            uint16_t* dsts[4] = {p0 + dst_row + tx2, p1 + dst_row + tx2,
-                                 p2 + dst_row + tx2, p3 + dst_row + tx2};
-            for (int ch = 0; ch < 4; ++ch) {
-                float v = std::min(1.0f, std::max(0.0f, vals[ch]));
-                float k_val = v * ksigma.fwd_mul + ksigma.fwd_add;
-                double q = std::nearbyint(static_cast<double>(k_val) * inv_q_scale - q_off);
-                if (q < 0.0) q = 0.0;
-                else if (q > 65535.0) q = 65535.0;
-                *dsts[ch] = static_cast<uint16_t>(q);
-            }
+            p0[dst_row + tx2] = quant_u16(row0[ix0]);
+            p1[dst_row + tx2] = quant_u16(row0[ix1]);
+            p2[dst_row + tx2] = quant_u16(row1[ix0]);
+            p3[dst_row + tx2] = quant_u16(row1[ix1]);
         }
     }
 }
@@ -147,51 +175,77 @@ void unpack_nchw_u16_and_accumulate(const uint16_t* in_nchw_u16,
     bool flip_y = false, flip_x = false;
     cfa_flip_flags(cfa, flip_y, flip_x);
 
-    const float deq_scale = static_cast<float>(q_out_scale);
-    const float deq_off = static_cast<float>(q_out_offset);
+    // Fuse uFxp_16 dequantize + inverse KSigma into a single float32 FMA:
+    //   lin = clamp(float(u) * d_mul + d_add, 0, 1)
+    const float d_mul = static_cast<float>(q_out_scale * static_cast<double>(ksigma.inv_mul));
+    const float d_add = static_cast<float>(static_cast<double>(q_out_offset) * q_out_scale *
+                                           static_cast<double>(ksigma.inv_mul) +
+                                           static_cast<double>(ksigma.inv_add));
 
     const uint16_t* p0 = in_nchw_u16;
     const uint16_t* p1 = in_nchw_u16 + plane;
     const uint16_t* p2 = in_nchw_u16 + 2 * plane;
     const uint16_t* p3 = in_nchw_u16 + 3 * plane;
 
+    auto deq_inv = [&](uint16_t u) -> float {
+        float lin = static_cast<float>(u) * d_mul + d_add;
+        return lin < 0.0f ? 0.0f : (lin > 1.0f ? 1.0f : lin);
+    };
+
     for (int ty2 = 0; ty2 < h2; ++ty2) {
         const int r0 = flip_y ? (T - 1 - (ty2 * 2)) : (ty2 * 2);
         const int r1 = flip_y ? (T - 1 - (ty2 * 2 + 1)) : (ty2 * 2 + 1);
         const size_t src_row = static_cast<size_t>(ty2) * w2;
-        const size_t dst_row0 = static_cast<size_t>(coord.y + r0) * grid.padded_w;
-        const size_t dst_row1 = static_cast<size_t>(coord.y + r1) * grid.padded_w;
+        const size_t dst_row0 = static_cast<size_t>(coord.y + r0) * grid.padded_w + coord.x;
+        const size_t dst_row1 = static_cast<size_t>(coord.y + r1) * grid.padded_w + coord.x;
         const float* win_row0 = grid.window_2d.data() + static_cast<size_t>(r0) * T;
         const float* win_row1 = grid.window_2d.data() + static_cast<size_t>(r1) * T;
 
-        for (int tx2 = 0; tx2 < w2; ++tx2) {
-            const int c0 = flip_x ? (T - 1 - (tx2 * 2)) : (tx2 * 2);
-            const int c1 = flip_x ? (T - 1 - (tx2 * 2 + 1)) : (tx2 * 2 + 1);
+        if (!flip_x) {
+            for (int tx2 = 0; tx2 < w2; ++tx2) {
+                const int cx = tx2 * 2;
+                const float v00 = deq_inv(p0[src_row + tx2]);
+                const float v01 = deq_inv(p1[src_row + tx2]);
+                const float v10 = deq_inv(p2[src_row + tx2]);
+                const float v11 = deq_inv(p3[src_row + tx2]);
 
-            auto deq_inv = [&](uint16_t u) -> float {
-                float k_val = (static_cast<float>(u) + deq_off) * deq_scale;
-                float lin = k_val * ksigma.inv_mul + ksigma.inv_add;
-                return std::min(1.0f, std::max(0.0f, lin));
-            };
+                const float w00 = win_row0[cx];
+                const float w01 = win_row0[cx + 1];
+                const float w10 = win_row1[cx];
+                const float w11 = win_row1[cx + 1];
 
-            const float v00 = deq_inv(p0[src_row + tx2]);
-            const float v01 = deq_inv(p1[src_row + tx2]);
-            const float v10 = deq_inv(p2[src_row + tx2]);
-            const float v11 = deq_inv(p3[src_row + tx2]);
+                acc[dst_row0 + cx]     += v00 * w00;
+                wsum[dst_row0 + cx]    += w00;
+                acc[dst_row0 + cx + 1] += v01 * w01;
+                wsum[dst_row0 + cx + 1]+= w01;
+                acc[dst_row1 + cx]     += v10 * w10;
+                wsum[dst_row1 + cx]    += w10;
+                acc[dst_row1 + cx + 1] += v11 * w11;
+                wsum[dst_row1 + cx + 1]+= w11;
+            }
+        } else {
+            for (int tx2 = 0; tx2 < w2; ++tx2) {
+                const int c0 = T - 1 - (tx2 * 2);
+                const int c1 = T - 1 - (tx2 * 2 + 1);
+                const float v00 = deq_inv(p0[src_row + tx2]);
+                const float v01 = deq_inv(p1[src_row + tx2]);
+                const float v10 = deq_inv(p2[src_row + tx2]);
+                const float v11 = deq_inv(p3[src_row + tx2]);
 
-            const float w00 = win_row0[c0];
-            const float w01 = win_row0[c1];
-            const float w10 = win_row1[c0];
-            const float w11 = win_row1[c1];
+                const float w00 = win_row0[c0];
+                const float w01 = win_row0[c1];
+                const float w10 = win_row1[c0];
+                const float w11 = win_row1[c1];
 
-            acc[dst_row0 + coord.x + c0] += v00 * w00;
-            wsum[dst_row0 + coord.x + c0] += w00;
-            acc[dst_row0 + coord.x + c1] += v01 * w01;
-            wsum[dst_row0 + coord.x + c1] += w01;
-            acc[dst_row1 + coord.x + c0] += v10 * w10;
-            wsum[dst_row1 + coord.x + c0] += w10;
-            acc[dst_row1 + coord.x + c1] += v11 * w11;
-            wsum[dst_row1 + coord.x + c1] += w11;
+                acc[dst_row0 + c0] += v00 * w00;
+                wsum[dst_row0 + c0] += w00;
+                acc[dst_row0 + c1] += v01 * w01;
+                wsum[dst_row0 + c1] += w01;
+                acc[dst_row1 + c0] += v10 * w10;
+                wsum[dst_row1 + c0] += w10;
+                acc[dst_row1 + c1] += v11 * w11;
+                wsum[dst_row1 + c1] += w11;
+            }
         }
     }
 }
@@ -209,6 +263,68 @@ void finalize_tiled_bayer(const TileGrid& grid,
             out_bayer[dst + x] = std::min(1.0f, std::max(0.0f, acc[src + x] / w));
         }
     }
+}
+
+void finalize_and_blend_bayer(const TileGrid& grid,
+                              const std::vector<float>& acc,
+                              const std::vector<float>& wsum,
+                              const float* merged_01,
+                              float alpha_shadow,
+                              float alpha_highlight,
+                              float luma_low,
+                              float luma_high,
+                              float* out_01) {
+    const int H = grid.img_h;
+    const int W = grid.img_w;
+    const int PW = grid.padded_w;
+    const bool const_alpha = (std::fabs(alpha_shadow - alpha_highlight) < 1e-6f);
+    const float inv_range = 1.0f / std::max(1e-5f, luma_high - luma_low);
+    const int h2 = H / 2;
+    const int n_threads = 4;
+
+    auto worker = [&](int t_id) {
+        const int y2_start = (h2 * t_id) / n_threads;
+        const int y2_end = (h2 * (t_id + 1)) / n_threads;
+        for (int y2 = y2_start; y2 < y2_end; ++y2) {
+            const int y = y2 * 2;
+            const size_t s0 = static_cast<size_t>(y) * PW;
+            const size_t s1 = static_cast<size_t>(y + 1) * PW;
+            const size_t d0 = static_cast<size_t>(y) * W;
+            const size_t d1 = static_cast<size_t>(y + 1) * W;
+            for (int x = 0; x < W; x += 2) {
+                float d00 = acc[s0 + x]     / std::max(wsum[s0 + x], 1e-6f);
+                float d01 = acc[s0 + x + 1] / std::max(wsum[s0 + x + 1], 1e-6f);
+                float d10 = acc[s1 + x]     / std::max(wsum[s1 + x], 1e-6f);
+                float d11 = acc[s1 + x + 1] / std::max(wsum[s1 + x + 1], 1e-6f);
+                d00 = d00 < 0.0f ? 0.0f : (d00 > 1.0f ? 1.0f : d00);
+                d01 = d01 < 0.0f ? 0.0f : (d01 > 1.0f ? 1.0f : d01);
+                d10 = d10 < 0.0f ? 0.0f : (d10 > 1.0f ? 1.0f : d10);
+                d11 = d11 < 0.0f ? 0.0f : (d11 > 1.0f ? 1.0f : d11);
+
+                float a = alpha_shadow;
+                if (!const_alpha) {
+                    const float luma = 0.25f * (merged_01[d0 + x] + merged_01[d0 + x + 1] +
+                                                merged_01[d1 + x] + merged_01[d1 + x + 1]);
+                    const float t = std::min(1.0f, std::max(0.0f, (luma - luma_low) * inv_range));
+                    a = alpha_shadow + (alpha_highlight - alpha_shadow) * t;
+                }
+                const float ia = 1.0f - a;
+                float o00 = ia * merged_01[d0 + x]     + a * d00;
+                float o01 = ia * merged_01[d0 + x + 1] + a * d01;
+                float o10 = ia * merged_01[d1 + x]     + a * d10;
+                float o11 = ia * merged_01[d1 + x + 1] + a * d11;
+                out_01[d0 + x]     = o00 < 0.0f ? 0.0f : (o00 > 1.0f ? 1.0f : o00);
+                out_01[d0 + x + 1] = o01 < 0.0f ? 0.0f : (o01 > 1.0f ? 1.0f : o01);
+                out_01[d1 + x]     = o10 < 0.0f ? 0.0f : (o10 > 1.0f ? 1.0f : o10);
+                out_01[d1 + x + 1] = o11 < 0.0f ? 0.0f : (o11 > 1.0f ? 1.0f : o11);
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads);
+    for (int t = 0; t < n_threads; ++t) threads.emplace_back(worker, t);
+    for (auto& th : threads) th.join();
 }
 
 void residual_blend_bayer(const float* merged_01,

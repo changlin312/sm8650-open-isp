@@ -30,13 +30,15 @@ struct QnnHtpConfig {
 
 class QnnHtpRunner {
 public:
+    static constexpr int kNumSlots = 2;
+
     QnnHtpRunner() = default;
     ~QnnHtpRunner();
 
     QnnHtpRunner(const QnnHtpRunner&) = delete;
     QnnHtpRunner& operator=(const QnnHtpRunner&) = delete;
 
-    // Load QNN HTP v75 backend + context binary (persistent for lifetime of runner).
+    // Load QNN HTP v75 backend + context binary with 2-slot double-buffered ION/RAW buffers.
     bool init(const QnnHtpConfig& cfg, std::string* err = nullptr);
     void shutdown();
 
@@ -47,12 +49,13 @@ public:
     const QnnTensorSpec& output_spec() const { return out_spec_; }
     double init_ms() const { return init_ms_; }
 
-    // Direct pointers to persistent mapped input/output uFxp_16 buffers (zero memcpy).
-    uint16_t* input_buffer() { return reinterpret_cast<uint16_t*>(in_buf_); }
-    const uint16_t* output_buffer() const { return reinterpret_cast<const uint16_t*>(out_buf_); }
+    // Direct pointers to persistent mapped input/output uFxp_16 buffers (slot 0 or 1, zero memcpy).
+    uint16_t* input_buffer(int slot = 0) { return reinterpret_cast<uint16_t*>(in_buf_[slot & 1]); }
+    const uint16_t* output_buffer(int slot = 0) const { return reinterpret_cast<const uint16_t*>(out_buf_[slot & 1]); }
 
-    // Execute the persistent graph on Hexagon HTP v75.
-    bool execute(double* exec_ms = nullptr, std::string* err = nullptr);
+    // Execute the persistent graph on Hexagon HTP v75 using the specified buffer slot.
+    bool execute_slot(int slot, double* exec_ms = nullptr, std::string* err = nullptr);
+    bool execute(double* exec_ms = nullptr, std::string* err = nullptr) { return execute_slot(0, exec_ms, err); }
 
 private:
     bool ready_ = false;
@@ -62,13 +65,12 @@ private:
     QnnTensorSpec out_spec_;
     double init_ms_ = 0.0;
 
-    void* in_buf_ = nullptr;
-    void* out_buf_ = nullptr;
-    int in_fd_ = -1;
-    int out_fd_ = -1;
+    void* in_buf_[kNumSlots] = {nullptr, nullptr};
+    void* out_buf_[kNumSlots] = {nullptr, nullptr};
+    int in_fd_[kNumSlots] = {-1, -1};
+    int out_fd_[kNumSlots] = {-1, -1};
     bool buf_is_rpcmem_ = false;
 
-    // Opaque handles (void* keeps header free of QNN SDK headers for host builds)
     void* lib_sys_ = nullptr;
     void* lib_htp_ = nullptr;
     void* lib_rpc_ = nullptr;
@@ -78,8 +80,8 @@ private:
     void* device_handle_ = nullptr;
     void* ctx_handle_ = nullptr;
     void* graph_handle_ = nullptr;
-    void* in_mem_handle_ = nullptr;
-    void* out_mem_handle_ = nullptr;
+    void* in_mem_handle_[kNumSlots] = {nullptr, nullptr};
+    void* out_mem_handle_[kNumSlots] = {nullptr, nullptr};
     uint32_t power_cfg_id_ = 0;
     bool has_power_cfg_ = false;
 };
