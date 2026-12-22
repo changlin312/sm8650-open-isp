@@ -61,6 +61,18 @@ void finalize_tiled_bayer(const TileGrid& grid,
                           const std::vector<float>& wsum,
                           std::vector<float>& out_bayer);
 
+// Fused multi-threaded normalize (acc/wsum) + 2x2 quad luma-adaptive residual blend.
+// Eliminates the intermediate 48 MB denoised buffer and halves memory bandwidth.
+void finalize_and_blend_bayer(const TileGrid& grid,
+                              const std::vector<float>& acc,
+                              const std::vector<float>& wsum,
+                              const float* merged_01,
+                              float alpha_shadow,
+                              float alpha_highlight,
+                              float luma_low,
+                              float luma_high,
+                              float* out_01);
+
 // Anti-plastic luma-adaptive residual blending (AGENTS.md Pitfall #5).
 // Uses 2x2 quad mean luma so all 4 Bayer pixels inside a quad share the same alpha.
 void residual_blend_bayer(const float* merged_01,

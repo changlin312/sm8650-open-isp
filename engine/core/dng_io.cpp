@@ -9,6 +9,7 @@
 #include <fstream>
 #include <map>
 #include <sys/stat.h>
+#include <thread>
 
 #ifdef _WIN32
 #include <direct.h>
@@ -494,13 +495,34 @@ bool load_burst_dir(const std::string& burst_dir, std::vector<RawImage>& frames,
         }
     }
 
-    frames.reserve(names.size());
-    for (const auto& name : names) {
-        RawImage img;
-        int iso_ov = per_frame_iso.count(name) ? per_frame_iso[name] : locked_iso;
-        std::string fpath = burst_dir + "/" + name;
-        if (!load_dng_frame(fpath, img, iso_ov, err)) return false;
-        frames.push_back(std::move(img));
+    frames.resize(names.size());
+    const size_t n_frames = names.size();
+    const size_t n_threads = std::min<size_t>(4, std::max<size_t>(1, n_frames));
+    std::vector<std::string> errs(n_frames);
+    std::vector<uint8_t> oks(n_frames, 0);
+
+    auto worker = [&](size_t t_id) {
+        for (size_t i = t_id; i < n_frames; i += n_threads) {
+            const auto& name = names[i];
+            int iso_ov = per_frame_iso.count(name) ? per_frame_iso[name] : locked_iso;
+            std::string fpath = burst_dir + "/" + name;
+            oks[i] = load_dng_frame(fpath, frames[i], iso_ov, &errs[i]) ? 1 : 0;
+        }
+    };
+
+    if (n_threads <= 1) {
+        worker(0);
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(n_threads);
+        for (size_t t = 0; t < n_threads; ++t) threads.emplace_back(worker, t);
+        for (auto& th : threads) th.join();
+    }
+    for (size_t i = 0; i < n_frames; ++i) {
+        if (!oks[i]) {
+            if (err) *err = errs[i];
+            return false;
+        }
     }
     return true;
 }

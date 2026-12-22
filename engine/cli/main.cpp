@@ -6,10 +6,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -59,6 +62,7 @@ struct CliArgs {
     bool full_ai = false;
     bool no_ai = false;
     bool no_ion = false;
+    bool no_pipeline = false;
     bool cpu_merge = false;
     bool no_burst = false;
 };
@@ -91,6 +95,7 @@ bool parse_args(int argc, char** argv, CliArgs& a) {
         else if (k == "--full-ai") a.full_ai = true;
         else if (k == "--no-ai") a.no_ai = true;
         else if (k == "--no-ion") a.no_ion = true;
+        else if (k == "--no-pipeline") a.no_pipeline = true;
         else if (k == "--cpu-merge") a.cpu_merge = true;
         else if (k == "--no-burst") a.no_burst = true;
         else {
@@ -214,40 +219,126 @@ int run_stage2_denoise(const CliArgs& a,
     std::vector<float> wsum(static_cast<size_t>(grid.padded_h) * grid.padded_w, 0.0f);
 
     double pack_ms = 0.0, npu_ms = 0.0, unpack_ms = 0.0;
-    uint16_t* in_ptr = runner.input_buffer();
-    const uint16_t* out_ptr = runner.output_buffer();
+    const size_t n_tiles = grid.tiles.size();
 
-    for (size_t i = 0; i < grid.tiles.size(); ++i) {
-        const auto& coord = grid.tiles[i];
+    if (a.no_pipeline || n_tiles <= 1) {
+        uint16_t* in_ptr = runner.input_buffer(0);
+        const uint16_t* out_ptr = runner.output_buffer(0);
+        for (size_t i = 0; i < n_tiles; ++i) {
+            const auto& coord = grid.tiles[i];
+            auto tp0 = Clock::now();
+            sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, coord, grid.tile_size,
+                                          ks, runner.input_spec().scale, runner.input_spec().offset, in_ptr);
+            pack_ms += ms_since(tp0);
+
+            double exec_ms = 0.0;
+            if (!runner.execute_slot(0, &exec_ms, &err)) {
+                std::fprintf(stderr, "ERR tile %zu: %s\n", i, err.c_str());
+                return 1;
+            }
+            npu_ms += exec_ms;
+
+            auto tu0 = Clock::now();
+            sm8650::unpack_nchw_u16_and_accumulate(out_ptr, grid, coord, cfa, ks,
+                                                   runner.output_spec().scale, runner.output_spec().offset,
+                                                   acc, wsum);
+            unpack_ms += ms_since(tu0);
+        }
+    } else {
+        // 2-slot double-buffered ION pipeline with ONE persistent CPU worker thread
+        // (eliminates 63x thread clone/join overhead and LITTLE-core scheduling jitter).
         auto tp0 = Clock::now();
-        sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, coord, grid.tile_size,
-                                      ks, runner.input_spec().scale, runner.input_spec().offset, in_ptr);
+        sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, grid.tiles[0], grid.tile_size,
+                                      ks, runner.input_spec().scale, runner.input_spec().offset,
+                                      runner.input_buffer(0));
         pack_ms += ms_since(tp0);
 
-        double exec_ms = 0.0;
-        if (!runner.execute(&exec_ms, &err)) {
-            std::fprintf(stderr, "ERR tile %zu: %s\n", i, err.c_str());
-            return 1;
-        }
-        npu_ms += exec_ms;
+        std::mutex mtx;
+        std::condition_variable cv;
+        int job_idx = -1;
+        bool job_ready = false;
+        bool stop_worker = false;
 
+        std::thread cpu_worker([&]() {
+            while (true) {
+                int i = -1;
+                {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv.wait(lk, [&]() { return job_ready || stop_worker; });
+                    if (stop_worker) return;
+                    i = job_idx;
+                    job_ready = false;
+                }
+                const int other = (i & 1) ^ 1;
+                if (i > 0) {
+                    auto tu0 = Clock::now();
+                    sm8650::unpack_nchw_u16_and_accumulate(
+                        runner.output_buffer(other), grid, grid.tiles[i - 1], cfa, ks,
+                        runner.output_spec().scale, runner.output_spec().offset, acc, wsum);
+                    unpack_ms += ms_since(tu0);
+                }
+                if (static_cast<size_t>(i + 1) < n_tiles) {
+                    auto tpn0 = Clock::now();
+                    sm8650::pack_tile_to_nchw_u16(
+                        merged_bayer.data(), img_h, img_w, cfa, grid.tiles[i + 1], grid.tile_size,
+                        ks, runner.input_spec().scale, runner.input_spec().offset,
+                        runner.input_buffer(other));
+                    pack_ms += ms_since(tpn0);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    job_idx = -1;
+                }
+                cv.notify_one();
+            }
+        });
+
+        bool failed = false;
+        for (size_t i = 0; i < n_tiles; ++i) {
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                job_idx = static_cast<int>(i);
+                job_ready = true;
+            }
+            cv.notify_one();
+
+            double exec_ms = 0.0;
+            bool ok_exec = runner.execute_slot(static_cast<int>(i & 1), &exec_ms, &err);
+            npu_ms += exec_ms;
+
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [&]() { return job_idx == -1; });
+            }
+            if (!ok_exec) {
+                std::fprintf(stderr, "ERR tile %zu: %s\n", i, err.c_str());
+                failed = true;
+                break;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop_worker = true;
+        }
+        cv.notify_one();
+        cpu_worker.join();
+        if (failed) return 1;
+        // Drain final tile output
         auto tu0 = Clock::now();
-        sm8650::unpack_nchw_u16_and_accumulate(out_ptr, grid, coord, cfa, ks,
-                                               runner.output_spec().scale, runner.output_spec().offset,
-                                               acc, wsum);
+        const int last_slot = static_cast<int>((n_tiles - 1) & 1);
+        sm8650::unpack_nchw_u16_and_accumulate(
+            runner.output_buffer(last_slot), grid, grid.tiles[n_tiles - 1], cfa, ks,
+            runner.output_spec().scale, runner.output_spec().offset, acc, wsum);
         unpack_ms += ms_since(tu0);
     }
 
-    std::vector<float> denoised;
-    sm8650::finalize_tiled_bayer(grid, acc, wsum, denoised);
-    double blend_ms = 0.0;
     auto tb0 = Clock::now();
-    std::vector<float> final_bayer(denoised.size());
+    std::vector<float> final_bayer(static_cast<size_t>(img_h) * img_w);
     float a_sh = a.full_ai ? 1.0f : a.alpha_shadow;
     float a_hi = a.full_ai ? 1.0f : a.alpha_highlight;
-    sm8650::residual_blend_bayer(merged_bayer.data(), denoised.data(), img_h, img_w,
-                                 a_sh, a_hi, a.luma_low, a.luma_high, final_bayer.data());
-    blend_ms = ms_since(tb0);
+    sm8650::finalize_and_blend_bayer(grid, acc, wsum, merged_bayer.data(),
+                                     a_sh, a_hi, a.luma_low, a.luma_high, final_bayer.data());
+    double blend_ms = ms_since(tb0);
     double stage2_wall_ms = ms_since(t_tile0);
 
     auto tw0 = Clock::now();
@@ -257,11 +348,13 @@ int run_stage2_denoise(const CliArgs& a,
     }
     double write_ms = ms_since(tw0);
 
-    std::printf("[TIMING] mode=%s mem=%s tiles=%zu load_ms=%.2f merge_ms=%.2f align_ms=%.2f wiener_ms=%.2f "
+    std::printf("[TIMING] mode=%s mem=%s pipe=%s tiles=%zu load_ms=%.2f merge_ms=%.2f align_ms=%.2f wiener_ms=%.2f "
                 "qnn_init_ms=%.2f pack_ms=%.2f npu_ms=%.2f unpack_ms=%.2f blend_ms=%.2f "
                 "stage2_ms=%.2f write_ms=%.2f n_eff=%.3f alpha=%.2f/%.2f\n",
                 a.burst_dir.empty() ? "stage2_dng" : "e2e_burst",
-                runner.mem_mode().c_str(), grid.tiles.size(),
+                runner.mem_mode().c_str(),
+                a.no_pipeline ? "off" : "2slot",
+                grid.tiles.size(),
                 load_ms, merge_ms, align_ms, wiener_ms,
                 runner.init_ms(), pack_ms, npu_ms, unpack_ms, blend_ms,
                 stage2_wall_ms, write_ms, n_eff, a_sh, a_hi);
@@ -338,8 +431,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERR HDR+ merge: %s\n", err.c_str());
             return 1;
         }
-        std::printf("[HDR+] cl_init=%.2fms upload=%.2fms align=%.2fms wiener=%.2fms download=%.2fms total=%.2fms n_eff=%.3f\n",
-                    mt.cl_init_ms, mt.upload_ms, mt.align_ms, mt.wiener_ms, mt.download_ms, mt.total_ms, n_eff);
+        std::printf("[HDR+] cl_init=%.2fms alloc=%.2fms upload=%.2fms align=%.2fms wiener=%.2fms download=%.2fms total=%.2fms n_eff=%.3f\n",
+                    mt.cl_init_ms, mt.alloc_ms, mt.upload_ms, mt.align_ms, mt.wiener_ms, mt.download_ms, mt.total_ms, n_eff);
 
         if (!a.save_merged.empty()) {
             if (!sm8650::write_bayer_dng_like(frames[0].meta.path, merged_bayer.data(),

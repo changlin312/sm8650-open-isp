@@ -34,8 +34,8 @@
 | **M2** | Phase 1 | 4 组实拍盲测 + `RawBurst v0.2.0` + HP3 `1.0x` ELD 噪声标定（`R²=0.999992`）+ `PMRID_HP3_ELD v1` 微调盲测（细节保留 `0.96–0.99`） | 已完成（**PASS**，`v0.2.0`） |
 | **M3a** | Phase 2A/2B | `PMRID_HP3_ELD v1 W8A16` 导出量化（`1.76 MiB`）+ 真机 HTP v75 基准（**`1.07 ms/tile`**, 12MP **`~67 ms`** 纯算力, **`77.55 dB`**, Non-Root Bit-Exact） | 已完成（**PASS**，`v0.3.0`） |
 | **M3b** | Phase 2C | `engine/` C++17 异构原型真机闭环（**`ION_ZERO_COPY` `94.73 ms`/12MP**, Stage-2 **`78.57 dB`**, OpenCL HDR+ **`63.63 dB`**, E2E **`64.06 dB`**），冻结数据契约 v1.0 | 已完成（**PASS**，`v0.4.0`） |
-| **M3c** | Phase 2D | Adreno 750 OpenCL 并行 FFT / 协同对齐 + Stage-2 双缓冲 ION 流水加速（目标 E2E `10.5s → < 1.5s`） | 进行中（`feat/phase2d-opencl-neon-opt`） |
-| **M4** | Phase 3 & 4 | 封装 `libmyrawpipe.so` 接入极简 Camera2 App | 待开始 |
+| **M3c** | Phase 2D | Adreno 750 OpenCL 并行 FFT / 协同对齐 + Stage-2 双缓冲 ION 流水加速（**稳态 HDR+ `~1.15–1.37s`、`Stage-2 192.7ms`、端到端 `~1.34–1.56s`，`6.5–7.5×` 提速**，精度无损） | 已完成（**PASS**，`feat/phase2d-opencl-neon-opt`） |
+| **M4** | Phase 3 & 4 | 封装 `libmyrawpipe.so` 接入极简 Camera2 App（常驻 GPU/NPU 上下文） | 待开始 |
 
 ---
 
@@ -45,6 +45,7 @@
 - Phase 1 HP3 ELD v1 盲测：[reports/phase1_eld_v1_blind_test.md](reports/phase1_eld_v1_blind_test.md)
 - Phase 2B HTP v75 基准：[reports/phase2_pmrid_htp_device_benchmark.md](reports/phase2_pmrid_htp_device_benchmark.md)
 - Phase 2C C++ 异构引擎真机报告：[reports/phase2c_cpp_engine_prototype.md](reports/phase2c_cpp_engine_prototype.md)
+- Phase 2D 端到端加速优化报告：[reports/phase2d_engine_optimization.md](reports/phase2d_engine_optimization.md)
 
 ---
 
