@@ -1,0 +1,373 @@
+#include "../core/bayer_tiler.h"
+#include "../core/dng_io.h"
+#include "../core/hp3_ksigma.h"
+#include "../gpu/hdrplus_opencl.h"
+#include "../npu/qnn_htp_runner.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double ms_since(Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+void print_usage() {
+    std::printf(
+        "sm8650-open-isp raw_pipe_cli (Phase 2C Heterogeneous C++ Engine)\n"
+        "Modes:\n"
+        "  1) Persistent HTP v75 tile benchmark:\n"
+        "     raw_pipe_cli --bench-tile <in_u16.raw> --model <bin> [--iters 63] [--out-tile <out_u16.raw>] [--no-ion]\n"
+        "  2) Stage-2 12MP denoise on pre-merged DNG:\n"
+        "     raw_pipe_cli --input-dng <merged.dng> --iso <iso> --n-eff <neff> --model <bin> --out <out.dng>\n"
+        "                  [--profile <hp3.json>] [--full-ai | --alpha-shadow 0.85 --alpha-highlight 0.15] [--no-ion]\n"
+        "  3) Full E2E multi-frame HDR+ + HTP v75 pipeline:\n"
+        "     raw_pipe_cli --burst-dir <dir> --model <bin> --out <out.dng> [--save-merged <merged.dng>]\n"
+        "                  [--profile <hp3.json>] [--cpu-merge] [--no-ai] [--full-ai] [--no-ion]\n"
+    );
+}
+
+struct CliArgs {
+    std::string bench_tile;
+    std::string out_tile;
+    int iters = 63;
+
+    std::string input_dng;
+    std::string burst_dir;
+    std::string model_path;
+    std::string out_dng;
+    std::string save_merged;
+    std::string profile_path;
+    std::string backend_so = "libQnnHtp.so";
+    std::string system_so = "libQnnSystem.so";
+
+    double iso = 0.0;
+    double n_eff = 1.0;
+    float alpha_shadow = 0.85f;
+    float alpha_highlight = 0.15f;
+    float luma_low = 0.04f;
+    float luma_high = 0.35f;
+
+    bool full_ai = false;
+    bool no_ai = false;
+    bool no_ion = false;
+    bool cpu_merge = false;
+    bool no_burst = false;
+};
+
+bool parse_args(int argc, char** argv, CliArgs& a) {
+    for (int i = 1; i < argc; ++i) {
+        std::string k = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) return "";
+            return argv[++i];
+        };
+        if (k == "--help" || k == "-h") { print_usage(); return false; }
+        else if (k == "--bench-tile") a.bench_tile = next();
+        else if (k == "--out-tile") a.out_tile = next();
+        else if (k == "--iters") a.iters = std::atoi(next().c_str());
+        else if (k == "--input-dng") a.input_dng = next();
+        else if (k == "--burst-dir") a.burst_dir = next();
+        else if (k == "--model") a.model_path = next();
+        else if (k == "--out") a.out_dng = next();
+        else if (k == "--save-merged") a.save_merged = next();
+        else if (k == "--profile") a.profile_path = next();
+        else if (k == "--backend-so") a.backend_so = next();
+        else if (k == "--system-so") a.system_so = next();
+        else if (k == "--iso") a.iso = std::atof(next().c_str());
+        else if (k == "--n-eff") a.n_eff = std::atof(next().c_str());
+        else if (k == "--alpha-shadow") a.alpha_shadow = static_cast<float>(std::atof(next().c_str()));
+        else if (k == "--alpha-highlight") a.alpha_highlight = static_cast<float>(std::atof(next().c_str()));
+        else if (k == "--luma-low") a.luma_low = static_cast<float>(std::atof(next().c_str()));
+        else if (k == "--luma-high") a.luma_high = static_cast<float>(std::atof(next().c_str()));
+        else if (k == "--full-ai") a.full_ai = true;
+        else if (k == "--no-ai") a.no_ai = true;
+        else if (k == "--no-ion") a.no_ion = true;
+        else if (k == "--cpu-merge") a.cpu_merge = true;
+        else if (k == "--no-burst") a.no_burst = true;
+        else {
+            std::fprintf(stderr, "Unknown argument: %s\n", k.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool init_htp_runner(const CliArgs& a, sm8650::QnnHtpRunner& runner, std::string& err) {
+    sm8650::QnnHtpConfig cfg;
+    cfg.backend_so = a.backend_so;
+    cfg.system_so = a.system_so;
+    cfg.context_bin_path = a.model_path;
+    cfg.use_ion_zero_copy = !a.no_ion;
+    cfg.perf_burst = !a.no_burst;
+    if (!runner.init(cfg, &err)) return false;
+    std::printf("[QNN] graph=%s mem=%s init_ms=%.2f in_scale=%.8f in_off=%d out_scale=%.8f out_off=%d bytes=%zu\n",
+                runner.graph_name().c_str(),
+                runner.mem_mode().c_str(),
+                runner.init_ms(),
+                runner.input_spec().scale, runner.input_spec().offset,
+                runner.output_spec().scale, runner.output_spec().offset,
+                runner.input_spec().byte_size);
+    return true;
+}
+
+int run_bench_tile(const CliArgs& a) {
+    if (a.model_path.empty()) {
+        std::fprintf(stderr, "--model is required\n");
+        return 1;
+    }
+    std::vector<uint8_t> raw_in;
+    std::string err;
+    if (!sm8650::read_file_bytes(a.bench_tile, raw_in, &err)) {
+        std::fprintf(stderr, "ERR: %s\n", err.c_str());
+        return 1;
+    }
+    sm8650::QnnHtpRunner runner;
+    if (!init_htp_runner(a, runner, err)) {
+        std::fprintf(stderr, "ERR: %s\n", err.c_str());
+        return 1;
+    }
+    if (raw_in.size() != runner.input_spec().byte_size) {
+        std::fprintf(stderr, "ERR: input size %zu != expected %zu\n",
+                     raw_in.size(), runner.input_spec().byte_size);
+        return 1;
+    }
+    std::memcpy(runner.input_buffer(), raw_in.data(), raw_in.size());
+
+    // 1 warmup iteration
+    double warm_ms = 0.0;
+    if (!runner.execute(&warm_ms, &err)) {
+        std::fprintf(stderr, "ERR warmup: %s\n", err.c_str());
+        return 1;
+    }
+
+    const int n = std::max(1, a.iters);
+    std::vector<double> times(n);
+    auto t_all0 = Clock::now();
+    for (int i = 0; i < n; ++i) {
+        if (!runner.execute(&times[i], &err)) {
+            std::fprintf(stderr, "ERR iter %d: %s\n", i, err.c_str());
+            return 1;
+        }
+    }
+    double total_ms = ms_since(t_all0);
+    std::sort(times.begin(), times.end());
+    double sum = 0.0;
+    for (double v : times) sum += v;
+    double mean_ms = sum / n;
+    double p50_ms = times[n / 2];
+
+    if (!a.out_tile.empty()) {
+        if (!sm8650::write_file_bytes(a.out_tile, runner.output_buffer(),
+                                      runner.output_spec().byte_size, &err)) {
+            std::fprintf(stderr, "ERR write out_tile: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    std::printf("[TIMING] mode=bench_tile mem=%s iters=%d init_ms=%.2f warmup_ms=%.3f total_ms=%.2f "
+                "mean_ms=%.3f min_ms=%.3f p50_ms=%.3f max_ms=%.3f\n",
+                runner.mem_mode().c_str(), n, runner.init_ms(), warm_ms, total_ms,
+                mean_ms, times.front(), p50_ms, times.back());
+    return 0;
+}
+
+int run_stage2_denoise(const CliArgs& a,
+                       const std::string& ref_dng_path,
+                       const std::vector<float>& merged_bayer,
+                       int img_h,
+                       int img_w,
+                       const std::string& cfa,
+                       double iso,
+                       double n_eff,
+                       double load_ms,
+                       double merge_ms,
+                       double align_ms,
+                       double wiener_ms) {
+    sm8650::HP3NoiseProfile prof;
+    std::string err;
+    if (!a.profile_path.empty()) {
+        if (!sm8650::load_hp3_profile_json(a.profile_path, prof, &err)) {
+            std::fprintf(stderr, "ERR profile: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    const sm8650::KSigmaAffine ks = sm8650::compute_ksigma_affine(prof, iso, n_eff);
+    std::printf("[KSIGMA] iso=%.1f n_eff=%.3f cvt_k=%.6f cvt_b=%.6f\n", iso, n_eff, ks.cvt_k, ks.cvt_b);
+
+    sm8650::QnnHtpRunner runner;
+    if (!init_htp_runner(a, runner, err)) {
+        std::fprintf(stderr, "ERR: %s\n", err.c_str());
+        return 1;
+    }
+
+    auto t_tile0 = Clock::now();
+    const sm8650::TileGrid grid = sm8650::build_bayer_tile_grid(img_h, img_w, 512, 32);
+    std::vector<float> acc(static_cast<size_t>(grid.padded_h) * grid.padded_w, 0.0f);
+    std::vector<float> wsum(static_cast<size_t>(grid.padded_h) * grid.padded_w, 0.0f);
+
+    double pack_ms = 0.0, npu_ms = 0.0, unpack_ms = 0.0;
+    uint16_t* in_ptr = runner.input_buffer();
+    const uint16_t* out_ptr = runner.output_buffer();
+
+    for (size_t i = 0; i < grid.tiles.size(); ++i) {
+        const auto& coord = grid.tiles[i];
+        auto tp0 = Clock::now();
+        sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, coord, grid.tile_size,
+                                      ks, runner.input_spec().scale, runner.input_spec().offset, in_ptr);
+        pack_ms += ms_since(tp0);
+
+        double exec_ms = 0.0;
+        if (!runner.execute(&exec_ms, &err)) {
+            std::fprintf(stderr, "ERR tile %zu: %s\n", i, err.c_str());
+            return 1;
+        }
+        npu_ms += exec_ms;
+
+        auto tu0 = Clock::now();
+        sm8650::unpack_nchw_u16_and_accumulate(out_ptr, grid, coord, cfa, ks,
+                                               runner.output_spec().scale, runner.output_spec().offset,
+                                               acc, wsum);
+        unpack_ms += ms_since(tu0);
+    }
+
+    std::vector<float> denoised;
+    sm8650::finalize_tiled_bayer(grid, acc, wsum, denoised);
+    double blend_ms = 0.0;
+    auto tb0 = Clock::now();
+    std::vector<float> final_bayer(denoised.size());
+    float a_sh = a.full_ai ? 1.0f : a.alpha_shadow;
+    float a_hi = a.full_ai ? 1.0f : a.alpha_highlight;
+    sm8650::residual_blend_bayer(merged_bayer.data(), denoised.data(), img_h, img_w,
+                                 a_sh, a_hi, a.luma_low, a.luma_high, final_bayer.data());
+    blend_ms = ms_since(tb0);
+    double stage2_wall_ms = ms_since(t_tile0);
+
+    auto tw0 = Clock::now();
+    if (!sm8650::write_bayer_dng_like(ref_dng_path, final_bayer.data(), img_w, img_h, a.out_dng, &err)) {
+        std::fprintf(stderr, "ERR write DNG: %s\n", err.c_str());
+        return 1;
+    }
+    double write_ms = ms_since(tw0);
+
+    std::printf("[TIMING] mode=%s mem=%s tiles=%zu load_ms=%.2f merge_ms=%.2f align_ms=%.2f wiener_ms=%.2f "
+                "qnn_init_ms=%.2f pack_ms=%.2f npu_ms=%.2f unpack_ms=%.2f blend_ms=%.2f "
+                "stage2_ms=%.2f write_ms=%.2f n_eff=%.3f alpha=%.2f/%.2f\n",
+                a.burst_dir.empty() ? "stage2_dng" : "e2e_burst",
+                runner.mem_mode().c_str(), grid.tiles.size(),
+                load_ms, merge_ms, align_ms, wiener_ms,
+                runner.init_ms(), pack_ms, npu_ms, unpack_ms, blend_ms,
+                stage2_wall_ms, write_ms, n_eff, a_sh, a_hi);
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    CliArgs a;
+    if (!parse_args(argc, argv, a)) return 1;
+
+    if (!a.bench_tile.empty()) {
+        return run_bench_tile(a);
+    }
+
+    if (!a.input_dng.empty()) {
+        if (a.out_dng.empty() || a.model_path.empty()) {
+            std::fprintf(stderr, "--input-dng requires --model and --out\n");
+            return 1;
+        }
+        auto tl0 = Clock::now();
+        sm8650::RawImage img;
+        std::string err;
+        int iso_ov = (a.iso > 0.0) ? static_cast<int>(a.iso) : 0;
+        if (!sm8650::load_dng_frame(a.input_dng, img, iso_ov, &err)) {
+            std::fprintf(stderr, "ERR load_dng: %s\n", err.c_str());
+            return 1;
+        }
+        double load_ms = ms_since(tl0);
+        double iso = (a.iso > 0.0) ? a.iso : static_cast<double>(img.meta.iso);
+        return run_stage2_denoise(a, a.input_dng, img.bayer, img.height, img.width,
+                                  img.meta.cfa, iso, a.n_eff, load_ms, 0.0, 0.0, 0.0);
+    }
+
+    if (!a.burst_dir.empty()) {
+        if (a.out_dng.empty()) {
+            std::fprintf(stderr, "--burst-dir requires --out\n");
+            return 1;
+        }
+        auto tl0 = Clock::now();
+        std::vector<sm8650::RawImage> frames;
+        std::string err;
+        if (!sm8650::load_burst_dir(a.burst_dir, frames, &err)) {
+            std::fprintf(stderr, "ERR load_burst: %s\n", err.c_str());
+            return 1;
+        }
+        double load_ms = ms_since(tl0);
+        std::printf("[BURST] loaded %zu frames (%dx%d %s ISO=%d) in %.1f ms\n",
+                    frames.size(), frames[0].width, frames[0].height,
+                    frames[0].meta.cfa.c_str(), frames[0].meta.iso, load_ms);
+
+        sm8650::HdrPlusConfig hcfg;
+        sm8650::MergeTimings mt;
+        std::vector<float> merged_bayer;
+        float n_eff = 1.0f;
+
+        bool ok = false;
+        if (!a.cpu_merge) {
+            sm8650::HdrPlusMerger merger;
+            std::string dev_name;
+            if (merger.init_opencl(&dev_name, &err)) {
+                std::printf("[OPENCL] device=%s\n", dev_name.c_str());
+                ok = merger.merge_opencl(frames, hcfg, merged_bayer, n_eff, mt, &err);
+            } else {
+                std::fprintf(stderr, "[WARN] OpenCL init failed (%s); falling back to CPU merge\n", err.c_str());
+                err.clear();
+                ok = sm8650::HdrPlusMerger::merge_cpu(frames, hcfg, merged_bayer, n_eff, mt, &err);
+            }
+        } else {
+            ok = sm8650::HdrPlusMerger::merge_cpu(frames, hcfg, merged_bayer, n_eff, mt, &err);
+        }
+        if (!ok) {
+            std::fprintf(stderr, "ERR HDR+ merge: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("[HDR+] cl_init=%.2fms upload=%.2fms align=%.2fms wiener=%.2fms download=%.2fms total=%.2fms n_eff=%.3f\n",
+                    mt.cl_init_ms, mt.upload_ms, mt.align_ms, mt.wiener_ms, mt.download_ms, mt.total_ms, n_eff);
+
+        if (!a.save_merged.empty()) {
+            if (!sm8650::write_bayer_dng_like(frames[0].meta.path, merged_bayer.data(),
+                                              frames[0].width, frames[0].height, a.save_merged, &err)) {
+                std::fprintf(stderr, "ERR save_merged: %s\n", err.c_str());
+                return 1;
+            }
+        }
+
+        if (a.no_ai) {
+            if (!sm8650::write_bayer_dng_like(frames[0].meta.path, merged_bayer.data(),
+                                              frames[0].width, frames[0].height, a.out_dng, &err)) {
+                std::fprintf(stderr, "ERR write DNG: %s\n", err.c_str());
+                return 1;
+            }
+            return 0;
+        }
+        if (a.model_path.empty()) {
+            std::fprintf(stderr, "--model is required unless --no-ai is set\n");
+            return 1;
+        }
+        double iso = (a.iso > 0.0) ? a.iso : static_cast<double>(frames[0].meta.iso);
+        double ne = (a.n_eff > 1.0) ? a.n_eff : static_cast<double>(n_eff);
+        return run_stage2_denoise(a, frames[0].meta.path, merged_bayer,
+                                  frames[0].height, frames[0].width, frames[0].meta.cfa,
+                                  iso, ne, load_ms, mt.total_ms, mt.align_ms, mt.wiener_ms);
+    }
+
+    print_usage();
+    return 1;
+}

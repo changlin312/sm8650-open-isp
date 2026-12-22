@@ -5,7 +5,30 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
 ## [Unreleased]
 
 ### Planned
-- Phase 2 QNN HTP v75 `W8A16` deployment (`scripts/qnn_export/`, `engine/`): ONNX export, `W8A16` per-channel quantization, SM8650 context binary compilation, PC accuracy gate, on-device HTP v75 latency benchmark, and C++ heterogeneous GPU+NPU engine.
+- Phase 2D end-to-end engine acceleration (`feat/phase2d-opencl-neon-opt`): zero-copy GPU pack/align, 64-thread work-group cooperative pyramid alignment, 128-thread parallel `32×32` 2D FFT Wiener merge, 2-slot double-buffered ION HTP pipelining, and parallel DNG I/O.
+- Phase 3 standalone Camera2 integration app using `libmyrawpipe.so`.
+
+## [0.4.0] - 2026-12-21
+
+### Added
+- **M3b — Phase 2C `engine/` C++17 Heterogeneous GPU+NPU Prototype & Device Verification** (`adf8748`..`9fa6c8d`):
+  - Provisioned Android NDK `27.2.12479018` & CMake `3.31.6` (recorded in `manifests/sdk-versions.yml`).
+  - Implemented `engine/core/` (`dng_io`, `hp3_ksigma`, `bayer_tiler`), `engine/gpu/` (`opencl_dyn`, Adreno 750 OpenCL `hdrplus_opencl` + CPU reference), `engine/npu/` (persistent QNN C API `qnn_htp_runner` with `QNN_MEM_TYPE_ION` zero-copy), `engine/cli/` (`raw_pipe_cli`), `engine/tests/test_core_cpu.cpp`, and `scripts/qnn_bench/run_phase2c_engine_bench.ps1`.
+  - Cross-compiled `arm64-v8a` `raw_pipe_cli` & `libmyrawpipe.so` with zero errors; PC host tests passed (`KSigma` 8-digit parity, 12MP `GBRG` DNG round-trip `max_abs_diff = 0.000000e+00`, 32×32 FFT `1.609e-06`).
+  - Fixed Adreno 750 OpenCL LLVM private-array miscompile by switching `fft2d_32x32` to pure `__local float2[32][33]` in-place butterfly with `bitrev5()`.
+  - Verified on Meizu 21 (`461QYFDQ2247V`) as **non-root `shell (uid=2000)`** (`reports/phase2c_cpp_engine_prototype.md`):
+    - Persistent HTP v75 (`ION_ZERO_COPY`, 63 tiles): **`94.73 ms`** (`1.503 ms/tile`, **`9.1×`** faster than `qnn-net-run` `866 ms`, `-13.0%` vs `RAW_REUSED` `108.89 ms`, bit-exact `max_abs_lsb=0`).
+    - Stage-2 12MP (`--full-ai`): **`390.41 ms`**, **`78.57 dB` PSNR**, `MAE = 0.0689 DN` vs PC PyTorch FP32.
+    - Adreno 750 OpenCL HDR+ (8 frames `4000×3000`): **`63.63 dB` PSNR**, `MAE = 0.0219 DN`, `n_eff = 6.514` (PC `6.51`), `merge_ms = 9,725.78 ms` (baseline for Phase 2D optimization).
+    - Full E2E adaptive DNG: **`64.06 dB` PSNR**, `MAE = 0.0848 DN` vs PC reference.
+- Froze `docs/data-contract.md` (`v1.0`) and refreshed `README.md` and `engine/README.md`.
+
+## [0.3.0] - 2026-12-21
+
+### Added
+- **M3a — Phase 2A/2B `PMRID_HP3_ELD v1 W8A16` QNN HTP v75 Export & Benchmark** (`37b54ca`..`98490f2`):
+  - Exported `PMRID_HP3_ELD v1` ONNX (`[1,4,256,256]`), applied `W8A16` per-channel quantization (`uFxp_16` activations), compiled to SM8650 `HTP v75` context binary (`1.76 MiB`).
+  - Verified on Meizu 21 (`reports/phase2_pmrid_htp_device_benchmark.md`): **`1.070–1.089 ms/tile`** (`20.6×` faster than `NAFNet`), 12MP pure HTP compute **`~67 ms`**, **`77.55 dB`** mean linear PSNR across 4 scenes, and **100% bit-exact** Root vs non-root `shell (uid=2000)` parity.
 
 ## [0.2.0] - 2026-12-21
 

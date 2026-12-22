@@ -1,0 +1,75 @@
+cmake_minimum_required(VERSION 3.22)
+project(sm8650_open_isp_engine LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(ENABLE_QNN "Enable Qualcomm QNN HTP v75 runtime backend" ON)
+option(ENABLE_OPENCL "Enable dynamic Adreno OpenCL HDR+ backend" ON)
+set(QAIRT_SDK_ROOT "C:/QualcomnSDK/qairt/2.53.0.261127" CACHE PATH "Path to QAIRT 2.53.0 SDK root")
+
+set(ENGINE_CORE_SRCS
+    core/dng_io.cpp
+    core/hp3_ksigma.cpp
+    core/bayer_tiler.cpp
+)
+
+set(ENGINE_GPU_SRCS
+    gpu/opencl_dyn.cpp
+    gpu/hdrplus_opencl.cpp
+)
+
+set(ENGINE_NPU_SRCS
+    npu/qnn_htp_runner.cpp
+)
+
+set(ALL_ENGINE_SRCS
+    ${ENGINE_CORE_SRCS}
+    ${ENGINE_GPU_SRCS}
+    ${ENGINE_NPU_SRCS}
+)
+
+# Shared library for future Android APK / JNI integration
+add_library(myrawpipe SHARED ${ALL_ENGINE_SRCS})
+target_include_directories(myrawpipe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(myrawpipe PRIVATE -O3 -Wall -Wextra)
+
+# Static library linked into CLI
+add_library(myrawpipe_static STATIC ${ALL_ENGINE_SRCS})
+target_include_directories(myrawpipe_static PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(myrawpipe_static PRIVATE -O3 -Wall -Wextra)
+
+if(ANDROID AND ENABLE_QNN)
+    if(NOT EXISTS "${QAIRT_SDK_ROOT}/include/QNN/QnnInterface.h")
+        message(FATAL_ERROR "QAIRT QNN headers not found at ${QAIRT_SDK_ROOT}/include/QNN")
+    endif()
+    foreach(tgt myrawpipe myrawpipe_static)
+        target_compile_definitions(${tgt} PUBLIC ENABLE_QNN=1)
+        target_include_directories(${tgt} PRIVATE "${QAIRT_SDK_ROOT}/include/QNN")
+    endforeach()
+endif()
+
+if(ANDROID AND ENABLE_OPENCL)
+    foreach(tgt myrawpipe myrawpipe_static)
+        target_compile_definitions(${tgt} PUBLIC ENABLE_OPENCL=1)
+    endforeach()
+endif()
+
+if(ANDROID)
+    target_link_libraries(myrawpipe PUBLIC dl log)
+    target_link_libraries(myrawpipe_static PUBLIC dl log)
+endif()
+
+add_executable(raw_pipe_cli cli/main.cpp)
+target_link_libraries(raw_pipe_cli PRIVATE myrawpipe_static)
+target_compile_options(raw_pipe_cli PRIVATE -O3 -Wall -Wextra)
+if(ANDROID)
+    target_link_libraries(raw_pipe_cli PRIVATE dl log)
+endif()
+
+if(NOT ANDROID)
+    add_executable(test_core_cpu tests/test_core_cpu.cpp)
+    target_link_libraries(test_core_cpu PRIVATE myrawpipe_static)
+    target_compile_options(test_core_cpu PRIVATE -O2 -Wall -Wextra)
+endif()
