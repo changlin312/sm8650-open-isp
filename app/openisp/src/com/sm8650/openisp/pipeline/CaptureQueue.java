@@ -37,7 +37,7 @@ public final class CaptureQueue {
         void onEngineReady(String selfTestReport);
         void onEngineError(String message);
         void onQueueChanged(int inFlight);
-        void onShotCompleted(String summary);
+        void onShotCompleted(String summary, Uri photoUri, Bitmap thumbnail);
         void onShotFailed(String error);
     }
 
@@ -222,8 +222,10 @@ public final class CaptureQueue {
 
             boolean[] verifiedGm = new boolean[]{false};
             float[] verifiedRatioMax = new float[]{1.0f};
+            Uri[] savedUriHolder = new Uri[1];
             String jpgName = saveJpegToMediaStore(
-                    baseName + ".jpg", bmp, hasHdrGainmap, job, verifiedGm, verifiedRatioMax);
+                    baseName + ".jpg", bmp, hasHdrGainmap, job, verifiedGm, verifiedRatioMax, savedUriHolder);
+            Bitmap thumb = makeSquareThumbnail(bmp, 192);
             bmp.recycle();
             if (gmBmp != null) gmBmp.recycle();
             double jpgMs = (System.nanoTime() - tJpg0) / 1e6;
@@ -255,7 +257,7 @@ public final class CaptureQueue {
                     "Saved %s (%.2fs | %s%.2fEV)",
                     jpgName, outTimings[8] / 1000.0,
                     hasHdrGainmap ? "HDR " : "SDR ", gmHeadroomStops);
-            if (listener != null) listener.onShotCompleted(uiSummary);
+            if (listener != null) listener.onShotCompleted(uiSummary, savedUriHolder[0], thumb);
         } catch (Throwable t) {
             Log.e(TAG, "Burst processing failed", t);
             if (listener != null) listener.onShotFailed(t.getMessage());
@@ -265,13 +267,31 @@ public final class CaptureQueue {
         }
     }
 
+    private static Bitmap makeSquareThumbnail(Bitmap src, int sizePx) {
+        try {
+            int w = src.getWidth();
+            int h = src.getHeight();
+            int side = Math.min(w, h);
+            int x = (w - side) / 2;
+            int y = (h - side) / 2;
+            Bitmap cropped = Bitmap.createBitmap(src, x, y, side, side);
+            Bitmap scaled = Bitmap.createScaledBitmap(cropped, sizePx, sizePx, true);
+            if (scaled != cropped) cropped.recycle();
+            return scaled;
+        } catch (Throwable t) {
+            Log.w(TAG, "Thumbnail generation failed: " + t.getMessage());
+            return null;
+        }
+    }
+
     private String saveJpegToMediaStore(
             String displayName,
             Bitmap bmp,
             boolean hasGainmap,
             BurstJob job,
             boolean[] outVerifiedGm,
-            float[] outVerifiedRmax) throws IOException {
+            float[] outVerifiedRmax,
+            Uri[] outUri) throws IOException {
         ContentResolver cr = appCtx.getContentResolver();
         ContentValues cv = new ContentValues();
         cv.put(MediaStore.Images.Media.DISPLAY_NAME, displayName);
@@ -338,6 +358,7 @@ public final class CaptureQueue {
                     Log.w(TAG, "Gainmap decode verify failed: " + e.getMessage());
                 }
             }
+            if (outUri != null && outUri.length > 0) outUri[0] = uri;
             return displayName;
         } catch (IOException e) {
             cr.delete(uri, null, null);

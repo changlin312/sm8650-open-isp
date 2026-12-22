@@ -2,13 +2,12 @@ package com.sm8650.openisp.camera;
 
 import android.content.Context;
 import android.graphics.ImageFormat;
-import android.graphics.Matrix;
 import android.graphics.Rect;
-import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
@@ -16,13 +15,17 @@ import android.hardware.camera2.DngCreator;
 import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.BlackLevelPattern;
 import android.hardware.camera2.params.ColorSpaceTransform;
+import android.hardware.camera2.params.DynamicRangeProfiles;
 import android.hardware.camera2.params.LensShadingMap;
 import android.hardware.camera2.params.MeteringRectangle;
+import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.RggbChannelVector;
+import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.ExifInterface;
 import android.media.Image;
 import android.media.ImageReader;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
@@ -30,8 +33,12 @@ import android.util.Pair;
 import android.util.Range;
 import android.util.Rational;
 import android.util.Size;
+import android.view.Gravity;
 import android.view.Surface;
-import android.view.TextureView;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
 
 import com.sm8650.openisp.pipeline.BurstJob;
 
@@ -44,20 +51,27 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 
 public final class Camera2Controller {
     private static final String TAG = "OpenISP";
 
     public interface Listener {
-        void onHudUpdate(String hud);
         void onStatus(String status);
+        void onPreviewModeChanged(String modeBadge);
+        void onCameraCapabilities(int minIso, int maxIso, long minExpNs, long maxExpNs,
+                                  float minZoom, float maxZoom,
+                                  int minAeComp, int maxAeComp, float aeStepEv);
+        void onLiveMetrics(float zoom, boolean iszActive, int iso, long expNs,
+                           float ev, float focusDist, int afState);
+        void onFocusLockResult(boolean success);
         void onAeConvergedForAutoCapture(TotalCaptureResult res);
         void onBurstReady(BurstJob job);
         void onBurstCaptureFailed(String reason);
     }
 
     private final CameraManager cameraManager;
-    private final TextureView textureView;
+    private final SurfaceView surfaceView;
     private final Listener listener;
     private final String cameraId = "0";
 
@@ -72,19 +86,61 @@ public final class Camera2Controller {
     private Handler camHandler;
     private HandlerThread copyThread;
     private Handler copyHandler;
+    private Executor camExecutor;
 
+    private volatile boolean surfaceReady = false;
     private volatile float currentZoom = 1.0f;
-    private volatile TotalCaptureResult lastPreviewResult;
     private volatile boolean isCapturingBurst = false;
     private volatile boolean wantAutoCapture = false;
+    private volatile TotalCaptureResult lastPreviewResult;
     private int previewFrameCount = 0;
 
+    private boolean hwIsoPriority = false;
+    private boolean hwShutterPriority = false;
+
+    // Sensor static ranges/meta
     private int staticCfaId = 0; // OpenCL: 0=GBRG, 1=RGGB, 2=GRBG, 3=BGGR
     private float staticWhiteLevel = 1023.0f;
     private final float[] staticBlackLevel = {64f, 64f, 64f, 64f};
     private final float[] colorMatrix1 = new float[9];
     private final float[] colorMatrix2 = new float[9];
     private int sensorOrientationDeg = 90;
+    private int minIso = 100;
+    private int maxIso = 12800;
+    private long minExpNs = 85_040L;
+    private long maxExpNs = 34_460_701_200L;
+    private float minZoom = 1.0f;
+    private float maxZoom = 8.0f;
+    private int minAeComp = -12;
+    private int maxAeComp = 12;
+    private float aeStepEv = 1.0f / 6.0f;
+
+    // Exposure state (Pro manual + software priority fallback)
+    private final Object expLock = new Object();
+    private ExposureControlState expState = new ExposureControlState();
+    private double refExposureProduct = 100.0 * 10_000_000.0;
+    private int lastAutoIso = 100;
+    private long lastAutoExpNs = 10_000_000L;
+    private float lastAppliedAeCompEv = 0.0f;
+    private int remeterPulseFramesLeft = 0;
+
+    // Focus & metering state
+    private MeteringRectangle[] activeMeteringAreas = null;
+    private boolean tapAfActive = false;
+    private boolean waitingForAfLock = false;
+    private int afFramesSinceTap = 0;
+    private final Runnable returnToCafRunnable = () -> {
+        tapAfActive = false;
+        waitingForAfLock = false;
+        if (!isCapturingBurst && captureSession != null) {
+            startPreviewRepeating();
+        }
+    };
+
+    // Zoom / ISZ telemetry
+    private float pendingLogZoom = 1.0f;
+    private float lastLoggedZoom = -1.0f;
+    private int zoomSettleFrames = 0;
 
     // Active burst synchronization
     private final Object burstLock = new Object();
@@ -100,7 +156,7 @@ public final class Camera2Controller {
     private float burstAlphaHighlight = 0.15f;
     private float burstHdrHeadroomStops = 1.8f;
     private float burstPostRawBoost = 1.0f;
-    private boolean burstSaveDng = true;
+    private boolean burstSaveDng = false;
 
     private ByteBuffer[] burstBuffers;
     private int[] burstRowStrides;
@@ -116,14 +172,37 @@ public final class Camera2Controller {
     private final Map<Long, Image> pendingImages = new ConcurrentHashMap<>();
     private final Map<Long, TotalCaptureResult> pendingResults = new ConcurrentHashMap<>();
 
-    public Camera2Controller(Context context, TextureView textureView, Listener listener) {
+    public Camera2Controller(Context context, SurfaceView surfaceView, Listener listener) {
         this.cameraManager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
-        this.textureView = textureView;
+        this.surfaceView = surfaceView;
         this.listener = listener;
+        this.surfaceView.getHolder().addCallback(surfaceCallback);
     }
 
     public void setZoom(float zoom) {
-        this.currentZoom = zoom;
+        float clamped = clampZoom(zoom);
+        if (Math.abs(clamped - this.currentZoom) < 0.002f) return;
+        this.currentZoom = clamped;
+        this.pendingLogZoom = clamped;
+        this.zoomSettleFrames = 0;
+        if (!isCapturingBurst && captureSession != null) {
+            startPreviewRepeating();
+        }
+    }
+
+    public void applyExposureState(ExposureControlState newState) {
+        if (newState == null) return;
+        synchronized (expLock) {
+            boolean wasBothAuto = !expState.isoLocked && !expState.shutterLocked;
+            boolean nowSingleManual = newState.isoLocked ^ newState.shutterLocked;
+            if (wasBothAuto && nowSingleManual) {
+                double baseProd = Math.max(1e6, (double) lastAutoIso * (double) lastAutoExpNs);
+                double compFactor = Math.pow(2.0, lastAppliedAeCompEv);
+                refExposureProduct = baseProd / Math.max(0.125, compFactor);
+            }
+            expState = newState.copy();
+            remeterPulseFramesLeft = 0;
+        }
         if (!isCapturingBurst && captureSession != null) {
             startPreviewRepeating();
         }
@@ -142,22 +221,31 @@ public final class Camera2Controller {
     }
 
     public void start() {
+        if (camThread != null) return;
         camThread = new HandlerThread("OpenISP-Cam");
         camThread.start();
         camHandler = new Handler(camThread.getLooper());
+        camExecutor = camHandler::post;
+
         copyThread = new HandlerThread("OpenISP-Copy");
         copyThread.start();
         copyHandler = new Handler(copyThread.getLooper());
 
-        if (textureView.isAvailable()) {
-            openCamera();
-        } else {
-            textureView.setSurfaceTextureListener(surfaceListener);
+        if (surfaceView.getHolder().getSurface() != null
+                && surfaceView.getHolder().getSurface().isValid()
+                && surfaceView.getWidth() > 0 && surfaceView.getHeight() > 0) {
+            surfaceReady = true;
+            camHandler.post(this::openCamera);
         }
     }
 
     public void stop() {
+        if (camHandler != null) {
+            camHandler.removeCallbacks(returnToCafRunnable);
+        }
+        surfaceReady = false;
         if (captureSession != null) {
+            try { captureSession.stopRepeating(); } catch (Exception ignored) {}
             try { captureSession.close(); } catch (Exception ignored) {}
             captureSession = null;
         }
@@ -177,11 +265,13 @@ public final class Camera2Controller {
             pendingResults.clear();
         }
         isCapturingBurst = false;
+
         if (camThread != null) {
             camThread.quitSafely();
             try { camThread.join(1000); } catch (InterruptedException ignored) {}
             camThread = null;
             camHandler = null;
+            camExecutor = null;
         }
         if (copyThread != null) {
             copyThread.quitSafely();
@@ -191,24 +281,36 @@ public final class Camera2Controller {
         }
     }
 
-    private final TextureView.SurfaceTextureListener surfaceListener = new TextureView.SurfaceTextureListener() {
+    private final SurfaceHolder.Callback surfaceCallback = new SurfaceHolder.Callback() {
         @Override
-        public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
-            openCamera();
+        public void surfaceCreated(SurfaceHolder holder) {
+            surfaceReady = true;
+            if (camHandler != null) {
+                camHandler.post(() -> {
+                    if (cameraDevice == null) {
+                        openCamera();
+                    } else if (captureSession == null) {
+                        createSession();
+                    }
+                });
+            }
         }
 
         @Override
-        public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
-            configurePreviewTransform(width, height);
-        }
+        public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
 
         @Override
-        public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
-            return true;
+        public void surfaceDestroyed(SurfaceHolder holder) {
+            surfaceReady = false;
+            if (camHandler != null) {
+                camHandler.post(() -> {
+                    if (captureSession != null) {
+                        try { captureSession.close(); } catch (Exception ignored) {}
+                        captureSession = null;
+                    }
+                });
+            }
         }
-
-        @Override
-        public void onSurfaceTextureUpdated(SurfaceTexture surface) {}
     };
 
     private void openCamera() {
@@ -224,14 +326,20 @@ public final class Camera2Controller {
                 throw new RuntimeException("Cam " + cameraId + " does not support RAW_SENSOR");
             }
             rawSize = pickLargest(rawSizes);
-            previewSize = pickBestPreview(map.getOutputSizes(SurfaceTexture.class), 1440, 1080);
+            previewSize = pickBestPreview(map.getOutputSizes(SurfaceHolder.class), 1440, 1080);
 
+            if (rawReader != null) {
+                try { rawReader.close(); } catch (Exception ignored) {}
+            }
             rawReader = ImageReader.newInstance(rawSize.getWidth(), rawSize.getHeight(),
                     ImageFormat.RAW_SENSOR, 14);
             rawReader.setOnImageAvailableListener(onRawAvailable, camHandler);
 
             Log.i(TAG, "Opening cam=" + cameraId + " raw=" + rawSize + " preview=" + previewSize
-                    + " cfaId=" + staticCfaId + " orient=" + sensorOrientationDeg);
+                    + " cfaId=" + staticCfaId + " orient=" + sensorOrientationDeg
+                    + " hwIsoPrio=" + hwIsoPriority + " hwShutterPrio=" + hwShutterPriority);
+            listener.onCameraCapabilities(minIso, maxIso, minExpNs, maxExpNs,
+                    minZoom, maxZoom, minAeComp, maxAeComp, aeStepEv);
             cameraManager.openCamera(cameraId, stateCallback, camHandler);
         } catch (Exception e) {
             Log.e(TAG, "openCamera failed", e);
@@ -241,15 +349,14 @@ public final class Camera2Controller {
 
     private void cacheStaticCharacteristics() {
         Integer cfa = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
-        // Explicit mapping: Android CFA enum != OpenCL cfa_id!
         // Android: 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR
-        // OpenCL:  0=GBRG, 1=RGGB, 2=GRBG, 3=BGGR
+        // OpenCL / Stage 3: 0=GBRG, 1=RGGB, 2=GRBG, 3=BGGR
         if (cfa != null) {
             switch (cfa) {
-                case 0: staticCfaId = 1; break; // RGGB
-                case 1: staticCfaId = 2; break; // GRBG
-                case 2: staticCfaId = 0; break; // GBRG
-                case 3: staticCfaId = 3; break; // BGGR
+                case 0: staticCfaId = 1; break;
+                case 1: staticCfaId = 2; break;
+                case 2: staticCfaId = 0; break;
+                case 3: staticCfaId = 3; break;
                 default: staticCfaId = 0; break;
             }
         }
@@ -270,6 +377,52 @@ public final class Camera2Controller {
 
         Integer orient = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
         sensorOrientationDeg = (orient != null) ? orient : 90;
+
+        Range<Integer> isoR = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+        if (isoR != null) {
+            minIso = isoR.getLower();
+            maxIso = isoR.getUpper();
+        }
+        Range<Long> expR = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+        if (expR != null) {
+            minExpNs = expR.getLower();
+            maxExpNs = expR.getUpper();
+        }
+        Range<Float> zoomR = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+        if (zoomR != null) {
+            minZoom = zoomR.getLower();
+            maxZoom = zoomR.getUpper();
+        }
+        Range<Integer> aeCompR = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+        if (aeCompR != null) {
+            minAeComp = aeCompR.getLower();
+            maxAeComp = aeCompR.getUpper();
+        }
+        Rational aeStep = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+        if (aeStep != null && aeStep.getDenominator() != 0) {
+            aeStepEv = aeStep.floatValue();
+        }
+
+        hwIsoPriority = false;
+        hwShutterPriority = false;
+        if (Build.VERSION.SDK_INT >= 35) {
+            try {
+                int[] prio = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_PRIORITY_MODES);
+                if (prio != null) {
+                    for (int m : prio) {
+                        if (m == CameraMetadata.CONTROL_AE_PRIORITY_MODE_SENSOR_SENSITIVITY_PRIORITY) {
+                            hwIsoPriority = true;
+                        } else if (m == CameraMetadata.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY) {
+                            hwShutterPriority = true;
+                        }
+                    }
+                    Log.i(TAG, "OPENISP_AE_PRIORITY supported=" + Arrays.toString(prio)
+                            + " iso=" + hwIsoPriority + " shutter=" + hwShutterPriority);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "OPENISP_AE_PRIORITY query failed: " + t.getMessage());
+            }
+        }
     }
 
     private static void readTransformToFloat9(ColorSpaceTransform t, float[] out) {
@@ -328,63 +481,196 @@ public final class Camera2Controller {
         }
     };
 
-    private void createSession() {
-        if (cameraDevice == null || !textureView.isAvailable()) return;
-        try {
-            SurfaceTexture st = textureView.getSurfaceTexture();
-            st.setDefaultBufferSize(previewSize.getWidth(), previewSize.getHeight());
-            textureView.post(() -> configurePreviewTransform(textureView.getWidth(), textureView.getHeight()));
-            Surface prevSurface = new Surface(st);
-            Surface rawSurface = rawReader.getSurface();
-            previewFrameCount = 0;
+    private void applySurfaceViewLayout() {
+        surfaceView.post(() -> {
+            ViewGroup parent = (ViewGroup) surfaceView.getParent();
+            if (parent == null || previewSize == null) return;
+            int pw = parent.getWidth();
+            int ph = parent.getHeight();
+            if (pw <= 0 || ph <= 0) return;
 
-            cameraDevice.createCaptureSession(Arrays.asList(prevSurface, rawSurface),
+            // Explicit fixed buffer size eliminates Camera2 SurfaceView stretching!
+            surfaceView.getHolder().setFixedSize(previewSize.getWidth(), previewSize.getHeight());
+
+            float targetAspect = (sensorOrientationDeg == 90 || sensorOrientationDeg == 270)
+                    ? ((float) previewSize.getHeight() / (float) previewSize.getWidth())
+                    : ((float) previewSize.getWidth() / (float) previewSize.getHeight());
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER);
+            float viewAspect = (float) pw / (float) ph;
+            if (viewAspect > targetAspect) {
+                lp.height = ph;
+                lp.width = Math.round(ph * targetAspect);
+            } else {
+                lp.width = pw;
+                lp.height = Math.round(pw / targetAspect);
+            }
+            surfaceView.setLayoutParams(lp);
+        });
+    }
+
+    private void createSession() {
+        if (cameraDevice == null || !surfaceReady || camExecutor == null) return;
+        Surface displaySurface = surfaceView.getHolder().getSurface();
+        if (displaySurface == null || !displaySurface.isValid()) return;
+
+        previewFrameCount = 0;
+        applySurfaceViewLayout();
+
+        try {
+            OutputConfiguration prevCfg = new OutputConfiguration(displaySurface);
+            OutputConfiguration rawCfg = new OutputConfiguration(rawReader.getSurface());
+            if (Build.VERSION.SDK_INT >= 33) {
+                prevCfg.setDynamicRangeProfile(DynamicRangeProfiles.STANDARD);
+                rawCfg.setDynamicRangeProfile(DynamicRangeProfiles.STANDARD);
+            }
+            List<OutputConfiguration> outputs = Arrays.asList(prevCfg, rawCfg);
+            SessionConfiguration sc = new SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    outputs,
+                    camExecutor,
                     new CameraCaptureSession.StateCallback() {
                         @Override
                         public void onConfigured(CameraCaptureSession session) {
                             captureSession = session;
+                            Log.i(TAG, "OPENISP_PREVIEW_MODE mode=SDR previewSize=" + previewSize
+                                    + " rawSize=" + rawSize);
+                            listener.onPreviewModeChanged("SDR");
                             startPreviewRepeating();
                         }
 
                         @Override
                         public void onConfigureFailed(CameraCaptureSession session) {
-                            listener.onStatus("Session configure failed");
+                            Log.w(TAG, "Session configure failed (SDR)");
+                            listener.onStatus("Session configure failed (SDR)");
                         }
-                    }, camHandler);
+                    });
+            cameraDevice.createCaptureSession(sc);
         } catch (Exception e) {
             Log.e(TAG, "createSession failed", e);
             listener.onStatus("createSession failed: " + e.getMessage());
         }
     }
 
-    private void configurePreviewTransform(int viewW, int viewH) {
-        if (previewSize == null || viewW == 0 || viewH == 0) return;
-        float targetAspect = (float) previewSize.getHeight() / (float) previewSize.getWidth();
-        float viewAspect = (float) viewW / (float) viewH;
-        float sx = 1f, sy = 1f;
-        if (viewAspect > targetAspect) {
-            sx = targetAspect / viewAspect;
-        } else {
-            sy = viewAspect / targetAspect;
+    private void applyExposureToBuilder(CaptureRequest.Builder b, boolean isBurst, boolean forceAePulse) {
+        ExposureControlState st;
+        double refProd;
+        synchronized (expLock) {
+            st = expState.copy();
+            refProd = refExposureProduct;
         }
-        Matrix m = new Matrix();
-        m.setScale(sx, sy, viewW / 2f, viewH / 2f);
-        textureView.setTransform(m);
+
+        float zoom = clampZoom(currentZoom);
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+        b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
+        b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
+
+        if (!isBurst && activeMeteringAreas != null) {
+            b.set(CaptureRequest.CONTROL_AF_REGIONS, activeMeteringAreas);
+            b.set(CaptureRequest.CONTROL_AE_REGIONS, activeMeteringAreas);
+        }
+
+        if ((!st.isoLocked && !st.shutterLocked) || forceAePulse) {
+            if (isBurst && lastPreviewResult != null) {
+                long baseExp = lastPreviewResult.get(CaptureResult.SENSOR_EXPOSURE_TIME) != null
+                        ? lastPreviewResult.get(CaptureResult.SENSOR_EXPOSURE_TIME) : 10_000_000L;
+                int baseIso = lastPreviewResult.get(CaptureResult.SENSOR_SENSITIVITY) != null
+                        ? lastPreviewResult.get(CaptureResult.SENSOR_SENSITIVITY) : 100;
+                b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+                b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampExp(baseExp));
+                b.set(CaptureRequest.SENSOR_SENSITIVITY, clampIso(baseIso));
+            } else {
+                b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                if (Build.VERSION.SDK_INT >= 35 && (hwIsoPriority || hwShutterPriority)) {
+                    b.set(CaptureRequest.CONTROL_AE_PRIORITY_MODE,
+                            CameraMetadata.CONTROL_AE_PRIORITY_MODE_OFF);
+                }
+                int aeComp = st.evLocked ? clampAeComp(Math.round(st.manualEv / aeStepEv)) : 0;
+                b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, aeComp);
+                lastAppliedAeCompEv = aeComp * aeStepEv;
+            }
+            return;
+        }
+
+        if (st.isoLocked && st.shutterLocked) {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, clampIso(st.manualIso));
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampExp(st.manualExpNs));
+            return;
+        }
+
+        boolean useHwPrio = Build.VERSION.SDK_INT >= 35 &&
+                ((st.isoLocked && hwIsoPriority) || (st.shutterLocked && hwShutterPriority));
+        if (useHwPrio) {
+            if (isBurst && lastPreviewResult != null) {
+                b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+                if (st.isoLocked) {
+                    long exp = lastPreviewResult.get(CaptureResult.SENSOR_EXPOSURE_TIME) != null
+                            ? lastPreviewResult.get(CaptureResult.SENSOR_EXPOSURE_TIME) : 10_000_000L;
+                    b.set(CaptureRequest.SENSOR_SENSITIVITY, clampIso(st.manualIso));
+                    b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampExp(exp));
+                } else {
+                    int iso = lastPreviewResult.get(CaptureResult.SENSOR_SENSITIVITY) != null
+                            ? lastPreviewResult.get(CaptureResult.SENSOR_SENSITIVITY) : 100;
+                    b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampExp(st.manualExpNs));
+                    b.set(CaptureRequest.SENSOR_SENSITIVITY, clampIso(iso));
+                }
+            } else {
+                b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                int prioMode = st.isoLocked
+                        ? CameraMetadata.CONTROL_AE_PRIORITY_MODE_SENSOR_SENSITIVITY_PRIORITY
+                        : CameraMetadata.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY;
+                b.set(CaptureRequest.CONTROL_AE_PRIORITY_MODE, prioMode);
+                if (st.isoLocked) {
+                    b.set(CaptureRequest.SENSOR_SENSITIVITY, clampIso(st.manualIso));
+                } else {
+                    b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampExp(st.manualExpNs));
+                }
+                int aeComp = st.evLocked ? clampAeComp(Math.round(st.manualEv / aeStepEv)) : 0;
+                b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, aeComp);
+                lastAppliedAeCompEv = aeComp * aeStepEv;
+            }
+            return;
+        }
+
+        double evFactor = Math.pow(2.0, st.evLocked ? st.manualEv : 0.0);
+        double targetProd = Math.max(1e6, refProd) * evFactor;
+        int isoOut;
+        long expOut;
+        if (st.isoLocked) {
+            isoOut = clampIso(st.manualIso);
+            expOut = clampExp(Math.round(targetProd / Math.max(1, isoOut)));
+        } else {
+            expOut = clampExp(st.manualExpNs);
+            isoOut = clampIso((int) Math.round(targetProd / Math.max(1L, expOut)));
+        }
+        b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+        b.set(CaptureRequest.SENSOR_SENSITIVITY, isoOut);
+        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expOut);
     }
 
     private void startPreviewRepeating() {
-        if (cameraDevice == null || captureSession == null || !textureView.isAvailable()) return;
+        if (cameraDevice == null || captureSession == null || isCapturingBurst) return;
+        Surface s = surfaceView.getHolder().getSurface();
+        if (s == null || !s.isValid()) return;
         try {
-            Surface prevSurface = new Surface(textureView.getSurfaceTexture());
+            boolean forceAePulse;
+            synchronized (expLock) {
+                forceAePulse = remeterPulseFramesLeft > 0;
+            }
             CaptureRequest.Builder b = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-            b.addTarget(prevSurface);
+            b.addTarget(s);
             b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
-            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
-            b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
-            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampZoom(currentZoom));
-            b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
-                    CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
+            b.set(CaptureRequest.CONTROL_AF_MODE,
+                    tapAfActive ? CaptureRequest.CONTROL_AF_MODE_AUTO
+                                : CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+            b.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+            b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
+            b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
+            applyExposureToBuilder(b, false, forceAePulse);
             captureSession.setRepeatingRequest(b.build(), previewCallback, camHandler);
         } catch (Exception e) {
             Log.e(TAG, "startPreviewRepeating failed", e);
@@ -397,14 +683,82 @@ public final class Camera2Controller {
         public void onCaptureCompleted(CameraCaptureSession session, CaptureRequest request, TotalCaptureResult result) {
             lastPreviewResult = result;
             previewFrameCount++;
-            if (previewFrameCount % 8 == 1) {
-                Long expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
-                Integer iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
-                Float fd = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
-                String expStr = expNs != null ? String.format(Locale.US, "1/%.0fs", 1e9 / Math.max(1L, expNs)) : "-";
-                listener.onHudUpdate(String.format(Locale.US, "%.1fx | ISO %s | %s | %.2fD",
-                        currentZoom, iso != null ? iso : "-", expStr, fd != null ? fd : 0f));
+
+            Long expNsObj = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+            Integer isoObj = result.get(CaptureResult.SENSOR_SENSITIVITY);
+            Float fdObj = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
+            Integer afStateObj = result.get(CaptureResult.CONTROL_AF_STATE);
+            Float resZoomObj = result.get(CaptureResult.CONTROL_ZOOM_RATIO);
+            Rect cropObj = result.get(CaptureResult.SCALER_CROP_REGION);
+
+            long expNs = expNsObj != null ? expNsObj : 10_000_000L;
+            int iso = isoObj != null ? isoObj : 100;
+            float fd = fdObj != null ? fdObj : 0f;
+            int afState = afStateObj != null ? afStateObj : CaptureResult.CONTROL_AF_STATE_INACTIVE;
+
+            boolean needRestoreAfterPulse = false;
+            synchronized (expLock) {
+                boolean bothAuto = !expState.isoLocked && !expState.shutterLocked;
+                if (bothAuto || remeterPulseFramesLeft > 0) {
+                    lastAutoIso = iso;
+                    lastAutoExpNs = expNs;
+                    if (remeterPulseFramesLeft > 0) {
+                        remeterPulseFramesLeft--;
+                        if (remeterPulseFramesLeft == 0) {
+                            double compFactor = Math.pow(2.0, lastAppliedAeCompEv);
+                            refExposureProduct = Math.max(1e6, (double) iso * (double) expNs)
+                                    / Math.max(0.125, compFactor);
+                            needRestoreAfterPulse = true;
+                        }
+                    }
+                }
             }
+            if (needRestoreAfterPulse && !isCapturingBurst && captureSession != null) {
+                startPreviewRepeating();
+            }
+
+            if (waitingForAfLock) {
+                afFramesSinceTap++;
+                if (afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+                        || afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED) {
+                    waitingForAfLock = false;
+                    listener.onFocusLockResult(true);
+                } else if (afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                        || afFramesSinceTap >= 45) {
+                    waitingForAfLock = false;
+                    listener.onFocusLockResult(false);
+                }
+            }
+
+            if (Math.abs(pendingLogZoom - lastLoggedZoom) >= 0.05f) {
+                zoomSettleFrames++;
+                if (zoomSettleFrames >= 3) {
+                    lastLoggedZoom = pendingLogZoom;
+                    Rect active = characteristics != null
+                            ? characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) : null;
+                    boolean isz = pendingLogZoom >= 1.99f && resZoomObj != null
+                            && resZoomObj <= pendingLogZoom * 0.65f;
+                    Log.i(TAG, String.format(Locale.US,
+                            "OPENISP_ZOOM_META req_zoom=%.2f res_zoom=%s crop=%s active=%s isz=%s",
+                            pendingLogZoom,
+                            resZoomObj != null ? String.format(Locale.US, "%.3f", resZoomObj) : "null",
+                            cropObj != null ? cropObj.toShortString() : "null",
+                            active != null ? active.toShortString() : "null",
+                            isz));
+                }
+            }
+
+            boolean iszActive = currentZoom >= 1.99f && resZoomObj != null
+                    && resZoomObj <= currentZoom * 0.65f;
+
+            if (previewFrameCount % 6 == 1) {
+                float shownEv;
+                synchronized (expLock) {
+                    shownEv = expState.evLocked ? expState.manualEv : 0.0f;
+                }
+                listener.onLiveMetrics(currentZoom, iszActive, iso, expNs, shownEv, fd, afState);
+            }
+
             if (wantAutoCapture && previewFrameCount >= 18 && !isCapturingBurst) {
                 Integer ae = result.get(CaptureResult.CONTROL_AE_STATE);
                 if (ae == null || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED
@@ -419,39 +773,83 @@ public final class Camera2Controller {
     };
 
     public void triggerTapToFocus(float x, float y, int viewW, int viewH) {
-        if (cameraDevice == null || captureSession == null || isCapturingBurst || characteristics == null) return;
+        if (cameraDevice == null || captureSession == null || isCapturingBurst
+                || characteristics == null) return;
+        Surface targetSurface = surfaceView.getHolder().getSurface();
+        if (targetSurface == null || !targetSurface.isValid()) return;
+
         Rect active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
         if (active == null) return;
-        float nx = Math.max(0f, Math.min(1f, y / viewH));
-        float ny = Math.max(0f, Math.min(1f, 1f - x / viewW));
-        int box = Math.min(active.width(), active.height()) / 10;
-        int cx = active.left + (int) (nx * active.width());
-        int cy = active.top + (int) (ny * active.height());
+        TotalCaptureResult last = lastPreviewResult;
+        Rect crop = (last != null && last.get(CaptureResult.SCALER_CROP_REGION) != null)
+                ? last.get(CaptureResult.SCALER_CROP_REGION) : active;
+
+        float ux = clamp01(x / Math.max(1f, viewW));
+        float uy = clamp01(y / Math.max(1f, viewH));
+
+        float nx, ny;
+        if (sensorOrientationDeg == 90) {
+            nx = uy;
+            ny = 1f - ux;
+        } else if (sensorOrientationDeg == 270) {
+            nx = 1f - uy;
+            ny = ux;
+        } else if (sensorOrientationDeg == 180) {
+            nx = 1f - ux;
+            ny = 1f - uy;
+        } else {
+            nx = ux;
+            ny = uy;
+        }
+
+        int box = Math.max(64, Math.min(crop.width(), crop.height()) / 8);
+        int cx = crop.left + (int) (nx * crop.width());
+        int cy = crop.top + (int) (ny * crop.height());
         int left = Math.max(active.left, Math.min(active.right - box, cx - box / 2));
         int top = Math.max(active.top, Math.min(active.bottom - box, cy - box / 2));
-        MeteringRectangle[] areas = {
+
+        activeMeteringAreas = new MeteringRectangle[]{
                 new MeteringRectangle(left, top, box, box, MeteringRectangle.METERING_WEIGHT_MAX)
         };
+        tapAfActive = true;
+        waitingForAfLock = true;
+        afFramesSinceTap = 0;
+
+        boolean needRemeterPulse;
+        synchronized (expLock) {
+            boolean singleLocked = expState.isoLocked ^ expState.shutterLocked;
+            boolean usingHwPrio = Build.VERSION.SDK_INT >= 35 &&
+                    ((expState.isoLocked && hwIsoPriority) || (expState.shutterLocked && hwShutterPriority));
+            needRemeterPulse = singleLocked && !usingHwPrio;
+            if (needRemeterPulse) {
+                remeterPulseFramesLeft = 6;
+            }
+        }
+
+        camHandler.removeCallbacks(returnToCafRunnable);
+        camHandler.postDelayed(returnToCafRunnable, 6000);
+
         try {
-            Surface prevSurface = new Surface(textureView.getSurfaceTexture());
+            startPreviewRepeating();
             CaptureRequest.Builder b = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-            b.addTarget(prevSurface);
+            b.addTarget(targetSurface);
             b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
             b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
-            b.set(CaptureRequest.CONTROL_AF_REGIONS, areas);
-            b.set(CaptureRequest.CONTROL_AE_REGIONS, areas);
-            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampZoom(currentZoom));
+            b.set(CaptureRequest.CONTROL_AF_REGIONS, activeMeteringAreas);
+            b.set(CaptureRequest.CONTROL_AE_REGIONS, activeMeteringAreas);
+            b.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+            b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
+            b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
+            applyExposureToBuilder(b, false, needRemeterPulse);
             b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
             captureSession.capture(b.build(), previewCallback, camHandler);
-            listener.onStatus("AF triggered");
         } catch (Exception e) {
-            Log.e(TAG, "AF trigger failed", e);
+            Log.e(TAG, "AF/AE tap trigger failed", e);
         }
     }
 
     public boolean triggerBurstCapture(
             int frameCount,
-            float evBias,
             float alphaShadow,
             float alphaHighlight,
             float hdrHeadroomStops,
@@ -465,15 +863,48 @@ public final class Camera2Controller {
             return false;
         }
 
-        Range<Long> expRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
-        Range<Integer> isoRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
-        long baseExpNs = ref.get(CaptureResult.SENSOR_EXPOSURE_TIME) != null
-                ? ref.get(CaptureResult.SENSOR_EXPOSURE_TIME) : 10_000_000L;
-        int baseIso = ref.get(CaptureResult.SENSOR_SENSITIVITY) != null
-                ? ref.get(CaptureResult.SENSOR_SENSITIVITY) : 100;
-        long expNs = Math.round(baseExpNs * Math.pow(2.0, evBias));
-        if (expRange != null) expNs = expRange.clamp(expNs);
-        int iso = isoRange != null ? isoRange.clamp(baseIso) : baseIso;
+        ExposureControlState st;
+        double refProd;
+        synchronized (expLock) {
+            st = expState.copy();
+            refProd = refExposureProduct;
+        }
+        long expNs;
+        int iso;
+        if (st.isoLocked && st.shutterLocked) {
+            iso = clampIso(st.manualIso);
+            expNs = clampExp(st.manualExpNs);
+        } else if (st.isoLocked ^ st.shutterLocked) {
+            boolean useHwPrio = Build.VERSION.SDK_INT >= 35 &&
+                    ((st.isoLocked && hwIsoPriority) || (st.shutterLocked && hwShutterPriority));
+            if (useHwPrio) {
+                if (st.isoLocked) {
+                    iso = clampIso(st.manualIso);
+                    expNs = clampExp(ref.get(CaptureResult.SENSOR_EXPOSURE_TIME) != null
+                            ? ref.get(CaptureResult.SENSOR_EXPOSURE_TIME) : 10_000_000L);
+                } else {
+                    expNs = clampExp(st.manualExpNs);
+                    iso = clampIso(ref.get(CaptureResult.SENSOR_SENSITIVITY) != null
+                            ? ref.get(CaptureResult.SENSOR_SENSITIVITY) : 100);
+                }
+            } else {
+                double evFactor = Math.pow(2.0, st.evLocked ? st.manualEv : 0.0);
+                double targetProd = Math.max(1e6, refProd) * evFactor;
+                if (st.isoLocked) {
+                    iso = clampIso(st.manualIso);
+                    expNs = clampExp(Math.round(targetProd / Math.max(1, iso)));
+                } else {
+                    expNs = clampExp(st.manualExpNs);
+                    iso = clampIso((int) Math.round(targetProd / Math.max(1L, expNs)));
+                }
+            }
+        } else {
+            expNs = clampExp(ref.get(CaptureResult.SENSOR_EXPOSURE_TIME) != null
+                    ? ref.get(CaptureResult.SENSOR_EXPOSURE_TIME) : 10_000_000L);
+            iso = clampIso(ref.get(CaptureResult.SENSOR_SENSITIVITY) != null
+                    ? ref.get(CaptureResult.SENSOR_SENSITIVITY) : 100);
+        }
+
         Float focusDist = ref.get(CaptureResult.LENS_FOCUS_DISTANCE);
         float zoom = clampZoom(currentZoom);
 
@@ -512,9 +943,12 @@ public final class Camera2Controller {
         }
 
         try {
-            Log.i(TAG, String.format(Locale.US, "OPENISP_BURST_START frames=%d zoom=%.1fx iso=%d expNs=%d dng=%s",
-                    frameCount, zoom, iso, expNs, saveDng));
-            listener.onStatus(String.format(Locale.US, "Capturing %df @ %.1fx ISO%d...", frameCount, zoom, iso));
+            Log.i(TAG, String.format(Locale.US,
+                    "OPENISP_BURST_START frames=%d zoom=%.2fx iso=%d expNs=%d dng=%s isoLock=%s shLock=%s evLock=%s",
+                    frameCount, zoom, iso, expNs, saveDng,
+                    st.isoLocked, st.shutterLocked, st.evLocked));
+            listener.onStatus(String.format(Locale.US, "Capturing %df @ %.1fx ISO%d %s...",
+                    frameCount, zoom, iso, ExposureControlState.formatShutter(expNs)));
 
             List<CaptureRequest> reqs = new ArrayList<>();
             Surface rawSurface = rawReader.getSurface();
@@ -575,7 +1009,12 @@ public final class Camera2Controller {
     };
 
     private final ImageReader.OnImageAvailableListener onRawAvailable = reader -> {
-        Image img = reader.acquireNextImage();
+        Image img;
+        try {
+            img = reader.acquireNextImage();
+        } catch (Throwable t) {
+            return;
+        }
         if (img == null) return;
         if (!isCapturingBurst) {
             img.close();
@@ -599,7 +1038,6 @@ public final class Camera2Controller {
             if (img != null) img.close();
             return;
         }
-
         copyHandler.post(() -> copyAndCloseFrame(idx, img, res));
     }
 
@@ -630,7 +1068,6 @@ public final class Camera2Controller {
             }
             dst.flip();
 
-            // Extract frame 0 metadata + optional DngCreator template BEFORE closing Image
             byte[] dngTpl = null;
             if (idx == 0 && burstSaveDng) {
                 try (DngCreator dng = new DngCreator(characteristics, res);
@@ -673,7 +1110,6 @@ public final class Camera2Controller {
                                     ? ncp[c].floatValue() : 1.0f;
                         }
                     }
-                    // Read per-frame dynamic COLOR_CORRECTION_TRANSFORM (with preview fallback)
                     float[] bCct = new float[9];
                     float[] pCct = new float[9];
                     readTransformToFloat9(res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM), bCct);
@@ -736,7 +1172,6 @@ public final class Camera2Controller {
             failed = failedFrames;
             captureMs = System.currentTimeMillis() - burstStartMs;
             if (copiedFrames >= 1) {
-                // Compact arrays in case any frame failed
                 ByteBuffer[] bufs = new ByteBuffer[copiedFrames];
                 int[] strides = new int[copiedFrames];
                 float[] bls = new float[copiedFrames * 4];
@@ -793,14 +1228,28 @@ public final class Camera2Controller {
         }
     }
 
+    private static float clamp01(float v) {
+        return Math.max(0f, Math.min(1f, v));
+    }
+
     private float clampZoom(float z) {
-        Range<Float> r = characteristics != null
-                ? characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) : null;
-        return r != null ? r.clamp(z) : z;
+        return Math.max(minZoom, Math.min(maxZoom, z));
+    }
+
+    private int clampIso(int iso) {
+        return Math.max(minIso, Math.min(maxIso, iso));
+    }
+
+    private long clampExp(long exp) {
+        return Math.max(minExpNs, Math.min(maxExpNs, exp));
+    }
+
+    private int clampAeComp(int comp) {
+        return Math.max(minAeComp, Math.min(maxAeComp, comp));
     }
 
     private static int degToExifOrientation(int deg) {
-        switch (((deg % 360) + 360) % 360) {
+        switch ((deg % 360 + 360) % 360) {
             case 90: return ExifInterface.ORIENTATION_ROTATE_90;
             case 180: return ExifInterface.ORIENTATION_ROTATE_180;
             case 270: return ExifInterface.ORIENTATION_ROTATE_270;
@@ -819,13 +1268,15 @@ public final class Camera2Controller {
     }
 
     private static Size pickBestPreview(Size[] sizes, int targetW, int targetH) {
+        if (sizes == null || sizes.length == 0) return new Size(targetW, targetH);
         Size best = sizes[0];
-        int bestScore = Integer.MAX_VALUE;
+        long bestDiff = Long.MAX_VALUE;
         for (Size s : sizes) {
-            if (Math.abs((float) s.getWidth() / s.getHeight() - 4f / 3f) > 0.05f) continue;
-            int score = Math.abs(s.getWidth() - targetW) + Math.abs(s.getHeight() - targetH);
-            if (score < bestScore) {
-                bestScore = score;
+            float aspect = (float) s.getWidth() / (float) s.getHeight();
+            if (Math.abs(aspect - 4f / 3f) > 0.05f) continue;
+            long diff = Math.abs(s.getWidth() - targetW) + Math.abs(s.getHeight() - targetH);
+            if (diff < bestDiff) {
+                bestDiff = diff;
                 best = s;
             }
         }
