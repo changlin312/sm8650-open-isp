@@ -36,16 +36,22 @@ public final class RawPipeNative {
             float iso,
             float[] asShotNeutral,
             float[] colorMatrix1,
+            float[] colorMatrix2,
+            float[] colorCorrectionTransform,
             ByteBuffer lscMapBuf,
             int lscW,
             int lscH,
             int orientationDeg,
             float alphaShadow,
             float alphaHighlight,
+            float hdrHeadroomStops,
+            float postRawBoost,
             boolean saveDng,
             byte[] dngTemplateBytes,
             ByteBuffer outRgbaBuf,
+            ByteBuffer outGainmapBuf,
             int[] outDims,
+            float[] outGmParams,
             double[] outTimings);
 
     public static native void nativeDestroy(long handle);

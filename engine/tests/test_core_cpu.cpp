@@ -1,12 +1,14 @@
 #include "../core/bayer_tiler.h"
 #include "../core/dng_io.h"
 #include "../core/hp3_ksigma.h"
+#include "../develop/hdr_iso21496.h"
 #include "../develop/isp_stage3.h"
 #include "../gpu/hdrplus_opencl.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -217,6 +219,143 @@ int main(int argc, char** argv) {
         std::printf("[TEST 8] Stage3 neutral gray(90deg) %dx%d center RGB=(%u,%u,%u) max_chroma=%d\n",
                     ow, oh, px[0], px[1], px[2], max_chroma);
         if (max_chroma > 1) return 16;
+    }
+
+    // 9. Test Phase 3B HNCS Display P3 + ISO 21496-1 Gain Map
+    {
+        const int W = 64, H = 64;
+        std::vector<float> bayer(W * H);
+        const float asn[3] = {0.5f, 1.0f, 0.6f};
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                float lvl = (x < W / 2) ? 0.18f : 2.5f;  // left=mid-gray, right=specular highlight
+                int p = ((y & 1) << 1) | (x & 1);
+                bayer[y * W + x] = (p == 2) ? (lvl * asn[0]) : ((p == 1) ? (lvl * asn[2]) : (lvl * asn[1]));
+            }
+        }
+        sm8650::HdrDevelopParams hp;
+        hp.width = W;
+        hp.height = H;
+        hp.cfa_id = 0;  // GBRG
+        hp.as_shot_neutral[0] = asn[0];
+        hp.as_shot_neutral[1] = asn[1];
+        hp.as_shot_neutral[2] = asn[2];
+        const float cm1[9] = {
+            191.f/128.f, -91.f/128.f, -29.f/128.f,
+           -124.f/128.f, 240.f/128.f,   5.f/128.f,
+              5.f/128.f, -18.f/128.f,  93.f/128.f
+        };
+        for (int i = 0; i < 9; ++i) hp.color_matrix1[i] = cm1[i];
+        hp.orientation_deg = 90;
+        hp.hdr_headroom_stops = 1.8f;
+        hp.exposure_scale = 1.18f;
+
+        std::vector<uint8_t> rgba(W * H * 4, 0);
+        std::vector<uint8_t> gm((W / 2) * (H / 2), 0);
+        int ow = 0, oh = 0;
+        sm8650::HdrGainMapMeta gm_meta;
+        if (!sm8650::develop_stage3_hncs_hdr(bayer.data(), hp, rgba.data(), ow, oh, gm.data(), gm_meta)) {
+            std::fprintf(stderr, "[FAIL] develop_stage3_hncs_hdr returned false\n");
+            return 17;
+        }
+        if (ow != H || oh != W || gm_meta.gainmap_w != H / 2 || gm_meta.gainmap_h != W / 2) {
+            std::fprintf(stderr, "[FAIL] HNCS HDR rotated dims mismatch\n");
+            return 18;
+        }
+        // Check rotated coordinates: rot=90 maps (x, y) -> (dx=H-1-y, dy=x)
+        const uint8_t* mid_px = &rgba[(16 * ow + 32) * 4];
+        int mid_chroma = std::max(std::abs((int)mid_px[0] - (int)mid_px[1]),
+                                  std::abs((int)mid_px[2] - (int)mid_px[1]));
+        uint8_t gm_mid = gm[8 * gm_meta.gainmap_w + 16];
+        uint8_t gm_spec = gm[24 * gm_meta.gainmap_w + 16];
+        std::printf("[TEST 9] HNCS HDR(90deg) %dx%d gm=%dx%d ccmMode=%d ratioMax=%.3f headroom=%.2fEV "
+                    "midRGB=(%u,%u,%u) midChroma=%d gmMid=%u gmSpec=%u\n",
+                    ow, oh, gm_meta.gainmap_w, gm_meta.gainmap_h, gm_meta.ccm_mode_used,
+                    gm_meta.ratio_max, gm_meta.headroom_stops,
+                    mid_px[0], mid_px[1], mid_px[2], mid_chroma, gm_mid, gm_spec);
+        if (mid_chroma > 1 || gm_mid != 0 || gm_meta.ratio_max <= 1.5f || gm_spec <= 120) {
+            std::fprintf(stderr, "[FAIL] HNCS HDR invariant check failed\n");
+            return 19;
+        }
+
+        // 9a. Test DYNAMIC_CCT priority & stronger chroma separation on a warm/red patch
+        const float cm2[9] = {
+            287.f/128.f, -198.f/128.f, -50.f/128.f,
+           -137.f/128.f,  279.f/128.f,  -1.f/128.f,
+              8.f/128.f,  -18.f/128.f, 164.f/128.f
+        };
+        for (int i = 0; i < 9; ++i) hp.color_matrix2[i] = cm2[i];
+
+        // 9b. With zero color_correction_transform, expect DNG_CM1_CM2_BRADFORD (mode=2)
+        if (!sm8650::develop_stage3_hncs_hdr(bayer.data(), hp, rgba.data(), ow, oh, gm.data(), gm_meta) ||
+            gm_meta.ccm_mode_used != 2) {
+            std::fprintf(stderr, "[FAIL] TEST 9b expected ccm_mode_used=2, got %d\n", gm_meta.ccm_mode_used);
+            return 20;
+        }
+        const uint8_t* mid_b = &rgba[(16 * ow + 32) * 4];
+        int mid_chroma_b = std::max(std::abs((int)mid_b[0] - (int)mid_b[1]),
+                                    std::abs((int)mid_b[2] - (int)mid_b[1]));
+        std::printf("[TEST 9b] DNG CM1+CM2 Bradford: mode=%d midRGB=(%u,%u,%u) midChroma=%d\n",
+                    gm_meta.ccm_mode_used, mid_b[0], mid_b[1], mid_b[2], mid_chroma_b);
+        if (mid_chroma_b > 1) return 21;
+
+        // 9a. Red patch chroma separation: DYNAMIC_CCT vs IDENTITY
+        std::vector<float> red_bayer(W * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                int p = ((y & 1) << 1) | (x & 1);
+                float wr = 0.50f, wg = 0.25f, wb = 0.25f;
+                red_bayer[y * W + x] = (p == 2) ? (wr * asn[0]) : ((p == 1) ? (wb * asn[2]) : (wg * asn[1]));
+            }
+        }
+        sm8650::HdrDevelopParams hp_id = hp;
+        std::memset(hp_id.color_matrix1, 0, sizeof(hp_id.color_matrix1));
+        std::memset(hp_id.color_matrix2, 0, sizeof(hp_id.color_matrix2));
+        std::memset(hp_id.color_correction_transform, 0, sizeof(hp_id.color_correction_transform));
+        std::vector<uint8_t> rgba_id(W * H * 4, 0), rgba_cct(W * H * 4, 0);
+        sm8650::HdrGainMapMeta gm_id, gm_cct;
+        sm8650::develop_stage3_hncs_hdr(red_bayer.data(), hp_id, rgba_id.data(), ow, oh, gm.data(), gm_id);
+
+        const float real_cct[9] = {
+             1.65f, -0.55f, -0.10f,
+            -0.20f,  1.45f, -0.25f,
+             0.05f, -0.50f,  1.45f
+        };
+        std::memcpy(hp.color_correction_transform, real_cct, sizeof(real_cct));
+        sm8650::develop_stage3_hncs_hdr(red_bayer.data(), hp, rgba_cct.data(), ow, oh, gm.data(), gm_cct);
+        // Also confirm neutral gray stays neutral with DYNAMIC_CCT
+        sm8650::develop_stage3_hncs_hdr(bayer.data(), hp, rgba.data(), ow, oh, gm.data(), gm_meta);
+        const uint8_t* mid_a = &rgba[(16 * ow + 32) * 4];
+        int mid_chroma_a = std::max(std::abs((int)mid_a[0] - (int)mid_a[1]),
+                                    std::abs((int)mid_a[2] - (int)mid_a[1]));
+
+        const uint8_t* rid = &rgba_id[(32 * ow + 32) * 4];
+        const uint8_t* rcct = &rgba_cct[(32 * ow + 32) * 4];
+        int sat_id = (int)rid[0] - (int)rid[1];
+        int sat_cct = (int)rcct[0] - (int)rcct[1];
+        std::printf("[TEST 9a] DYNAMIC_CCT: mode=%d midChroma=%d redId=(%u,%u,%u,d=%d) redCct=(%u,%u,%u,d=%d)\n",
+                    gm_cct.ccm_mode_used, mid_chroma_a,
+                    rid[0], rid[1], rid[2], sat_id, rcct[0], rcct[1], rcct[2], sat_cct);
+        if (gm_cct.ccm_mode_used != 1 || mid_chroma_a > 1 || sat_cct <= sat_id + 15) {
+            std::fprintf(stderr, "[FAIL] TEST 9a DYNAMIC_CCT check failed\n");
+            return 22;
+        }
+
+        // 9c. Stage 3A pure Linear Display P3 digital negative (zero tone curve/look)
+        std::vector<float> p3_lin(static_cast<size_t>(W) * H * 3, 0.0f);
+        int lin_mode = -1;
+        if (!sm8650::develop_linear_display_p3_f32(bayer.data(), hp, p3_lin.data(), &lin_mode, nullptr)) {
+            std::fprintf(stderr, "[FAIL] TEST 9c develop_linear_display_p3_f32 returned false\n");
+            return 23;
+        }
+        const float* lmid = &p3_lin[(32 * W + 16) * 3];
+        float ldiff = std::max(std::fabs(lmid[0] - lmid[1]), std::fabs(lmid[2] - lmid[1]));
+        std::printf("[TEST 9c] Stage3A linear Display P3: mode=%d mid=(%.5f,%.5f,%.5f) max_diff=%.2e\n",
+                    lin_mode, lmid[0], lmid[1], lmid[2], ldiff);
+        if (lin_mode != 1 || ldiff > 1e-4f) {
+            std::fprintf(stderr, "[FAIL] TEST 9c neutral linear P3 check failed\n");
+            return 24;
+        }
     }
 
     std::printf("\n[ALL HOST CORE TESTS PASSED]\n");

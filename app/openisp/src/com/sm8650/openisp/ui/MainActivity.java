@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.hardware.camera2.TotalCaptureResult;
 import android.os.Bundle;
 import android.util.Log;
@@ -13,6 +14,7 @@ import android.view.MotionEvent;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -34,11 +36,14 @@ public class MainActivity extends Activity {
     private static final float[] ZOOM_OPTIONS = {1.0f, 2.1f};
     private static final int[] FRAME_OPTIONS = {6, 8};
     private static final float[] EV_OPTIONS = {-1.0f, -0.5f, 0.0f};
+    private static final float[] HDR_STOPS_OPTIONS = {1.8f, 2.0f, 1.5f, 0.0f};
     private static final String[] MODES = {"STANDARD", "FILM", "VIDEO"};
 
     private float currentZoom = 1.0f;
     private int currentFrames = 8;
     private float currentEvBias = 0.0f;
+    private int hdrOptionIdx = 0;
+    private float currentHdrHeadroom = HDR_STOPS_OPTIONS[0];
     private boolean fullAiAlpha = false;
     private boolean saveDng = true;
     private String currentMode = "STANDARD";
@@ -59,6 +64,7 @@ public class MainActivity extends Activity {
     private final List<Button> modeButtons = new ArrayList<>();
     private Button alphaBtn;
     private Button dngBtn;
+    private Button hdrBtn;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -98,6 +104,15 @@ public class MainActivity extends Activity {
         if (intent.hasExtra("zoom")) currentZoom = intent.getFloatExtra("zoom", currentZoom);
         if (intent.hasExtra("frames")) currentFrames = Math.max(2, Math.min(12, intent.getIntExtra("frames", currentFrames)));
         if (intent.hasExtra("ev")) currentEvBias = intent.getFloatExtra("ev", currentEvBias);
+        if (intent.hasExtra("hdr_headroom")) {
+            currentHdrHeadroom = Math.max(0.0f, Math.min(3.0f, intent.getFloatExtra("hdr_headroom", currentHdrHeadroom)));
+            for (int i = 0; i < HDR_STOPS_OPTIONS.length; i++) {
+                if (Math.abs(HDR_STOPS_OPTIONS[i] - currentHdrHeadroom) < 0.05f) {
+                    hdrOptionIdx = i;
+                    break;
+                }
+            }
+        }
         if (intent.hasExtra("save_dng")) saveDng = intent.getBooleanExtra("save_dng", saveDng);
         if (intent.hasExtra("full_ai")) fullAiAlpha = intent.getBooleanExtra("full_ai", fullAiAlpha);
         if (intent.getBooleanExtra("auto_capture", false)) {
@@ -109,11 +124,17 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.BLACK);
+        // Fix targetSdkVersion=35 edge-to-edge overlap with status/nav bars
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return insets;
+        });
 
         hudText = new TextView(this);
         hudText.setTextColor(Color.WHITE);
         hudText.setTextSize(12.5f);
-        hudText.setPadding(24, 40, 24, 14);
+        hudText.setPadding(24, 16, 24, 14);
         hudText.setBackgroundColor(Color.parseColor("#111111"));
         hudText.setText("SM8650 OpenISP | Initializing...");
         root.addView(hudText, new LinearLayout.LayoutParams(
@@ -170,7 +191,7 @@ public class MainActivity extends Activity {
         row1.addView(alphaBtn, chipLp(1.2f));
         panel.addView(row1);
 
-        // Parameter row 2: EV bias
+        // Parameter row 2: EV bias + HDR headroom toggle
         LinearLayout rowEv = makeRow();
         for (float ev : EV_OPTIONS) {
             final float evf = ev;
@@ -181,6 +202,12 @@ public class MainActivity extends Activity {
             evButtons.add(b);
             rowEv.addView(b, chipLp(1f));
         }
+        hdrBtn = makeChip("HDR:1.8", v -> {
+            hdrOptionIdx = (hdrOptionIdx + 1) % HDR_STOPS_OPTIONS.length;
+            currentHdrHeadroom = HDR_STOPS_OPTIONS[hdrOptionIdx];
+            refreshButtons();
+        });
+        rowEv.addView(hdrBtn, chipLp(1.1f));
         panel.addView(rowEv);
 
         // Mode bar: STANDARD | FILM | VIDEO
@@ -266,6 +293,12 @@ public class MainActivity extends Activity {
         }
         dngBtn.setText(saveDng ? "DNG:ON" : "DNG:OFF");
         dngBtn.setBackgroundColor(saveDng ? Color.parseColor("#2E7D32") : Color.parseColor("#2A2A2A"));
+        hdrBtn.setText(currentHdrHeadroom > 0.01f
+                ? String.format(Locale.US, "HDR:%.1f", currentHdrHeadroom)
+                : "SDR:0.0");
+        hdrBtn.setBackgroundColor(currentHdrHeadroom > 0.01f
+                ? Color.parseColor("#E65100")
+                : Color.parseColor("#2A2A2A"));
         alphaBtn.setText(fullAiAlpha ? "α:Full" : "α:0.85");
         alphaBtn.setBackgroundColor(fullAiAlpha ? Color.parseColor("#6A1B9A") : Color.parseColor("#00695C"));
         for (int i = 0; i < MODES.length; i++) {
@@ -290,7 +323,7 @@ public class MainActivity extends Activity {
         }
         float aSh = fullAiAlpha ? 1.0f : 0.85f;
         float aHi = fullAiAlpha ? 1.0f : 0.15f;
-        if (camera.triggerBurstCapture(currentFrames, currentEvBias, aSh, aHi, saveDng)) {
+        if (camera.triggerBurstCapture(currentFrames, currentEvBias, aSh, aHi, currentHdrHeadroom, saveDng)) {
             updateShutterState();
         }
     }

@@ -85,16 +85,22 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     jfloat iso,
     jfloatArray j_as_shot_neutral,
     jfloatArray j_color_matrix1,
+    jfloatArray j_color_matrix2,
+    jfloatArray j_color_correction_transform,
     jobject j_lsc_buf,
     jint lsc_w,
     jint lsc_h,
     jint orientation_deg,
     jfloat alpha_shadow,
     jfloat alpha_highlight,
+    jfloat hdr_headroom_stops,
+    jfloat post_raw_boost,
     jboolean save_dng,
     jbyteArray j_dng_template,
     jobject j_out_rgba_buf,
+    jobject j_out_gainmap_buf,
     jintArray j_out_dims,
+    jfloatArray j_out_gm_params,
     jdoubleArray j_out_timings) {
     auto* h = reinterpret_cast<RawPipeHandle*>(handle_ptr);
     if (!h || !j_frame_bufs || !j_out_rgba_buf || !j_out_dims || !j_out_timings) {
@@ -152,6 +158,12 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     if (j_color_matrix1 && env->GetArrayLength(j_color_matrix1) >= 9) {
         env->GetFloatArrayRegion(j_color_matrix1, 0, 9, pcfg.color_matrix1);
     }
+    if (j_color_matrix2 && env->GetArrayLength(j_color_matrix2) >= 9) {
+        env->GetFloatArrayRegion(j_color_matrix2, 0, 9, pcfg.color_matrix2);
+    }
+    if (j_color_correction_transform && env->GetArrayLength(j_color_correction_transform) >= 9) {
+        env->GetFloatArrayRegion(j_color_correction_transform, 0, 9, pcfg.color_correction_transform);
+    }
     if (j_lsc_buf && lsc_w >= 2 && lsc_h >= 2) {
         pcfg.lsc_map = static_cast<const float*>(env->GetDirectBufferAddress(j_lsc_buf));
         pcfg.lsc_w = lsc_w;
@@ -160,6 +172,8 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     pcfg.orientation_deg = orientation_deg;
     pcfg.alpha_shadow = alpha_shadow;
     pcfg.alpha_highlight = alpha_highlight;
+    pcfg.hdr_headroom_stops = (j_out_gainmap_buf != nullptr) ? hdr_headroom_stops : 0.0f;
+    pcfg.post_raw_boost = post_raw_boost;
     pcfg.save_dng = (save_dng && j_dng_template != nullptr) ? 1 : 0;
 
     RawPipeOutput out = {};
@@ -185,6 +199,28 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
 
     jint dims[4] = {out.width, out.height, out.raw_width, out.raw_height};
     env->SetIntArrayRegion(j_out_dims, 0, 4, dims);
+
+    if (j_out_gainmap_buf && out.gainmap_r8_out && out.gainmap_w > 0 && out.gainmap_h > 0) {
+        auto* dst_gm = static_cast<uint8_t*>(env->GetDirectBufferAddress(j_out_gainmap_buf));
+        jlong gm_cap = env->GetDirectBufferCapacity(j_out_gainmap_buf);
+        const size_t gm_bytes = static_cast<size_t>(out.gainmap_w) * static_cast<size_t>(out.gainmap_h);
+        if (dst_gm && static_cast<jlong>(gm_bytes) <= gm_cap) {
+            std::memcpy(dst_gm, out.gainmap_r8_out, gm_bytes);
+        }
+    }
+    if (j_out_gm_params && env->GetArrayLength(j_out_gm_params) >= 8) {
+        jfloat gmp[8] = {
+            static_cast<jfloat>(out.gainmap_w),
+            static_cast<jfloat>(out.gainmap_h),
+            out.gm_ratio_min,
+            out.gm_ratio_max,
+            out.gm_gamma,
+            out.gm_offset_sdr,
+            out.gm_offset_hdr,
+            out.gm_headroom_stops
+        };
+        env->SetFloatArrayRegion(j_out_gm_params, 0, 8, gmp);
+    }
 
     jdouble tm[10] = {
         out.timings.cl_alloc_ms,

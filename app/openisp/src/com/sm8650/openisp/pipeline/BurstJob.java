@@ -16,12 +16,16 @@ public final class BurstJob {
     public final float zoomRatio;
     public final float[] asShotNeutral;
     public final float[] colorMatrix1;
+    public final float[] colorMatrix2;
+    public final float[] colorCorrectionTransform;
     public final ByteBuffer lscMapBuf;
     public final int lscW;
     public final int lscH;
     public final int orientationDeg;
     public final float alphaShadow;
     public final float alphaHighlight;
+    public final float hdrHeadroomStops;
+    public final float postRawBoost;
     public final boolean saveDng;
     public final byte[] dngTemplateBytes;
     public final long captureTimeMs;
@@ -40,12 +44,16 @@ public final class BurstJob {
             float zoomRatio,
             float[] asShotNeutral,
             float[] colorMatrix1,
+            float[] colorMatrix2,
+            float[] colorCorrectionTransform,
             ByteBuffer lscMapBuf,
             int lscW,
             int lscH,
             int orientationDeg,
             float alphaShadow,
             float alphaHighlight,
+            float hdrHeadroomStops,
+            float postRawBoost,
             boolean saveDng,
             byte[] dngTemplateBytes,
             long captureTimeMs) {
@@ -62,12 +70,16 @@ public final class BurstJob {
         this.zoomRatio = zoomRatio;
         this.asShotNeutral = asShotNeutral;
         this.colorMatrix1 = colorMatrix1;
+        this.colorMatrix2 = colorMatrix2;
+        this.colorCorrectionTransform = colorCorrectionTransform;
         this.lscMapBuf = lscMapBuf;
         this.lscW = lscW;
         this.lscH = lscH;
         this.orientationDeg = orientationDeg;
         this.alphaShadow = alphaShadow;
         this.alphaHighlight = alphaHighlight;
+        this.hdrHeadroomStops = hdrHeadroomStops;
+        this.postRawBoost = postRawBoost;
         this.saveDng = saveDng;
         this.dngTemplateBytes = dngTemplateBytes;
         this.captureTimeMs = captureTimeMs;

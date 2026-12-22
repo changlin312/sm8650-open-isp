@@ -18,6 +18,7 @@ import android.hardware.camera2.params.BlackLevelPattern;
 import android.hardware.camera2.params.ColorSpaceTransform;
 import android.hardware.camera2.params.LensShadingMap;
 import android.hardware.camera2.params.MeteringRectangle;
+import android.hardware.camera2.params.RggbChannelVector;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.ExifInterface;
 import android.media.Image;
@@ -82,6 +83,7 @@ public final class Camera2Controller {
     private float staticWhiteLevel = 1023.0f;
     private final float[] staticBlackLevel = {64f, 64f, 64f, 64f};
     private final float[] colorMatrix1 = new float[9];
+    private final float[] colorMatrix2 = new float[9];
     private int sensorOrientationDeg = 90;
 
     // Active burst synchronization
@@ -96,6 +98,8 @@ public final class Camera2Controller {
     private float lockedZoom = 1.0f;
     private float burstAlphaShadow = 0.85f;
     private float burstAlphaHighlight = 0.15f;
+    private float burstHdrHeadroomStops = 1.8f;
+    private float burstPostRawBoost = 1.0f;
     private boolean burstSaveDng = true;
 
     private ByteBuffer[] burstBuffers;
@@ -103,6 +107,7 @@ public final class Camera2Controller {
     private float[] burstBlackLevels;
     private float[] burstNoiseProfiles;
     private float[] burstAsShotNeutral;
+    private float[] burstCct;
     private ByteBuffer burstLscBuf;
     private int burstLscW = 0;
     private int burstLscH = 0;
@@ -259,19 +264,46 @@ public final class Camera2Controller {
         }
 
         ColorSpaceTransform ct1 = characteristics.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1);
-        if (ct1 != null) {
-            Rational[] els = new Rational[9];
-            ct1.copyElements(els, 0);
-            for (int i = 0; i < 9; i++) {
-                colorMatrix1[i] = (els[i] != null && els[i].getDenominator() != 0)
-                        ? els[i].floatValue() : 0f;
-            }
-        } else {
-            Arrays.fill(colorMatrix1, 0f);
-        }
+        readTransformToFloat9(ct1, colorMatrix1);
+        ColorSpaceTransform ct2 = characteristics.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2);
+        readTransformToFloat9(ct2, colorMatrix2);
 
         Integer orient = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
         sensorOrientationDeg = (orient != null) ? orient : 90;
+    }
+
+    private static void readTransformToFloat9(ColorSpaceTransform t, float[] out) {
+        if (t == null) {
+            Arrays.fill(out, 0f);
+            return;
+        }
+        Rational[] els = new Rational[9];
+        t.copyElements(els, 0);
+        for (int i = 0; i < 9; i++) {
+            out[i] = (els[i] != null && els[i].getDenominator() != 0)
+                    ? els[i].floatValue() : 0f;
+        }
+    }
+
+    private static float l1FromIdentity(float[] m) {
+        if (m == null || m.length < 9) return 0f;
+        float s = 0f;
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 3; c++) {
+                float id = (r == c) ? 1f : 0f;
+                float v = m[r * 3 + c];
+                if (!Float.isFinite(v)) return 0f;
+                s += Math.abs(v - id);
+            }
+        }
+        return s;
+    }
+
+    private static String fmtMat3(float[] m) {
+        if (m == null || m.length < 9) return "null";
+        return String.format(Locale.US,
+                "[%.3f,%.3f,%.3f;%.3f,%.3f,%.3f;%.3f,%.3f,%.3f]",
+                m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]);
     }
 
     private final CameraDevice.StateCallback stateCallback = new CameraDevice.StateCallback() {
@@ -422,6 +454,7 @@ public final class Camera2Controller {
             float evBias,
             float alphaShadow,
             float alphaHighlight,
+            float hdrHeadroomStops,
             boolean saveDng) {
         if (isCapturingBurst || cameraDevice == null || captureSession == null || characteristics == null) {
             return false;
@@ -462,6 +495,8 @@ public final class Camera2Controller {
             lockedZoom = zoom;
             burstAlphaShadow = alphaShadow;
             burstAlphaHighlight = alphaHighlight;
+            burstHdrHeadroomStops = hdrHeadroomStops;
+            burstPostRawBoost = 1.0f;
             burstSaveDng = saveDng;
 
             burstBuffers = new ByteBuffer[frameCount];
@@ -469,6 +504,7 @@ public final class Camera2Controller {
             burstBlackLevels = new float[frameCount * 4];
             burstNoiseProfiles = new float[frameCount * 6];
             burstAsShotNeutral = new float[]{0.5f, 1.0f, 0.6f};
+            burstCct = new float[9];
             burstLscBuf = null;
             burstLscW = 0;
             burstLscH = 0;
@@ -626,6 +662,10 @@ public final class Camera2Controller {
                 System.arraycopy(bl4, 0, burstBlackLevels, idx * 4, 4);
                 System.arraycopy(np6, 0, burstNoiseProfiles, idx * 6, 6);
                 if (idx == 0) {
+                    Integer prb = res.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
+                    if (prb != null && prb > 0) {
+                        burstPostRawBoost = prb / 100.0f;
+                    }
                     Rational[] ncp = res.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
                     if (ncp != null && ncp.length >= 3) {
                         for (int c = 0; c < 3; c++) {
@@ -633,6 +673,35 @@ public final class Camera2Controller {
                                     ? ncp[c].floatValue() : 1.0f;
                         }
                     }
+                    // Read per-frame dynamic COLOR_CORRECTION_TRANSFORM (with preview fallback)
+                    float[] bCct = new float[9];
+                    float[] pCct = new float[9];
+                    readTransformToFloat9(res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM), bCct);
+                    TotalCaptureResult prevRes = lastPreviewResult;
+                    if (prevRes != null) {
+                        readTransformToFloat9(prevRes.get(CaptureResult.COLOR_CORRECTION_TRANSFORM), pCct);
+                    }
+                    String selectedSrc;
+                    if (l1FromIdentity(bCct) > 0.05f) {
+                        System.arraycopy(bCct, 0, burstCct, 0, 9);
+                        selectedSrc = "BURST_CCT";
+                    } else if (l1FromIdentity(pCct) > 0.05f) {
+                        System.arraycopy(pCct, 0, burstCct, 0, 9);
+                        selectedSrc = "PREVIEW_CCT";
+                    } else {
+                        Arrays.fill(burstCct, 0f);
+                        selectedSrc = "FALLBACK_CM1_CM2";
+                    }
+                    RggbChannelVector awbG = res.get(CaptureResult.COLOR_CORRECTION_GAINS);
+                    String awbStr = (awbG != null)
+                            ? String.format(Locale.US, "[%.3f,%.3f,%.3f,%.3f]",
+                                    awbG.getRed(), awbG.getGreenEven(), awbG.getGreenOdd(), awbG.getBlue())
+                            : "null";
+                    Log.i(TAG, String.format(Locale.US,
+                            "OPENISP_COLOR_META src=%s asn=[%.4f,%.4f,%.4f] awb=%s burst_cct=%s preview_cct=%s",
+                            selectedSrc,
+                            burstAsShotNeutral[0], burstAsShotNeutral[1], burstAsShotNeutral[2],
+                            awbStr, fmtMat3(bCct), fmtMat3(pCct)));
                     LensShadingMap lsm = res.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP);
                     if (lsm != null && lsm.getColumnCount() >= 2 && lsm.getRowCount() >= 2) {
                         int count = lsm.getGainFactorCount();
@@ -696,12 +765,16 @@ public final class Camera2Controller {
                         lockedZoom,
                         burstAsShotNeutral,
                         colorMatrix1.clone(),
+                        colorMatrix2.clone(),
+                        burstCct != null ? burstCct.clone() : new float[9],
                         burstLscBuf,
                         burstLscW,
                         burstLscH,
                         sensorOrientationDeg,
                         burstAlphaShadow,
                         burstAlphaHighlight,
+                        burstHdrHeadroomStops,
+                        burstPostRawBoost,
                         burstSaveDng && burstDngTemplate != null,
                         burstDngTemplate,
                         burstStartMs);
