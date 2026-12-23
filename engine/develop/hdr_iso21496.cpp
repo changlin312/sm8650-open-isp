@@ -293,16 +293,72 @@ inline float sample_lsc_gain(const float* lsc_map, int lsc_w, int lsc_h,
     return g0 + (g1 - g0) * ty;
 }
 
-inline float sample_green_lsc_gain(const HdrDevelopParams& p, int gy, int gx,
-                                   float inv_wm1, float inv_hm1) {
+inline void sample_rgb_lsc_gains(const HdrDevelopParams& p, int gy, int gx,
+                                 float inv_wm1, float inv_hm1,
+                                 float& out_r, float& out_g, float& out_b) {
     if (!(p.lsc_map != nullptr && p.lsc_w >= 2 && p.lsc_h >= 2)) {
-        return 1.0f;
+        out_r = out_g = out_b = 1.0f;
+        return;
     }
     const float u = static_cast<float>(gx) * inv_wm1;
     const float v = static_cast<float>(gy) * inv_hm1;
+    out_r = std::max(0.25f, sample_lsc_gain(p.lsc_map, p.lsc_w, p.lsc_h, u, v, 0));
     const float g1 = sample_lsc_gain(p.lsc_map, p.lsc_w, p.lsc_h, u, v, 1);
     const float g2 = sample_lsc_gain(p.lsc_map, p.lsc_w, p.lsc_h, u, v, 2);
-    return std::max(0.25f, 0.5f * (g1 + g2));
+    out_g = std::max(0.25f, 0.5f * (g1 + g2));
+    out_b = std::max(0.25f, sample_lsc_gain(p.lsc_map, p.lsc_w, p.lsc_h, u, v, 3));
+}
+
+// Chroma-aware highlight reconstruction in WB camera RGB space:
+// - 0 channels clipped: untouched.
+// - Single-channel clip (e.g. G clipped while R/B unsaturated): extrapolates the clipped
+//   channel upward from unsaturated channels (>= 0.5*(rw+bw) for G), preserving +0.6~1.0 EV
+//   highlight detail & sky/sunset hue while mathematically preventing G < min(R,B) magenta.
+// - All 3 channels clipped: smoothly converges to neutral (max_ch, max_ch, max_ch) with
+//   full linear headroom preserved for HNCS shoulder & ISO 21496-1 Gain Map.
+inline void reconstruct_highlight_wb(float& rw, float& gw, float& bw,
+                                     float inv_wb_r, float inv_wb_g, float inv_wb_b,
+                                     float inv_r_lsc, float inv_g_lsc, float inv_b_lsc) {
+    const float r_pre = rw * inv_wb_r * inv_r_lsc;
+    const float g_pre = gw * inv_wb_g * inv_g_lsc;
+    const float b_pre = bw * inv_wb_b * inv_b_lsc;
+
+    constexpr float kClipLo = 0.92f;
+    constexpr float kClipHi = 0.985f;
+    const float cr = smoothstep(kClipLo, kClipHi, r_pre);
+    const float cg = smoothstep(kClipLo, kClipHi, g_pre);
+    const float cb = smoothstep(kClipLo, kClipHi, b_pre);
+    if (cr <= 0.0f && cg <= 0.0f && cb <= 0.0f) return;
+
+    const float max_ch = std::max(rw, std::max(gw, bw));
+    const float c_all = std::min(cr, std::min(cg, cb));
+
+    float r_rec = rw;
+    float g_rec = gw;
+    float b_rec = bw;
+
+    if (cg > 0.0f) {
+        const float g_mid = std::max(gw, 0.5f * (rw + bw));
+        const float g_target = lerpf(g_mid, max_ch, std::max(cr, cb));
+        g_rec = lerpf(gw, g_target, cg);
+    }
+    if (cr > 0.0f) {
+        const float r_target = std::max(rw, lerpf(std::max(g_rec, bw), max_ch, cb));
+        r_rec = lerpf(rw, r_target, cr);
+    }
+    if (cb > 0.0f) {
+        const float b_target = std::max(bw, lerpf(std::max(g_rec, rw), max_ch, cr));
+        b_rec = lerpf(bw, b_target, cb);
+    }
+    if (c_all > 0.0f) {
+        const float white_lvl = std::max(r_rec, std::max(g_rec, b_rec));
+        r_rec = lerpf(r_rec, white_lvl, c_all);
+        g_rec = lerpf(g_rec, white_lvl, c_all);
+        b_rec = lerpf(b_rec, white_lvl, c_all);
+    }
+    rw = r_rec;
+    gw = g_rec;
+    bw = b_rec;
 }
 
 inline void malvar_demosaic_pixel(const float* src, int W, int H, int y, int x, int cfa_id,
@@ -468,7 +524,9 @@ bool develop_linear_display_p3_f32(const float* bayer_01,
 
     float wb_r, wb_g, wb_b;
     compute_normalized_wb_gains(p.as_shot_neutral, wb_r, wb_g, wb_b);
+    const float inv_wb_r = 1.0f / std::max(wb_r, 1e-4f);
     const float inv_wb_g = 1.0f / std::max(wb_g, 1e-4f);
+    const float inv_wb_b = 1.0f / std::max(wb_b, 1e-4f);
 
     float ccm[9];
     const int ccm_mode = build_wb_cam_to_display_p3_matrix(p, ccm);
@@ -490,7 +548,7 @@ bool develop_linear_display_p3_f32(const float* bayer_01,
             rcd_demosaic_wb_band(src, W, H, cfa_id, wb_r, wb_g, wb_b,
                                  cy0 + ly0, cy0 + ly1, cx0, cx0 + cw,
                                  chunk_rgb.data(),
-                                 p.fcs_strength, p.fcs_sigma_uv);
+                                 p.fcs_strength, p.fcs_sigma_uv, p.defringe_strength);
             for (int r = 0; r < chunk_h; ++r) {
                 const int gy = cy0 + ly0 + r;
                 const float* srow = chunk_rgb.data() + static_cast<size_t>(r) * cw * 3;
@@ -499,15 +557,10 @@ bool develop_linear_display_p3_f32(const float* bayer_01,
                     float rw = srow[x * 3 + 0];
                     float gw = srow[x * 3 + 1];
                     float bw = srow[x * 3 + 2];
-                    const float inv_g_lsc = has_lsc
-                        ? (1.0f / sample_green_lsc_gain(p, gy, cx0 + x, inv_wm1, inv_hm1))
-                        : 1.0f;
-                    const float g_pre_lsc = gw * inv_wb_g * inv_g_lsc;
-                    float clip_t = smoothstep(0.92f, 0.995f, g_pre_lsc);
-                    if (clip_t > 0.0f) {
-                        rw = lerpf(rw, std::min(rw, gw), clip_t);
-                        bw = lerpf(bw, std::min(bw, gw), clip_t);
-                    }
+                    float lr = 1.0f, lg = 1.0f, lb = 1.0f;
+                    if (has_lsc) sample_rgb_lsc_gains(p, gy, cx0 + x, inv_wm1, inv_hm1, lr, lg, lb);
+                    reconstruct_highlight_wb(rw, gw, bw, inv_wb_r, inv_wb_g, inv_wb_b,
+                                             1.0f / lr, 1.0f / lg, 1.0f / lb);
                     dst[x * 3 + 0] = std::max(0.0f, ccm[0] * rw + ccm[1] * gw + ccm[2] * bw);
                     dst[x * 3 + 1] = std::max(0.0f, ccm[3] * rw + ccm[4] * gw + ccm[5] * bw);
                     dst[x * 3 + 2] = std::max(0.0f, ccm[6] * rw + ccm[7] * gw + ccm[8] * bw);
@@ -564,7 +617,9 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     // Highlight-safe WB gains normalized by min(wb) (G=1.0 on HP3)
     float wb_r, wb_g, wb_b;
     compute_normalized_wb_gains(p.as_shot_neutral, wb_r, wb_g, wb_b);
+    const float inv_wb_r = 1.0f / std::max(wb_r, 1e-4f);
     const float inv_wb_g = 1.0f / std::max(wb_g, 1e-4f);
+    const float inv_wb_b = 1.0f / std::max(wb_b, 1e-4f);
 
     float ccm[9];
     const int ccm_mode_used = build_wb_cam_to_display_p3_matrix(p, ccm);
@@ -575,16 +630,11 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     const float inv_hm1 = (H > 1) ? (1.0f / static_cast<float>(H - 1)) : 0.0f;
     const bool has_lsc = (p.lsc_map != nullptr && p.lsc_w >= 2 && p.lsc_h >= 2);
 
-    auto wb_to_p3_luma = [&](float rw, float gw, float bw, float inv_g_lsc,
+    auto wb_to_p3_luma = [&](float rw, float gw, float bw,
+                             float inv_r_lsc, float inv_g_lsc, float inv_b_lsc,
                              float& pr, float& pg, float& pb, float& y_p3) {
-        // Smooth magenta-clip guard only near pre-LSC sensor green saturation
-        // (avoids false triggering when corner LSC gain > 1.0 lifts unsaturated highlights)
-        const float g_pre_lsc = gw * inv_wb_g * inv_g_lsc;
-        float clip_t = smoothstep(0.92f, 0.995f, g_pre_lsc);
-        if (clip_t > 0.0f) {
-            rw = lerpf(rw, std::min(rw, gw), clip_t);
-            bw = lerpf(bw, std::min(bw, gw), clip_t);
-        }
+        reconstruct_highlight_wb(rw, gw, bw, inv_wb_r, inv_wb_g, inv_wb_b,
+                                 inv_r_lsc, inv_g_lsc, inv_b_lsc);
         pr = std::max(0.0f, ccm[0] * rw + ccm[1] * gw + ccm[2] * bw);
         pg = std::max(0.0f, ccm[3] * rw + ccm[4] * gw + ccm[5] * bw);
         pb = std::max(0.0f, ccm[6] * rw + ccm[7] * gw + ccm[8] * bw);
@@ -600,13 +650,12 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         for (int lx = 0; lx < cw; lx += step_x) {
             float rc, gc, bc, pr, pg, pb, yp;
             malvar_demosaic_pixel(src, W, H, cy0 + ly, cx0 + lx, cfa_id, rc, gc, bc);
-            const float inv_g_lsc = has_lsc
-                ? (1.0f / sample_green_lsc_gain(p, cy0 + ly, cx0 + lx, inv_wm1, inv_hm1))
-                : 1.0f;
+            float lr = 1.0f, lg = 1.0f, lb = 1.0f;
+            if (has_lsc) sample_rgb_lsc_gains(p, cy0 + ly, cx0 + lx, inv_wm1, inv_hm1, lr, lg, lb);
             wb_to_p3_luma(std::max(0.0f, rc) * wb_r,
                           std::max(0.0f, gc) * wb_g,
                           std::max(0.0f, bc) * wb_b,
-                          inv_g_lsc,
+                          1.0f / lr, 1.0f / lg, 1.0f / lb,
                           pr, pg, pb, yp);
             samples.push_back(yp);
         }
@@ -656,9 +705,11 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         out_gm.headroom_stops = std::log2(ratio_max);
     }
 
-    auto eval_wb_pixel = [&](float rw, float gw, float bw, float inv_g_lsc, float& out_gnorm) -> uint32_t {
+    auto eval_wb_pixel = [&](float rw, float gw, float bw,
+                             float inv_r_lsc, float inv_g_lsc, float inv_b_lsc,
+                             float& out_gnorm) -> uint32_t {
         float pr, pg, pb, yp;
-        wb_to_p3_luma(rw, gw, bw, inv_g_lsc, pr, pg, pb, yp);
+        wb_to_p3_luma(rw, gw, bw, inv_r_lsc, inv_g_lsc, inv_b_lsc, pr, pg, pb, yp);
 
         const float xv = luminance_to_x(yp);
         const float y_sdr = hncs_sdr_curve(xv);
@@ -745,7 +796,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
             rcd_demosaic_wb_band(src, W, H, cfa_id, wb_r, wb_g, wb_b,
                                  cy0 + cy_blk, cy0 + cy_blk_end, cx0, cx0 + cw,
                                  chunk_rgb.data(),
-                                 p.fcs_strength, p.fcs_sigma_uv);
+                                 p.fcs_strength, p.fcs_sigma_uv, p.defringe_strength);
 
             if (rot == 90 || rot == 270) {
                 uint32_t blk[32][32];
@@ -760,10 +811,10 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                             const float* srow = chunk_rgb.data() + static_cast<size_t>(r0 + ly) * cw * 3;
                             for (int lx = 0; lx < bw; ++lx) {
                                 const size_t si = static_cast<size_t>(bx + lx) * 3;
-                                const float inv_g_lsc = has_lsc
-                                    ? (1.0f / sample_green_lsc_gain(p, gy, cx0 + bx + lx, inv_wm1, inv_hm1))
-                                    : 1.0f;
-                                blk[ly][lx] = eval_wb_pixel(srow[si], srow[si + 1], srow[si + 2], inv_g_lsc, gblk[ly][lx]);
+                                float lr = 1.0f, lg = 1.0f, lb = 1.0f;
+                                if (has_lsc) sample_rgb_lsc_gains(p, gy, cx0 + bx + lx, inv_wm1, inv_hm1, lr, lg, lb);
+                                blk[ly][lx] = eval_wb_pixel(srow[si], srow[si + 1], srow[si + 2],
+                                                            1.0f / lr, 1.0f / lg, 1.0f / lb, gblk[ly][lx]);
                             }
                         }
                         if (rot == 90) {
@@ -819,14 +870,16 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                     uint32_t* d1 = dst_u32 + static_cast<size_t>(ch - 2 - y) * ow;
                     for (int x = 0; x < cw; ++x) {
                         const size_t si = static_cast<size_t>(x) * 3;
-                        const float inv_g_lsc0 = has_lsc
-                            ? (1.0f / sample_green_lsc_gain(p, cy0 + y, cx0 + x, inv_wm1, inv_hm1))
-                            : 1.0f;
-                        const float inv_g_lsc1 = has_lsc
-                            ? (1.0f / sample_green_lsc_gain(p, cy0 + y + 1, cx0 + x, inv_wm1, inv_hm1))
-                            : 1.0f;
-                        d0[cw - 1 - x] = eval_wb_pixel(s0[si], s0[si + 1], s0[si + 2], inv_g_lsc0, gr0[x]);
-                        d1[cw - 1 - x] = eval_wb_pixel(s1[si], s1[si + 1], s1[si + 2], inv_g_lsc1, gr1[x]);
+                        float lr0 = 1.0f, lg0 = 1.0f, lb0 = 1.0f;
+                        float lr1 = 1.0f, lg1 = 1.0f, lb1 = 1.0f;
+                        if (has_lsc) {
+                            sample_rgb_lsc_gains(p, cy0 + y, cx0 + x, inv_wm1, inv_hm1, lr0, lg0, lb0);
+                            sample_rgb_lsc_gains(p, cy0 + y + 1, cx0 + x, inv_wm1, inv_hm1, lr1, lg1, lb1);
+                        }
+                        d0[cw - 1 - x] = eval_wb_pixel(s0[si], s0[si + 1], s0[si + 2],
+                                                       1.0f / lr0, 1.0f / lg0, 1.0f / lb0, gr0[x]);
+                        d1[cw - 1 - x] = eval_wb_pixel(s1[si], s1[si + 1], s1[si + 2],
+                                                       1.0f / lr1, 1.0f / lg1, 1.0f / lb1, gr1[x]);
                     }
                     if (hdr_on) {
                         uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(gm_raw_h - 1 - (y / 2)) * gm_ow;
@@ -847,14 +900,16 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                     uint32_t* d1 = dst_u32 + static_cast<size_t>(y + 1) * ow;
                     for (int x = 0; x < cw; ++x) {
                         const size_t si = static_cast<size_t>(x) * 3;
-                        const float inv_g_lsc0 = has_lsc
-                            ? (1.0f / sample_green_lsc_gain(p, cy0 + y, cx0 + x, inv_wm1, inv_hm1))
-                            : 1.0f;
-                        const float inv_g_lsc1 = has_lsc
-                            ? (1.0f / sample_green_lsc_gain(p, cy0 + y + 1, cx0 + x, inv_wm1, inv_hm1))
-                            : 1.0f;
-                        d0[x] = eval_wb_pixel(s0[si], s0[si + 1], s0[si + 2], inv_g_lsc0, gr0[x]);
-                        d1[x] = eval_wb_pixel(s1[si], s1[si + 1], s1[si + 2], inv_g_lsc1, gr1[x]);
+                        float lr0 = 1.0f, lg0 = 1.0f, lb0 = 1.0f;
+                        float lr1 = 1.0f, lg1 = 1.0f, lb1 = 1.0f;
+                        if (has_lsc) {
+                            sample_rgb_lsc_gains(p, cy0 + y, cx0 + x, inv_wm1, inv_hm1, lr0, lg0, lb0);
+                            sample_rgb_lsc_gains(p, cy0 + y + 1, cx0 + x, inv_wm1, inv_hm1, lr1, lg1, lb1);
+                        }
+                        d0[x] = eval_wb_pixel(s0[si], s0[si + 1], s0[si + 2],
+                                              1.0f / lr0, 1.0f / lg0, 1.0f / lb0, gr0[x]);
+                        d1[x] = eval_wb_pixel(s1[si], s1[si + 1], s1[si + 2],
+                                              1.0f / lr1, 1.0f / lg1, 1.0f / lb1, gr1[x]);
                     }
                     if (hdr_on) {
                         uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(y / 2) * gm_ow;

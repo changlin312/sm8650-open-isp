@@ -558,9 +558,11 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         if (use_isz || eff_dz >= 1.5f) {
             hp.fcs_strength = 1.0f;
             hp.fcs_sigma_uv = 0.08f;
+            hp.defringe_strength = 0.85f;
         } else {
             hp.fcs_strength = 0.45f;
             hp.fcs_sigma_uv = 0.06f;
+            hp.defringe_strength = (active_slot == 2) ? 0.85f : 0.75f;
         }
         fcs_log = hp.fcs_strength;
 

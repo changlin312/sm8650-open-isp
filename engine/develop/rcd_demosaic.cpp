@@ -55,6 +55,12 @@ inline float median9(float a0, float a1, float a2,
     return a4;
 }
 
+inline float smoothstep_rcd(float e0, float e1, float x) {
+    float t = (x - e0) / std::max(1e-6f, e1 - e0);
+    t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 }  // namespace
 
 void rcd_demosaic_wb_band(const float* src_bayer,
@@ -63,17 +69,21 @@ void rcd_demosaic_wb_band(const float* src_bayer,
                           int y0, int y1, int x0, int x1,
                           float* out_rgb_wb,
                           float fcs_strength,
-                          float fcs_sigma_uv) {
+                          float fcs_sigma_uv,
+                          float defringe_strength) {
     if (!src_bayer || !out_rgb_wb || W < 4 || H < 4 || y1 <= y0 || x1 <= x0) return;
 
     fcs_strength = std::min(1.0f, std::max(0.0f, fcs_strength));
     fcs_sigma_uv = std::max(0.01f, fcs_sigma_uv);
+    defringe_strength = std::min(1.0f, std::max(0.0f, defringe_strength));
     const bool do_fcs = (fcs_strength > 1e-4f);
+    const bool do_defringe = (defringe_strength > 1e-4f);
+    const bool do_chroma_pass = (do_fcs || do_defringe);
 
     const int cid = cfa_id & 3;
     const float wb_tbl[4] = {wb_r, wb_g, wb_g, wb_b};
 
-    const int kHalo = do_fcs ? 12 : 8;
+    const int kHalo = do_chroma_pass ? 12 : 8;
     constexpr float kEps = 1e-10f;
 
     const int wy0 = std::max(0, y0 - kHalo);
@@ -545,7 +555,7 @@ void rcd_demosaic_wb_band(const float* src_bayer,
         B_val = std::max(0.0f, G_C + (1.0f - vhd) * cdB_V + vhd * cdB_H);
     };
 
-    if (!do_fcs) {
+    if (!do_chroma_pass) {
         for (int gy = y0; gy < y1; ++gy) {
             const int ly = gy - wy0;
             const bool interior_y = (ly >= 1 && ly < wh - 1 && ww >= 3);
@@ -601,6 +611,82 @@ void rcd_demosaic_wb_band(const float* src_bayer,
             u_buf[idx] = Cb / denom;
             v_buf[idx] = Cr / denom;
         }
+    }
+
+    // Pass 6a-defringe: Luma-preserving highlight-edge purple/CA defringe in (u, v)
+    // Uses separable 5-tap local Y_max/Y_min to isolate backlit high-contrast edges
+    // so uniform purple/magenta objects (flowers, signs) remain 100% untouched.
+    if (do_defringe) {
+        std::vector<float> ymax_h(n_win), ymin_h(n_win);
+        for (int ly = 0; ly < wh; ++ly) {
+            const size_t row = static_cast<size_t>(ly) * ww;
+            const float* yr = y_buf.data() + row;
+            for (int lx = 0; lx < ww; ++lx) {
+                float mx = yr[lx], mn = yr[lx];
+                for (int dx = -2; dx <= 2; ++dx) {
+                    float v = yr[clamp_i(lx + dx, 0, ww - 1)];
+                    if (v > mx) mx = v;
+                    if (v < mn) mn = v;
+                }
+                ymax_h[row + lx] = mx;
+                ymin_h[row + lx] = mn;
+            }
+        }
+        for (int ly = 0; ly < wh; ++ly) {
+            const size_t row = static_cast<size_t>(ly) * ww;
+            for (int lx = 0; lx < ww; ++lx) {
+                float mx = ymax_h[row + lx], mn = ymin_h[row + lx];
+                for (int dy = -2; dy <= 2; ++dy) {
+                    const size_t nrow = static_cast<size_t>(clamp_i(ly + dy, 0, wh - 1)) * ww;
+                    float vmx = ymax_h[nrow + lx];
+                    float vmn = ymin_h[nrow + lx];
+                    if (vmx > mx) mx = vmx;
+                    if (vmn < mn) mn = vmn;
+                }
+                const float contrast = mx - mn;
+                const float w_edge = smoothstep_rcd(0.18f, 0.42f, contrast) *
+                                     smoothstep_rcd(0.45f, 0.80f, mx);
+                if (w_edge > 1e-4f) {
+                    const size_t idx = row + lx;
+                    const float u = u_buf[idx];
+                    const float v = v_buf[idx];
+                    // Purple/magenta axial/blooming fringe: both Cb>0 (B>G) and Cr>0 (R>G)
+                    const float w_purple = smoothstep_rcd(0.015f, 0.12f, std::min(u, v));
+                    // Green/cyan opposite lateral CA fringe on extreme highlight edges
+                    const float w_green = 0.45f * smoothstep_rcd(0.03f, 0.18f, std::min(-u, -v)) *
+                                          smoothstep_rcd(0.30f, 0.55f, contrast);
+                    const float atten = std::min(0.92f, defringe_strength * w_edge * std::max(w_purple, w_green));
+                    if (atten > 0.0f) {
+                        u_buf[idx] = u * (1.0f - atten);
+                        v_buf[idx] = v * (1.0f - atten);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!do_fcs) {
+        for (int gy = y0; gy < y1; ++gy) {
+            const int ly = gy - wy0;
+            const size_t row = static_cast<size_t>(ly) * ww;
+            float* dst = out_rgb_wb + static_cast<size_t>(gy - y0) * out_w * 3;
+            for (int gx = x0; gx < x1; ++gx) {
+                const int lx = gx - wx0;
+                const size_t idx = row + lx;
+                const float Y = y_buf[idx];
+                const float denom = std::max(Y, 0.02f);
+                const float Cb2 = u_buf[idx] * denom;
+                const float Cr2 = v_buf[idx] * denom;
+                const float R_s = std::max(0.0f, Y + 1.402000f * Cr2);
+                const float G_s = std::max(0.0f, Y - 0.344136f * Cb2 - 0.714136f * Cr2);
+                const float B_s = std::max(0.0f, Y + 1.772000f * Cb2);
+                const size_t oidx = static_cast<size_t>(gx - x0) * 3;
+                dst[oidx + 0] = R_s * R_s;
+                dst[oidx + 1] = G_s * G_s;
+                dst[oidx + 2] = B_s * B_s;
+            }
+        }
+        return;
     }
 
     // Pass 6b: 3x3 exact median filter on relative chromaticity (u, v)

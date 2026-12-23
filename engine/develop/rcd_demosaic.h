@@ -11,12 +11,15 @@ namespace sm8650 {
 // When fcs_strength > 0, applies luma-invariant, exposure-invariant chroma
 // false-color suppression (3x3 exact median + separable 5-tap rational chroma
 // bilateral) in sqrt-WB relative chromaticity space prior to CCM/saturation.
+// When defringe_strength > 0, suppresses purple/magenta and CA fringes along
+// high-contrast highlight edges while preserving luma sharpness and uniform colors.
 void rcd_demosaic_wb_band(const float* src_bayer,
                           int W, int H, int cfa_id,
                           float wb_r, float wb_g, float wb_b,
                           int y0, int y1, int x0, int x1,
                           float* out_rgb_wb,
                           float fcs_strength = 0.0f,
-                          float fcs_sigma_uv = 0.08f);
+                          float fcs_sigma_uv = 0.08f,
+                          float defringe_strength = 0.0f);
 
 }  // namespace sm8650
