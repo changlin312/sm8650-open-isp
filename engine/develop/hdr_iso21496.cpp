@@ -293,6 +293,18 @@ inline float sample_lsc_gain(const float* lsc_map, int lsc_w, int lsc_h,
     return g0 + (g1 - g0) * ty;
 }
 
+inline float sample_green_lsc_gain(const HdrDevelopParams& p, int gy, int gx,
+                                   float inv_wm1, float inv_hm1) {
+    if (!(p.lsc_map != nullptr && p.lsc_w >= 2 && p.lsc_h >= 2)) {
+        return 1.0f;
+    }
+    const float u = static_cast<float>(gx) * inv_wm1;
+    const float v = static_cast<float>(gy) * inv_hm1;
+    const float g1 = sample_lsc_gain(p.lsc_map, p.lsc_w, p.lsc_h, u, v, 1);
+    const float g2 = sample_lsc_gain(p.lsc_map, p.lsc_w, p.lsc_h, u, v, 2);
+    return std::max(0.25f, 0.5f * (g1 + g2));
+}
+
 inline void malvar_demosaic_pixel(const float* src, int W, int H, int y, int x, int cfa_id,
                                   float& r_cam, float& g_cam, float& b_cam) {
     const int ym2 = clamp_i(y - 2, 0, H - 1);
@@ -463,6 +475,10 @@ bool develop_linear_display_p3_f32(const float* bayer_01,
     if (out_ccm_mode) *out_ccm_mode = ccm_mode;
     if (out_resolved_p3_matrix) std::memcpy(out_resolved_p3_matrix, ccm, sizeof(ccm));
 
+    const float inv_wm1 = (W > 1) ? (1.0f / static_cast<float>(W - 1)) : 0.0f;
+    const float inv_hm1 = (H > 1) ? (1.0f / static_cast<float>(H - 1)) : 0.0f;
+    const bool has_lsc = (p.lsc_map != nullptr && p.lsc_w >= 2 && p.lsc_h >= 2);
+
     const int n_threads = std::min<int>(6, std::max<int>(1, ch / 64));
     auto worker = [&](int t) {
         const int ly_start = (ch * t) / n_threads;
@@ -476,13 +492,18 @@ bool develop_linear_display_p3_f32(const float* bayer_01,
                                  chunk_rgb.data(),
                                  p.fcs_strength, p.fcs_sigma_uv);
             for (int r = 0; r < chunk_h; ++r) {
+                const int gy = cy0 + ly0 + r;
                 const float* srow = chunk_rgb.data() + static_cast<size_t>(r) * cw * 3;
                 float* dst = out_p3_rgb_f32 + static_cast<size_t>(ly0 + r) * cw * 3;
                 for (int x = 0; x < cw; ++x) {
                     float rw = srow[x * 3 + 0];
                     float gw = srow[x * 3 + 1];
                     float bw = srow[x * 3 + 2];
-                    float clip_t = smoothstep(0.92f, 0.995f, gw * inv_wb_g);
+                    const float inv_g_lsc = has_lsc
+                        ? (1.0f / sample_green_lsc_gain(p, gy, cx0 + x, inv_wm1, inv_hm1))
+                        : 1.0f;
+                    const float g_pre_lsc = gw * inv_wb_g * inv_g_lsc;
+                    float clip_t = smoothstep(0.92f, 0.995f, g_pre_lsc);
                     if (clip_t > 0.0f) {
                         rw = lerpf(rw, std::min(rw, gw), clip_t);
                         bw = lerpf(bw, std::min(bw, gw), clip_t);
@@ -550,10 +571,16 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     out_gm.ccm_mode_used = ccm_mode_used;
     std::memcpy(out_gm.resolved_p3_matrix, ccm, sizeof(ccm));
 
-    auto wb_to_p3_luma = [&](float rw, float gw, float bw,
+    const float inv_wm1 = (W > 1) ? (1.0f / static_cast<float>(W - 1)) : 0.0f;
+    const float inv_hm1 = (H > 1) ? (1.0f / static_cast<float>(H - 1)) : 0.0f;
+    const bool has_lsc = (p.lsc_map != nullptr && p.lsc_w >= 2 && p.lsc_h >= 2);
+
+    auto wb_to_p3_luma = [&](float rw, float gw, float bw, float inv_g_lsc,
                              float& pr, float& pg, float& pb, float& y_p3) {
-        // Smooth magenta-clip guard only near sensor green saturation
-        float clip_t = smoothstep(0.92f, 0.995f, gw * inv_wb_g);
+        // Smooth magenta-clip guard only near pre-LSC sensor green saturation
+        // (avoids false triggering when corner LSC gain > 1.0 lifts unsaturated highlights)
+        const float g_pre_lsc = gw * inv_wb_g * inv_g_lsc;
+        float clip_t = smoothstep(0.92f, 0.995f, g_pre_lsc);
         if (clip_t > 0.0f) {
             rw = lerpf(rw, std::min(rw, gw), clip_t);
             bw = lerpf(bw, std::min(bw, gw), clip_t);
@@ -573,9 +600,13 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         for (int lx = 0; lx < cw; lx += step_x) {
             float rc, gc, bc, pr, pg, pb, yp;
             malvar_demosaic_pixel(src, W, H, cy0 + ly, cx0 + lx, cfa_id, rc, gc, bc);
+            const float inv_g_lsc = has_lsc
+                ? (1.0f / sample_green_lsc_gain(p, cy0 + ly, cx0 + lx, inv_wm1, inv_hm1))
+                : 1.0f;
             wb_to_p3_luma(std::max(0.0f, rc) * wb_r,
                           std::max(0.0f, gc) * wb_g,
                           std::max(0.0f, bc) * wb_b,
+                          inv_g_lsc,
                           pr, pg, pb, yp);
             samples.push_back(yp);
         }
@@ -625,9 +656,9 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         out_gm.headroom_stops = std::log2(ratio_max);
     }
 
-    auto eval_wb_pixel = [&](float rw, float gw, float bw, float& out_gnorm) -> uint32_t {
+    auto eval_wb_pixel = [&](float rw, float gw, float bw, float inv_g_lsc, float& out_gnorm) -> uint32_t {
         float pr, pg, pb, yp;
-        wb_to_p3_luma(rw, gw, bw, pr, pg, pb, yp);
+        wb_to_p3_luma(rw, gw, bw, inv_g_lsc, pr, pg, pb, yp);
 
         const float xv = luminance_to_x(yp);
         const float y_sdr = hncs_sdr_curve(xv);
@@ -725,10 +756,14 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                     for (int bx = 0; bx < cw; bx += 32) {
                         const int bw = std::min(32, cw - bx);
                         for (int ly = 0; ly < bh; ++ly) {
+                            const int gy = cy0 + by + ly;
                             const float* srow = chunk_rgb.data() + static_cast<size_t>(r0 + ly) * cw * 3;
                             for (int lx = 0; lx < bw; ++lx) {
                                 const size_t si = static_cast<size_t>(bx + lx) * 3;
-                                blk[ly][lx] = eval_wb_pixel(srow[si], srow[si + 1], srow[si + 2], gblk[ly][lx]);
+                                const float inv_g_lsc = has_lsc
+                                    ? (1.0f / sample_green_lsc_gain(p, gy, cx0 + bx + lx, inv_wm1, inv_hm1))
+                                    : 1.0f;
+                                blk[ly][lx] = eval_wb_pixel(srow[si], srow[si + 1], srow[si + 2], inv_g_lsc, gblk[ly][lx]);
                             }
                         }
                         if (rot == 90) {
@@ -784,8 +819,14 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                     uint32_t* d1 = dst_u32 + static_cast<size_t>(ch - 2 - y) * ow;
                     for (int x = 0; x < cw; ++x) {
                         const size_t si = static_cast<size_t>(x) * 3;
-                        d0[cw - 1 - x] = eval_wb_pixel(s0[si], s0[si + 1], s0[si + 2], gr0[x]);
-                        d1[cw - 1 - x] = eval_wb_pixel(s1[si], s1[si + 1], s1[si + 2], gr1[x]);
+                        const float inv_g_lsc0 = has_lsc
+                            ? (1.0f / sample_green_lsc_gain(p, cy0 + y, cx0 + x, inv_wm1, inv_hm1))
+                            : 1.0f;
+                        const float inv_g_lsc1 = has_lsc
+                            ? (1.0f / sample_green_lsc_gain(p, cy0 + y + 1, cx0 + x, inv_wm1, inv_hm1))
+                            : 1.0f;
+                        d0[cw - 1 - x] = eval_wb_pixel(s0[si], s0[si + 1], s0[si + 2], inv_g_lsc0, gr0[x]);
+                        d1[cw - 1 - x] = eval_wb_pixel(s1[si], s1[si + 1], s1[si + 2], inv_g_lsc1, gr1[x]);
                     }
                     if (hdr_on) {
                         uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(gm_raw_h - 1 - (y / 2)) * gm_ow;
@@ -806,8 +847,14 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                     uint32_t* d1 = dst_u32 + static_cast<size_t>(y + 1) * ow;
                     for (int x = 0; x < cw; ++x) {
                         const size_t si = static_cast<size_t>(x) * 3;
-                        d0[x] = eval_wb_pixel(s0[si], s0[si + 1], s0[si + 2], gr0[x]);
-                        d1[x] = eval_wb_pixel(s1[si], s1[si + 1], s1[si + 2], gr1[x]);
+                        const float inv_g_lsc0 = has_lsc
+                            ? (1.0f / sample_green_lsc_gain(p, cy0 + y, cx0 + x, inv_wm1, inv_hm1))
+                            : 1.0f;
+                        const float inv_g_lsc1 = has_lsc
+                            ? (1.0f / sample_green_lsc_gain(p, cy0 + y + 1, cx0 + x, inv_wm1, inv_hm1))
+                            : 1.0f;
+                        d0[x] = eval_wb_pixel(s0[si], s0[si + 1], s0[si + 2], inv_g_lsc0, gr0[x]);
+                        d1[x] = eval_wb_pixel(s1[si], s1[si + 1], s1[si + 2], inv_g_lsc1, gr1[x]);
                     }
                     if (hdr_on) {
                         uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(y / 2) * gm_ow;
