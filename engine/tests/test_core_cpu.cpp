@@ -1108,6 +1108,88 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 16. Test IQ Q4: Sub-pixel Parabolic Alignment + Fourier Phase-Shift MFSR Fusion
+    {
+        const int W = 128, H = 128;
+        constexpr double kTwoPi = 6.28318530717958647692;
+        std::vector<sm8650::RawImage> burst(4);
+        const float shifts_x[4] = {0.0f, 0.40f, -0.35f, 0.45f};
+        const float shifts_y[4] = {0.0f, -0.30f, 0.40f, 0.35f};
+        // High-frequency grating + realistic ISO 1600 noise floor to test true sub-pixel merge gain
+        std::vector<float> clean_ref(W * H);
+        uint32_t rng = 0x12345678u;
+        auto next_noise = [&]() -> float {
+            // Fast 3-uniform sum -> approx zero-mean Gaussian with std ~ 0.012
+            float s = 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                rng = rng * 1664525u + 1013904223u;
+                s += static_cast<float>(rng >> 8) * (1.0f / 16777216.0f) - 0.5f;
+            }
+            return s * 0.024f;
+        };
+        for (int f = 0; f < 4; ++f) {
+            burst[f].width = W;
+            burst[f].height = H;
+            burst[f].meta.cfa = "GBRG";
+            burst[f].meta.noise_profile[0] = 3e-4f;
+            burst[f].meta.noise_profile[1] = 1.5e-4f;
+            burst[f].meta.noise_profile[2] = 3e-4f;
+            burst[f].meta.noise_profile[3] = 1.5e-4f;
+            burst[f].meta.noise_profile[4] = 3e-4f;
+            burst[f].meta.noise_profile[5] = 1.5e-4f;
+            burst[f].bayer.resize(W * H);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    // Broadband sharp multi-frequency texture shifted by sub-pixel (shifts_x, shifts_y)
+                    double gx = (x / 2) - shifts_x[f];
+                    double gy = (y / 2) - shifts_y[f];
+                    double v = 0.50
+                        + 0.14 * std::sin(kTwoPi * gx / 5.0)
+                        + 0.12 * std::cos(kTwoPi * gy / 4.0)
+                        + 0.10 * std::sin(kTwoPi * (gx + gy) / 6.0)
+                        + 0.08 * std::cos(kTwoPi * (gx - gy) / 3.5);
+                    if (f == 0) clean_ref[y * W + x] = static_cast<float>(v);
+                    burst[f].bayer[y * W + x] = std::min(1.0f, std::max(0.0f, static_cast<float>(v) + next_noise()));
+                }
+            }
+        }
+        sm8650::HdrPlusConfig cfg_int;
+        cfg_int.enable_subpixel_mfsr = false;
+        sm8650::HdrPlusConfig cfg_sub;
+        cfg_sub.enable_subpixel_mfsr = true;
+
+        std::vector<float> out_int, out_sub;
+        float neff_int = 0.0f, neff_sub = 0.0f;
+        sm8650::MergeTimings mt_i, mt_s;
+        if (!sm8650::HdrPlusMerger::merge_cpu(burst, cfg_int, out_int, neff_int, mt_i, &err) ||
+            !sm8650::HdrPlusMerger::merge_cpu(burst, cfg_sub, out_sub, neff_sub, mt_s, &err)) {
+            std::fprintf(stderr, "[FAIL] TEST 16 merge_cpu failed: %s\n", err.c_str());
+            return 49;
+        }
+        double mse_int = 0.0, mse_sub = 0.0;
+        size_t cnt = 0;
+        for (int y = 24; y < H - 24; ++y) {
+            for (int x = 24; x < W - 24; ++x) {
+                double ref = clean_ref[y * W + x];
+                double di = out_int[y * W + x] - ref;
+                double ds = out_sub[y * W + x] - ref;
+                mse_int += di * di;
+                mse_sub += ds * ds;
+                ++cnt;
+            }
+        }
+        mse_int /= cnt;
+        mse_sub /= cnt;
+        double psnr_int = 10.0 * std::log10(1.0 / std::max(mse_int, 1e-12));
+        double psnr_sub = 10.0 * std::log10(1.0 / std::max(mse_sub, 1e-12));
+        std::printf("[TEST 16] Sub-pixel Fourier MFSR: int(neff=%.3f, psnr=%.2fdB) -> subpx(neff=%.3f, psnr=%.2fdB, +%.2fdB)\n",
+                    neff_int, psnr_int, neff_sub, psnr_sub, psnr_sub - psnr_int);
+        if (neff_sub <= neff_int + 0.01f || psnr_sub <= psnr_int + 0.10) {
+            std::fprintf(stderr, "[FAIL] TEST 16 Sub-pixel Fourier MFSR did not improve alignment/PSNR\n");
+            return 50;
+        }
+    }
+
     std::printf("\n[ALL HOST CORE TESTS PASSED]\n");
     return 0;
 }

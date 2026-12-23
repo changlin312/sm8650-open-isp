@@ -15,6 +15,7 @@ struct HdrPlusConfig {
     int search_radius = 4;
     float wiener_c = 8.0f;
     int max_shift = 64;
+    bool enable_subpixel_mfsr = true;  // Q4: parabolic sub-pixel align + Fourier phase-shift fusion
 };
 
 struct RawU16FrameDesc {
@@ -124,6 +125,8 @@ private:
     cl_mem d_ch_neff_ = nullptr;
     cl_mem d_shifts_dy_ = nullptr;
     cl_mem d_shifts_dx_ = nullptr;
+    cl_mem d_shifts_sub_dy_ = nullptr;
+    cl_mem d_shifts_sub_dx_ = nullptr;
     std::vector<cl_mem> ref_pyr_;
     std::vector<cl_mem> alt_pyr_;
     std::vector<int> pyr_h_;

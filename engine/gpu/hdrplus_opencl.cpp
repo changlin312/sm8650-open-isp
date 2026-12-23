@@ -130,6 +130,7 @@ void HdrPlusMerger::release_buffers() {
         rel(d_acc_); rel(d_wsum_); rel(d_win_);
         rel(d_noise_pow_); rel(d_ch_neff_);
         rel(d_shifts_dy_); rel(d_shifts_dx_);
+        rel(d_shifts_sub_dy_); rel(d_shifts_sub_dx_);
         for (auto& m : ref_pyr_) rel(m);
         for (auto& m : alt_pyr_) rel(m);
     }
@@ -182,8 +183,11 @@ bool HdrPlusMerger::ensure_buffers(int n_frames, int img_h, int img_w, int hp, i
     d_ch_neff_ = mk(CL_MEM_WRITE_ONLY, static_cast<size_t>(ny) * nx * 4 * sizeof(float), nullptr, "ch_neff");
     d_shifts_dy_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(int), nullptr, "shifts_dy");
     d_shifts_dx_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(int), nullptr, "shifts_dx");
+    d_shifts_sub_dy_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(float), nullptr, "shifts_sub_dy");
+    d_shifts_sub_dx_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(float), nullptr, "shifts_sub_dx");
     if (!d_bayer_in_ || !d_ref_4ch_ || !d_alt_stack_ || !d_acc_ || !d_wsum_ ||
-        !d_win_ || !d_noise_pow_ || !d_ch_neff_ || !d_shifts_dy_ || !d_shifts_dx_) {
+        !d_win_ || !d_noise_pow_ || !d_ch_neff_ || !d_shifts_dy_ || !d_shifts_dx_ ||
+        !d_shifts_sub_dy_ || !d_shifts_sub_dx_) {
         release_buffers();
         return false;
     }
@@ -465,6 +469,8 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
             cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &alt_pyr_[l]);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_dy_);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_dx_);
+            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_sub_dy_);
+            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_sub_dx_);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &pyr_h_[l]);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &pyr_w_[l]);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &ny);
@@ -524,6 +530,8 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_alt_stack_);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_shifts_dy_);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_shifts_dx_);
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_shifts_sub_dy_);
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_shifts_sub_dx_);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_noise_pow_);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_win_);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_acc_);
@@ -538,6 +546,8 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(int), &px);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(int), &S);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(int), &cfg.max_shift);
+            float subpx_scale = cfg.enable_subpixel_mfsr ? 1.0f : 0.0f;
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(float), &subpx_scale);
 
             size_t ls[3] = {16, 8, 1};
             size_t gs[3] = {static_cast<size_t>(nx_p) * 16, static_cast<size_t>(ny_p) * 8, 4};
@@ -761,6 +771,8 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
             cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &alt_pyr_[l]);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_dy_);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_dx_);
+            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_sub_dy_);
+            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_sub_dx_);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &pyr_h_[l]);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &pyr_w_[l]);
             cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &ny);
@@ -818,6 +830,8 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_alt_stack_);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_shifts_dy_);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_shifts_dx_);
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_shifts_sub_dy_);
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_shifts_sub_dx_);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_noise_pow_);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_win_);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(cl_mem), &d_acc_);
@@ -832,6 +846,8 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(int), &px);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(int), &S);
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(int), &cfg.max_shift);
+            float subpx_scale = cfg.enable_subpixel_mfsr ? 1.0f : 0.0f;
+            cl_.clSetKernelArg(k_wiener_, arg++, sizeof(float), &subpx_scale);
 
             size_t ls[3] = {16, 8, 1};
             size_t gs[3] = {static_cast<size_t>(nx_p) * 16, static_cast<size_t>(ny_p) * 8, 4};
@@ -980,6 +996,8 @@ bool HdrPlusMerger::merge_cpu(const std::vector<RawImage>& frames,
     auto t_al0 = Clock::now();
     std::vector<std::vector<int>> dys(n_frames - 1, std::vector<int>(static_cast<size_t>(ny) * nx, 0));
     std::vector<std::vector<int>> dxs(n_frames - 1, std::vector<int>(static_cast<size_t>(ny) * nx, 0));
+    std::vector<std::vector<float>> sub_dys(n_frames - 1, std::vector<float>(static_cast<size_t>(ny) * nx, 0.0f));
+    std::vector<std::vector<float>> sub_dxs(n_frames - 1, std::vector<float>(static_cast<size_t>(ny) * nx, 0.0f));
     for (int k = 0; k < n_frames - 1; ++k) {
         std::vector<std::vector<float>> alt_pyr;
         std::vector<int> aph, apw;
@@ -989,6 +1007,8 @@ bool HdrPlusMerger::merge_cpu(const std::vector<RawImage>& frames,
             int t_lvl = std::max(8, T / scale);
             int rad = (l > 0) ? cfg.search_radius : 2;
             int hl = ph[l], wl = pw[l];
+            int side = 2 * rad + 1;
+            std::vector<float> err_grid(static_cast<size_t>(side) * side, 0.0f);
             for (int r = 0; r < ny; ++r) {
                 for (int c = 0; c < nx; ++c) {
                     int tid = r * nx + c;
@@ -1000,6 +1020,7 @@ bool HdrPlusMerger::merge_cpu(const std::vector<RawImage>& frames,
                     int x0 = std::min(std::max(0, xc - t_lvl / 2), std::max(0, wl - t_lvl));
                     float best_err = 1e30f;
                     int best_dy = dy0, best_dx = dx0;
+                    int best_oy = rad, best_ox = rad;
                     for (int oy = -rad; oy <= rad; ++oy) {
                         for (int ox = -rad; ox <= rad; ++ox) {
                             int cdy = dy0 + oy, cdx = dx0 + ox;
@@ -1012,15 +1033,37 @@ bool HdrPlusMerger::merge_cpu(const std::vector<RawImage>& frames,
                                                      alt_pyr[l][static_cast<size_t>(ay) * wl + ax]);
                                 }
                             }
+                            err_grid[static_cast<size_t>(oy + rad) * side + (ox + rad)] = sum;
                             if (sum < best_err) {
                                 best_err = sum;
                                 best_dy = cdy;
                                 best_dx = cdx;
+                                best_oy = oy + rad;
+                                best_ox = ox + rad;
                             }
                         }
                     }
                     dys[k][tid] = best_dy;
                     dxs[k][tid] = best_dx;
+                    if (l == 0) {
+                        float sdy = 0.0f, sdx = 0.0f;
+                        if (best_oy > 0 && best_oy < side - 1) {
+                            float em = err_grid[static_cast<size_t>(best_oy - 1) * side + best_ox];
+                            float e0 = err_grid[static_cast<size_t>(best_oy) * side + best_ox];
+                            float ep = err_grid[static_cast<size_t>(best_oy + 1) * side + best_ox];
+                            float denom = 2.0f * (em - 2.0f * e0 + ep);
+                            if (denom > 1e-6f) sdy = std::min(0.5f, std::max(-0.5f, (em - ep) / denom));
+                        }
+                        if (best_ox > 0 && best_ox < side - 1) {
+                            float em = err_grid[static_cast<size_t>(best_oy) * side + (best_ox - 1)];
+                            float e0 = err_grid[static_cast<size_t>(best_oy) * side + best_ox];
+                            float ep = err_grid[static_cast<size_t>(best_oy) * side + (best_ox + 1)];
+                            float denom = 2.0f * (em - 2.0f * e0 + ep);
+                            if (denom > 1e-6f) sdx = std::min(0.5f, std::max(-0.5f, (em - ep) / denom));
+                        }
+                        sub_dys[k][tid] = sdy;
+                        sub_dxs[k][tid] = sdx;
+                    }
                 }
             }
         }
@@ -1081,13 +1124,29 @@ bool HdrPlusMerger::merge_cpu(const std::vector<RawImage>& frames,
                         }
                     }
                     cpu_fft2d_32x32(alt_r, alt_i, false);
+                    const float sdy = cfg.enable_subpixel_mfsr ? sub_dys[k][tid] : 0.0f;
+                    const float sdx = cfg.enable_subpixel_mfsr ? sub_dxs[k][tid] : 0.0f;
+                    const bool do_sub = (std::fabs(sdy) > 1e-4f || std::fabs(sdx) > 1e-4f);
                     for (int i = 0; i < 1024; ++i) {
-                        float dr = alt_r[i] - ref_r[i];
-                        float di = alt_i[i] - ref_i[i];
+                        float ar = alt_r[i], ai = alt_i[i];
+                        if (do_sub) {
+                            int v = i >> 5;
+                            int u = i & 31;
+                            float fy = (v == 16) ? 0.0f : ((v < 16) ? static_cast<float>(v) : static_cast<float>(v - 32));
+                            float fx = (u == 16) ? 0.0f : ((u < 16) ? static_cast<float>(u) : static_cast<float>(u - 32));
+                            float ang = 0.19634954084936207f * (fx * sdx + fy * sdy);
+                            float cs = std::cos(ang), sn = std::sin(ang);
+                            float nar = ar * cs - ai * sn;
+                            float nai = ar * sn + ai * cs;
+                            ar = nar;
+                            ai = nai;
+                        }
+                        float dr = ar - ref_r[i];
+                        float di = ai - ref_i[i];
                         float dp = dr * dr + di * di;
                         float az = std::min(1.0f, std::max(0.0f, noise_pow / (dp + noise_pow)));
-                        mrg_r[i] += az * alt_r[i] + (1.0f - az) * ref_r[i];
-                        mrg_i[i] += az * alt_i[i] + (1.0f - az) * ref_i[i];
+                        mrg_r[i] += az * ar + (1.0f - az) * ref_r[i];
+                        mrg_i[i] += az * ai + (1.0f - az) * ref_i[i];
                         az_acc += az;
                     }
                 }
