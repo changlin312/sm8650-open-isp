@@ -64,7 +64,7 @@ public class MainActivity extends Activity {
     private static final String[] LENS_LABELS = {"0.7x 超广", "1.0x 主摄", "前置"};
     private static final float[] ZOOM_PRESETS_MAIN = {1.0f, 2.0f, 5.0f};
     private static final float[] ZOOM_PRESETS_OTHER = {1.0f, 1.5f, 2.0f};
-    private static final int[] FRAME_OPTIONS = {8, 6, 4};
+    private static final int[] FRAME_OPTIONS = {0, 8, 6, 4};  // 0 = Auto (ISO-adaptive, min 4f)
     private static final float[] HDR_STOPS_OPTIONS = {1.8f, 2.0f, 1.5f, 0.0f};
     private static final String[] MODES = {"STANDARD", "FILM", "VIDEO"};
 
@@ -77,7 +77,7 @@ public class MainActivity extends Activity {
 
     // App & capture settings
     private float currentZoom = 1.0f;
-    private int currentFrames = 8;
+    private int currentFrames = 0;  // 0 = Auto (ISO<=250: 4f, ISO<=800: 6f, ISO>800: 8f)
     private int frameOptionIdx = 0;
     private int hdrOptionIdx = 0;
     private float currentHdrHeadroom = HDR_STOPS_OPTIONS[0];
@@ -732,7 +732,7 @@ public class MainActivity extends Activity {
                 currentHdrHeadroom > 0.01f ? Color.parseColor("#E65100") : Color.parseColor("#212121"),
                 currentHdrHeadroom > 0.01f ? Color.parseColor("#FFB74D") : Color.parseColor("#37474F"), 8));
 
-        frameBtn.setText(currentFrames + "f");
+        frameBtn.setText(currentFrames == 0 ? ("A:" + resolveBurstFrames() + "f") : (currentFrames + "f"));
         frameBtn.setBackground(pillBg(Color.parseColor("#1565C0"), Color.parseColor("#64B5F6"), 8));
 
         alphaBtn.setText(fullAiAlpha ? "α:Full" : "α:0.85");
@@ -892,6 +892,14 @@ public class MainActivity extends Activity {
         shutterBtn.setBackground(makeShutterDrawable(ready));
     }
 
+    private int resolveBurstFrames() {
+        if (currentFrames > 0) return currentFrames;
+        int iso = exposureState.isoLocked ? exposureState.manualIso : liveIso;
+        if (iso <= 250) return 4;
+        if (iso <= 800) return 6;
+        return 8;
+    }
+
     private void triggerShot() {
         if (captureQueue == null || !captureQueue.canAccept()) {
             setStatus("Busy (Q:" + (captureQueue != null ? captureQueue.getInFlight() : 0)
@@ -900,7 +908,8 @@ public class MainActivity extends Activity {
         }
         float aSh = fullAiAlpha ? 1.0f : 0.85f;
         float aHi = fullAiAlpha ? 1.0f : 0.15f;
-        if (camera.triggerBurstCapture(currentFrames, aSh, aHi, currentHdrHeadroom, saveDng)) {
+        int framesToShoot = resolveBurstFrames();
+        if (camera.triggerBurstCapture(framesToShoot, aSh, aHi, currentHdrHeadroom, saveDng)) {
             updateShutterState();
         }
     }

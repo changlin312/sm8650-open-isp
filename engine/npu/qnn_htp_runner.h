@@ -70,6 +70,9 @@ public:
     bool execute_slot(int slot, double* exec_ms = nullptr, std::string* err = nullptr);
     bool execute(double* exec_ms = nullptr, std::string* err = nullptr) { return execute_slot(0, exec_ms, err); }
 
+    // Dynamically toggle HTP burst voltage corner vs idle power-saver (avoids idle preview heat/drain).
+    bool set_power_burst(bool enable);
+
 private:
     struct ModelSlot {
         bool loaded = false;
@@ -102,7 +105,9 @@ private:
     void* backend_handle_ = nullptr;
     void* device_handle_ = nullptr;
     uint32_t power_cfg_id_ = 0;
+    uint32_t rpc_control_latency_ = 100;
     bool has_power_cfg_ = false;
+    bool power_burst_active_ = false;
 };
 
 }  // namespace sm8650

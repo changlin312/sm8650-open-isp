@@ -5,6 +5,17 @@
 #include <cmath>
 #include <thread>
 
+#ifdef __ANDROID__
+#include <sys/resource.h>
+#endif
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define TILER_USE_NEON 1
+#else
+#define TILER_USE_NEON 0
+#endif
+
 namespace sm8650 {
 
 namespace {
@@ -119,13 +130,38 @@ void pack_tile_to_nchw_u16(const float* bayer_01,
 
     if (interior && flip_y && !flip_x) {
         // Fast path for GBRG interior tiles (48/63 tiles on 4000x3000!)
+#if TILER_USE_NEON
+        const float32x4_t v_zero = vdupq_n_f32(0.0f);
+        const float32x4_t v_one = vdupq_n_f32(1.0f);
+        const float32x4_t v_max = vdupq_n_f32(65535.0f);
+        const float32x4_t v_qmul = vdupq_n_f32(q_mul);
+        const float32x4_t v_qadd = vdupq_n_f32(q_add);
+        auto quant_u16x4 = [&](float32x4_t v) -> uint16x4_t {
+            float32x4_t c = vminq_f32(v_one, vmaxq_f32(v_zero, v));
+            float32x4_t q = vfmaq_f32(v_qadd, c, v_qmul);
+            q = vminq_f32(v_max, vmaxq_f32(v_zero, q));
+            return vqmovn_u32(vcvtq_u32_f32(q));
+        };
+#endif
         for (int ty2 = 0; ty2 < h2; ++ty2) {
             const int iy0 = coord.y + (tile_size - 1 - (ty2 * 2));
             const int iy1 = iy0 - 1;
             const float* row0 = bayer_01 + static_cast<size_t>(iy0) * img_w + coord.x;
             const float* row1 = bayer_01 + static_cast<size_t>(iy1) * img_w + coord.x;
             const size_t dst_row = static_cast<size_t>(ty2) * w2;
-            for (int tx2 = 0; tx2 < w2; ++tx2) {
+            int tx2 = 0;
+#if TILER_USE_NEON
+            for (; tx2 + 4 <= w2; tx2 += 4) {
+                const int cx = tx2 * 2;
+                float32x4x2_t r0p = vld2q_f32(row0 + cx);
+                float32x4x2_t r1p = vld2q_f32(row1 + cx);
+                vst1_u16(p0 + dst_row + tx2, quant_u16x4(r0p.val[0]));
+                vst1_u16(p1 + dst_row + tx2, quant_u16x4(r0p.val[1]));
+                vst1_u16(p2 + dst_row + tx2, quant_u16x4(r1p.val[0]));
+                vst1_u16(p3 + dst_row + tx2, quant_u16x4(r1p.val[1]));
+            }
+#endif
+            for (; tx2 < w2; ++tx2) {
                 const int cx = tx2 * 2;
                 p0[dst_row + tx2] = quant_u16(row0[cx]);
                 p1[dst_row + tx2] = quant_u16(row0[cx + 1]);
@@ -202,7 +238,48 @@ void unpack_nchw_u16_and_accumulate(const uint16_t* in_nchw_u16,
         const float* win_row1 = grid.window_2d.data() + static_cast<size_t>(r1) * T;
 
         if (!flip_x) {
-            for (int tx2 = 0; tx2 < w2; ++tx2) {
+            int tx2 = 0;
+#if TILER_USE_NEON
+            const float32x4_t v_zero = vdupq_n_f32(0.0f);
+            const float32x4_t v_one = vdupq_n_f32(1.0f);
+            const float32x4_t v_dmul = vdupq_n_f32(d_mul);
+            const float32x4_t v_dadd = vdupq_n_f32(d_add);
+            auto deq_inv_x4 = [&](const uint16_t* ptr) -> float32x4_t {
+                float32x4_t uf = vcvtq_f32_u32(vmovl_u16(vld1_u16(ptr)));
+                float32x4_t lin = vfmaq_f32(v_dadd, uf, v_dmul);
+                return vminq_f32(v_one, vmaxq_f32(v_zero, lin));
+            };
+            float* acc0 = acc.data() + dst_row0;
+            float* acc1 = acc.data() + dst_row1;
+            float* wsm0 = wsum.data() + dst_row0;
+            float* wsm1 = wsum.data() + dst_row1;
+            for (; tx2 + 4 <= w2; tx2 += 4) {
+                const int cx = tx2 * 2;
+                float32x4_t v00 = deq_inv_x4(p0 + src_row + tx2);
+                float32x4_t v01 = deq_inv_x4(p1 + src_row + tx2);
+                float32x4_t v10 = deq_inv_x4(p2 + src_row + tx2);
+                float32x4_t v11 = deq_inv_x4(p3 + src_row + tx2);
+
+                float32x4x2_t z0 = vzipq_f32(v00, v01);
+                float32x4x2_t z1 = vzipq_f32(v10, v11);
+
+                float32x4_t w0a = vld1q_f32(win_row0 + cx);
+                float32x4_t w0b = vld1q_f32(win_row0 + cx + 4);
+                float32x4_t w1a = vld1q_f32(win_row1 + cx);
+                float32x4_t w1b = vld1q_f32(win_row1 + cx + 4);
+
+                vst1q_f32(acc0 + cx,     vfmaq_f32(vld1q_f32(acc0 + cx),     z0.val[0], w0a));
+                vst1q_f32(acc0 + cx + 4, vfmaq_f32(vld1q_f32(acc0 + cx + 4), z0.val[1], w0b));
+                vst1q_f32(wsm0 + cx,     vaddq_f32(vld1q_f32(wsm0 + cx),     w0a));
+                vst1q_f32(wsm0 + cx + 4, vaddq_f32(vld1q_f32(wsm0 + cx + 4), w0b));
+
+                vst1q_f32(acc1 + cx,     vfmaq_f32(vld1q_f32(acc1 + cx),     z1.val[0], w1a));
+                vst1q_f32(acc1 + cx + 4, vfmaq_f32(vld1q_f32(acc1 + cx + 4), z1.val[1], w1b));
+                vst1q_f32(wsm1 + cx,     vaddq_f32(vld1q_f32(wsm1 + cx),     w1a));
+                vst1q_f32(wsm1 + cx + 4, vaddq_f32(vld1q_f32(wsm1 + cx + 4), w1b));
+            }
+#endif
+            for (; tx2 < w2; ++tx2) {
                 const int cx = tx2 * 2;
                 const float v00 = deq_inv(p0[src_row + tx2]);
                 const float v01 = deq_inv(p1[src_row + tx2]);
@@ -296,6 +373,28 @@ KSigmaSafeRange compute_ksigma_safe_range(const KSigmaAffine& ksigma,
     return r;
 }
 
+bool tile_needs_npu_under_ks_safe(const float* bayer_01,
+                                  int img_h,
+                                  int img_w,
+                                  const TileCoord& coord,
+                                  int tile_size,
+                                  const KSigmaSafeRange& safe_range) {
+    if (!safe_range.enabled) return true;
+    if (safe_range.ramp_end <= 0.0f) return false;
+    const float thr = safe_range.ramp_end;
+    const int y_end = std::min(img_h, coord.y + tile_size);
+    const int x_end = std::min(img_w, coord.x + tile_size);
+    for (int y = std::max(0, coord.y); y + 1 < y_end; y += 2) {
+        const float* r0 = bayer_01 + static_cast<size_t>(y) * img_w;
+        const float* r1 = bayer_01 + static_cast<size_t>(y + 1) * img_w;
+        for (int x = std::max(0, coord.x); x + 1 < x_end; x += 2) {
+            float q_max = std::max(std::max(r0[x], r0[x + 1]), std::max(r1[x], r1[x + 1]));
+            if (q_max < thr) return true;
+        }
+    }
+    return false;
+}
+
 namespace {
 
 inline float apply_ksigma_safe_guard(float alpha, float q_max, const KSigmaSafeRange* safe_range) {
@@ -330,6 +429,9 @@ void finalize_and_blend_bayer(const TileGrid& grid,
     const int n_threads = 4;
 
     auto worker = [&](int t_id) {
+#ifdef __ANDROID__
+        setpriority(PRIO_PROCESS, 0, 2);
+#endif
         const int y2_start = (h2 * t_id) / n_threads;
         const int y2_end = (h2 * (t_id + 1)) / n_threads;
         for (int y2 = y2_start; y2 < y2_end; ++y2) {

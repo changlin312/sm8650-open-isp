@@ -4,6 +4,13 @@
 #include <cmath>
 #include <vector>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define RCD_USE_NEON 1
+#else
+#define RCD_USE_NEON 0
+#endif
+
 namespace sm8650 {
 
 namespace {
@@ -55,27 +62,74 @@ inline float median9(float a0, float a1, float a2,
     return a4;
 }
 
+#if RCD_USE_NEON
+inline void sort2_neon(float32x4_t& a, float32x4_t& b) {
+    float32x4_t mn = vminq_f32(a, b);
+    float32x4_t mx = vmaxq_f32(a, b);
+    a = mn;
+    b = mx;
+}
+
+inline float32x4_t median9_neon(float32x4_t a0, float32x4_t a1, float32x4_t a2,
+                                float32x4_t a3, float32x4_t a4, float32x4_t a5,
+                                float32x4_t a6, float32x4_t a7, float32x4_t a8) {
+    sort2_neon(a1, a2); sort2_neon(a0, a1); sort2_neon(a1, a2);
+    sort2_neon(a4, a5); sort2_neon(a3, a4); sort2_neon(a4, a5);
+    sort2_neon(a7, a8); sort2_neon(a6, a7); sort2_neon(a7, a8);
+    sort2_neon(a0, a3); sort2_neon(a3, a6);
+    sort2_neon(a5, a8); sort2_neon(a2, a5);
+    sort2_neon(a1, a4); sort2_neon(a4, a7); sort2_neon(a1, a4);
+    sort2_neon(a6, a4); sort2_neon(a4, a2); sort2_neon(a6, a4);
+    return a4;
+}
+#endif
+
+struct RcdScratch {
+    std::vector<float> wb_buf;
+    std::vector<float> lpf_buf;
+    std::vector<float> vh_raw;
+    std::vector<float> vh_disc;
+    std::vector<float> g_buf;
+    std::vector<float> r_buf;
+    std::vector<float> b_buf;
+    std::vector<float> y_buf;
+    std::vector<float> u_buf;
+    std::vector<float> v_buf;
+
+    void ensure(size_t n, bool need_chroma) {
+        if (wb_buf.size() < n) {
+            wb_buf.resize(n);
+            lpf_buf.resize(n);
+            vh_raw.resize(n);
+            vh_disc.resize(n);
+            g_buf.resize(n);
+            r_buf.resize(n);
+            b_buf.resize(n);
+        }
+        if (need_chroma && y_buf.size() < n) {
+            y_buf.resize(n);
+            u_buf.resize(n);
+            v_buf.resize(n);
+        }
+    }
+};
+
 inline float smoothstep_rcd(float e0, float e1, float x) {
     float t = (x - e0) / std::max(1e-6f, e1 - e0);
     t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
     return t * t * (3.0f - 2.0f * t);
 }
 
-}  // namespace
-
-void rcd_demosaic_wb_band(const float* src_bayer,
+void rcd_demosaic_wb_tile(const float* src_bayer,
                           int W, int H, int cfa_id,
                           float wb_r, float wb_g, float wb_b,
                           int y0, int y1, int x0, int x1,
                           float* out_rgb_wb,
+                          int out_row_stride_floats,
                           float fcs_strength,
                           float fcs_sigma_uv,
-                          float defringe_strength) {
-    if (!src_bayer || !out_rgb_wb || W < 4 || H < 4 || y1 <= y0 || x1 <= x0) return;
-
-    fcs_strength = std::min(1.0f, std::max(0.0f, fcs_strength));
-    fcs_sigma_uv = std::max(0.01f, fcs_sigma_uv);
-    defringe_strength = std::min(1.0f, std::max(0.0f, defringe_strength));
+                          float defringe_strength,
+                          RcdScratch& sc) {
     const bool do_fcs = (fcs_strength > 1e-4f);
     const bool do_defringe = (defringe_strength > 1e-4f);
     const bool do_chroma_pass = (do_fcs || do_defringe);
@@ -94,13 +148,14 @@ void rcd_demosaic_wb_band(const float* src_bayer,
     const int ww = wx1 - wx0;
     const size_t n_win = static_cast<size_t>(wh) * static_cast<size_t>(ww);
 
-    std::vector<float> wb_buf(n_win);
-    std::vector<float> lpf_buf(n_win);
-    std::vector<float> vh_raw(n_win);
-    std::vector<float> vh_disc(n_win);
-    std::vector<float> g_buf(n_win);
-    std::vector<float> r_buf(n_win);
-    std::vector<float> b_buf(n_win);
+    sc.ensure(n_win, do_chroma_pass);
+    std::vector<float>& wb_buf  = sc.wb_buf;
+    std::vector<float>& lpf_buf = sc.lpf_buf;
+    std::vector<float>& vh_raw  = sc.vh_raw;
+    std::vector<float>& vh_disc = sc.vh_disc;
+    std::vector<float>& g_buf   = sc.g_buf;
+    std::vector<float>& r_buf   = sc.r_buf;
+    std::vector<float>& b_buf   = sc.b_buf;
 
     // Pass 0: WB pre-scale in padded window
     for (int ly = 0; ly < wh; ++ly) {
@@ -362,10 +417,10 @@ void rcd_demosaic_wb_band(const float* src_bayer,
         }
     }
 
-    // Pass 4a: Full 5x5 diagonal P_Stat / Q_Stat -> pq_raw
+    // Pass 4a: Full 5x5 diagonal P_Stat / Q_Stat -> pq_raw (aliases dead vh_raw & lpf_buf)
     //   0.0 = NW-SE diagonal edge (P), 1.0 = NE-SW diagonal edge (Q)
-    std::vector<float> pq_raw(n_win);
-    std::vector<float> pq_disc(n_win);
+    std::vector<float>& pq_raw = vh_raw;
+    std::vector<float>& pq_disc = lpf_buf;
 
     auto compute_pq_at = [&](int ly, int lx, bool safe) -> float {
         float C, NW, SE, NE, SW, NW2, SE2, NE2, SW2, NW3, SE3, NE3, SW3;
@@ -520,7 +575,6 @@ void rcd_demosaic_wb_band(const float* src_bayer,
     }
 
     // Pass 5: Directional V/H color-difference R & B at G sites
-    const int out_w = x1 - x0;
     auto resolve_rb_at_g = [&](int ly, int lx, bool interior, float G_C, float vhd, float& R_val, float& B_val) {
         float r_N, r_S, r_W, r_E, b_N, b_S, b_W, b_E, g_N, g_S, g_W, g_E;
         if (interior) {
@@ -559,7 +613,7 @@ void rcd_demosaic_wb_band(const float* src_bayer,
         for (int gy = y0; gy < y1; ++gy) {
             const int ly = gy - wy0;
             const bool interior_y = (ly >= 1 && ly < wh - 1 && ww >= 3);
-            float* dst = out_rgb_wb + static_cast<size_t>(gy - y0) * out_w * 3;
+            float* dst = out_rgb_wb + static_cast<size_t>(gy - y0) * out_row_stride_floats;
             for (int gx = x0; gx < x1; ++gx) {
                 const int lx = gx - wx0;
                 const int ph = cfa_phase(gy, gx, cid);
@@ -582,9 +636,9 @@ void rcd_demosaic_wb_band(const float* src_bayer,
     }
 
     // Pass 5 + 6a: Resolve full RGB over padded window and convert to sqrt-WB (Y, u=Cb/d, v=Cr/d)
-    std::vector<float> y_buf(n_win);
-    std::vector<float> u_buf(n_win);
-    std::vector<float> v_buf(n_win);
+    std::vector<float>& y_buf = sc.y_buf;
+    std::vector<float>& u_buf = sc.u_buf;
+    std::vector<float>& v_buf = sc.v_buf;
     for (int ly = 0; ly < wh; ++ly) {
         const int gy = wy0 + ly;
         const bool interior_y = (ly >= 1 && ly < wh - 1 && ww >= 3);
@@ -617,7 +671,8 @@ void rcd_demosaic_wb_band(const float* src_bayer,
     // Uses separable 5-tap local Y_max/Y_min to isolate backlit high-contrast edges
     // so uniform purple/magenta objects (flowers, signs) remain 100% untouched.
     if (do_defringe) {
-        std::vector<float> ymax_h(n_win), ymin_h(n_win);
+        std::vector<float>& ymax_h = wb_buf;
+        std::vector<float>& ymin_h = g_buf;
         for (int ly = 0; ly < wh; ++ly) {
             const size_t row = static_cast<size_t>(ly) * ww;
             const float* yr = y_buf.data() + row;
@@ -669,7 +724,7 @@ void rcd_demosaic_wb_band(const float* src_bayer,
         for (int gy = y0; gy < y1; ++gy) {
             const int ly = gy - wy0;
             const size_t row = static_cast<size_t>(ly) * ww;
-            float* dst = out_rgb_wb + static_cast<size_t>(gy - y0) * out_w * 3;
+            float* dst = out_rgb_wb + static_cast<size_t>(gy - y0) * out_row_stride_floats;
             for (int gx = x0; gx < x1; ++gx) {
                 const int lx = gx - wx0;
                 const size_t idx = row + lx;
@@ -689,9 +744,9 @@ void rcd_demosaic_wb_band(const float* src_bayer,
         return;
     }
 
-    // Pass 6b: 3x3 exact median filter on relative chromaticity (u, v)
-    std::vector<float> u_med(n_win);
-    std::vector<float> v_med(n_win);
+    // Pass 6b: 3x3 exact median filter on relative chromaticity (u, v) (aliases dead r_buf/b_buf)
+    std::vector<float>& u_med = r_buf;
+    std::vector<float>& v_med = b_buf;
     for (int ly = 0; ly < wh; ++ly) {
         const size_t row = static_cast<size_t>(ly) * ww;
         if (ly >= 1 && ly < wh - 1 && ww >= 3) {
@@ -703,7 +758,22 @@ void rcd_demosaic_wb_band(const float* src_bayer,
             const float* vp1 = v_buf.data() + static_cast<size_t>(ly + 1) * ww;
             u_med[row] = u0[0];
             v_med[row] = v0[0];
-            for (int lx = 1; lx < ww - 1; ++lx) {
+            int lx = 1;
+#if RCD_USE_NEON
+            for (; lx + 4 <= ww - 1; lx += 4) {
+                float32x4_t mu = median9_neon(
+                    vld1q_f32(um1 + lx - 1), vld1q_f32(um1 + lx), vld1q_f32(um1 + lx + 1),
+                    vld1q_f32(u0  + lx - 1), vld1q_f32(u0  + lx), vld1q_f32(u0  + lx + 1),
+                    vld1q_f32(up1 + lx - 1), vld1q_f32(up1 + lx), vld1q_f32(up1 + lx + 1));
+                float32x4_t mv = median9_neon(
+                    vld1q_f32(vm1 + lx - 1), vld1q_f32(vm1 + lx), vld1q_f32(vm1 + lx + 1),
+                    vld1q_f32(v0  + lx - 1), vld1q_f32(v0  + lx), vld1q_f32(v0  + lx + 1),
+                    vld1q_f32(vp1 + lx - 1), vld1q_f32(vp1 + lx), vld1q_f32(vp1 + lx + 1));
+                vst1q_f32(u_med.data() + row + lx, mu);
+                vst1q_f32(v_med.data() + row + lx, mv);
+            }
+#endif
+            for (; lx < ww - 1; ++lx) {
                 u_med[row + lx] = median9(um1[lx - 1], um1[lx], um1[lx + 1],
                                           u0[lx - 1],  u0[lx],  u0[lx + 1],
                                           up1[lx - 1], up1[lx], up1[lx + 1]);
@@ -739,64 +809,177 @@ void rcd_demosaic_wb_band(const float* src_bayer,
         }
     }
 
-    // Pass 6c: Separable 5-tap rational chroma bilateral (horizontal full window, vertical output only)
+    // Pass 6c: Separable 5-tap rational chroma bilateral (aliases dead vh_raw/vh_disc)
     static constexpr float kWs[5] = {0.36f, 0.77f, 1.00f, 0.77f, 0.36f};
-    const float inv_2s2 = 0.5f / (fcs_sigma_uv * fcs_sigma_uv);
+    const float half_inv_2s2 = 0.25f / (fcs_sigma_uv * fcs_sigma_uv);
 
-    std::vector<float> u_h(n_win);
-    std::vector<float> v_h(n_win);
+    std::vector<float>& u_h = vh_raw;
+    std::vector<float>& v_h = vh_disc;
     for (int ly = 0; ly < wh; ++ly) {
         const size_t row = static_cast<size_t>(ly) * ww;
         const float* ur = u_med.data() + row;
         const float* vr = v_med.data() + row;
-        for (int lx = 0; lx < ww; ++lx) {
+        float* uh_row = u_h.data() + row;
+        float* vh_row = v_h.data() + row;
+        auto do_h_scalar = [&](int lx) {
             const float uc = ur[lx];
             const float vc = vr[lx];
-            float au = 0.0f, av = 0.0f, aw = 0.0f;
+            float au = uc, av = vc, aw = 1.0f;  // dx == 0 -> w = 1.0
             for (int dx = -2; dx <= 2; ++dx) {
+                if (dx == 0) continue;
                 const int lx2 = clamp_i(lx + dx, 0, ww - 1);
                 const float nu = ur[lx2];
                 const float nv = vr[lx2];
                 const float du = nu - uc;
                 const float dv = nv - vc;
-                const float d2 = du * du + dv * dv;
-                const float t = 1.0f / (1.0f + 0.5f * d2 * inv_2s2);
+                const float t = 1.0f / (1.0f + (du * du + dv * dv) * half_inv_2s2);
                 const float w = kWs[dx + 2] * t * t;
                 au += w * nu;
                 av += w * nv;
                 aw += w;
             }
-            const float iaw = 1.0f / std::max(aw, 1e-8f);
-            u_h[row + lx] = au * iaw;
-            v_h[row + lx] = av * iaw;
+            const float iaw = 1.0f / aw;
+            uh_row[lx] = au * iaw;
+            vh_row[lx] = av * iaw;
+        };
+        if (ww >= 8) {
+            do_h_scalar(0);
+            do_h_scalar(1);
+            int lx = 2;
+#if RCD_USE_NEON && defined(__aarch64__)
+            const float32x4_t v_one = vdupq_n_f32(1.0f);
+            const float32x4_t v_h2s = vdupq_n_f32(half_inv_2s2);
+            const float32x4_t v_w0 = vdupq_n_f32(kWs[0]);
+            const float32x4_t v_w1 = vdupq_n_f32(kWs[1]);
+            for (; lx + 4 <= ww - 2; lx += 4) {
+                float32x4_t uc = vld1q_f32(ur + lx);
+                float32x4_t vc = vld1q_f32(vr + lx);
+                float32x4_t au = uc;
+                float32x4_t av = vc;
+                float32x4_t aw = v_one;
+                auto acc_tap = [&](int dx, float32x4_t vw) {
+                    float32x4_t nu = vld1q_f32(ur + lx + dx);
+                    float32x4_t nv = vld1q_f32(vr + lx + dx);
+                    float32x4_t du = vsubq_f32(nu, uc);
+                    float32x4_t dv = vsubq_f32(nv, vc);
+                    float32x4_t d2 = vfmaq_f32(vmulq_f32(du, du), dv, dv);
+                    float32x4_t t = vdivq_f32(v_one, vfmaq_f32(v_one, d2, v_h2s));
+                    float32x4_t w = vmulq_f32(vw, vmulq_f32(t, t));
+                    au = vfmaq_f32(au, w, nu);
+                    av = vfmaq_f32(av, w, nv);
+                    aw = vaddq_f32(aw, w);
+                };
+                acc_tap(-2, v_w0);
+                acc_tap(-1, v_w1);
+                acc_tap( 1, v_w1);
+                acc_tap( 2, v_w0);
+                vst1q_f32(uh_row + lx, vdivq_f32(au, aw));
+                vst1q_f32(vh_row + lx, vdivq_f32(av, aw));
+            }
+#endif
+            for (; lx < ww - 2; ++lx) do_h_scalar(lx);
+            do_h_scalar(ww - 2);
+            do_h_scalar(ww - 1);
+        } else {
+            for (int lx = 0; lx < ww; ++lx) do_h_scalar(lx);
         }
     }
 
     for (int gy = y0; gy < y1; ++gy) {
         const int ly = gy - wy0;
         const size_t row = static_cast<size_t>(ly) * ww;
-        float* dst = out_rgb_wb + static_cast<size_t>(gy - y0) * out_w * 3;
-        for (int gx = x0; gx < x1; ++gx) {
+        const float* uh_m2 = u_h.data() + static_cast<size_t>(clamp_i(ly - 2, 0, wh - 1)) * ww;
+        const float* uh_m1 = u_h.data() + static_cast<size_t>(clamp_i(ly - 1, 0, wh - 1)) * ww;
+        const float* uh_0  = u_h.data() + row;
+        const float* uh_p1 = u_h.data() + static_cast<size_t>(clamp_i(ly + 1, 0, wh - 1)) * ww;
+        const float* uh_p2 = u_h.data() + static_cast<size_t>(clamp_i(ly + 2, 0, wh - 1)) * ww;
+        const float* vh_m2 = v_h.data() + static_cast<size_t>(clamp_i(ly - 2, 0, wh - 1)) * ww;
+        const float* vh_m1 = v_h.data() + static_cast<size_t>(clamp_i(ly - 1, 0, wh - 1)) * ww;
+        const float* vh_0  = v_h.data() + row;
+        const float* vh_p1 = v_h.data() + static_cast<size_t>(clamp_i(ly + 1, 0, wh - 1)) * ww;
+        const float* vh_p2 = v_h.data() + static_cast<size_t>(clamp_i(ly + 2, 0, wh - 1)) * ww;
+        const float* u_orig = u_buf.data() + row;
+        const float* v_orig = v_buf.data() + row;
+        const float* y_row  = y_buf.data() + row;
+        float* dst = out_rgb_wb + static_cast<size_t>(gy - y0) * out_row_stride_floats;
+
+        int gx = x0;
+#if RCD_USE_NEON && defined(__aarch64__)
+        const float32x4_t v_one = vdupq_n_f32(1.0f);
+        const float32x4_t v_zero = vdupq_n_f32(0.0f);
+        const float32x4_t v_h2s = vdupq_n_f32(half_inv_2s2);
+        const float32x4_t v_w0 = vdupq_n_f32(kWs[0]);
+        const float32x4_t v_w1 = vdupq_n_f32(kWs[1]);
+        const float32x4_t v_fcs = vdupq_n_f32(fcs_strength);
+        const float32x4_t v_dmin = vdupq_n_f32(0.02f);
+        const float32x4_t v_c1402 = vdupq_n_f32(1.402000f);
+        const float32x4_t v_c0344 = vdupq_n_f32(-0.344136f);
+        const float32x4_t v_c0714 = vdupq_n_f32(-0.714136f);
+        const float32x4_t v_c1772 = vdupq_n_f32(1.772000f);
+        for (; gx + 4 <= x1; gx += 4) {
+            const int lx = gx - wx0;
+            float32x4_t uc = vld1q_f32(uh_0 + lx);
+            float32x4_t vc = vld1q_f32(vh_0 + lx);
+            float32x4_t au = uc;
+            float32x4_t av = vc;
+            float32x4_t aw = v_one;
+            auto acc_vtap = [&](const float* up, const float* vp, float32x4_t vw) {
+                float32x4_t nu = vld1q_f32(up + lx);
+                float32x4_t nv = vld1q_f32(vp + lx);
+                float32x4_t du = vsubq_f32(nu, uc);
+                float32x4_t dv = vsubq_f32(nv, vc);
+                float32x4_t d2 = vfmaq_f32(vmulq_f32(du, du), dv, dv);
+                float32x4_t t = vdivq_f32(v_one, vfmaq_f32(v_one, d2, v_h2s));
+                float32x4_t w = vmulq_f32(vw, vmulq_f32(t, t));
+                au = vfmaq_f32(au, w, nu);
+                av = vfmaq_f32(av, w, nv);
+                aw = vaddq_f32(aw, w);
+            };
+            acc_vtap(uh_m2, vh_m2, v_w0);
+            acc_vtap(uh_m1, vh_m1, v_w1);
+            acc_vtap(uh_p1, vh_p1, v_w1);
+            acc_vtap(uh_p2, vh_p2, v_w0);
+            float32x4_t uf = vdivq_f32(au, aw);
+            float32x4_t vf = vdivq_f32(av, aw);
+            float32x4_t u0 = vld1q_f32(u_orig + lx);
+            float32x4_t v0 = vld1q_f32(v_orig + lx);
+            float32x4_t u_out = vfmaq_f32(u0, v_fcs, vsubq_f32(uf, u0));
+            float32x4_t v_out = vfmaq_f32(v0, v_fcs, vsubq_f32(vf, v0));
+            float32x4_t Y = vld1q_f32(y_row + lx);
+            float32x4_t denom = vmaxq_f32(Y, v_dmin);
+            float32x4_t Cb2 = vmulq_f32(u_out, denom);
+            float32x4_t Cr2 = vmulq_f32(v_out, denom);
+            float32x4_t Rs = vmaxq_f32(v_zero, vfmaq_f32(Y, v_c1402, Cr2));
+            float32x4_t Gs = vmaxq_f32(v_zero, vfmaq_f32(vfmaq_f32(Y, v_c0344, Cb2), v_c0714, Cr2));
+            float32x4_t Bs = vmaxq_f32(v_zero, vfmaq_f32(Y, v_c1772, Cb2));
+            float32x4x3_t rgb;
+            rgb.val[0] = vmulq_f32(Rs, Rs);
+            rgb.val[1] = vmulq_f32(Gs, Gs);
+            rgb.val[2] = vmulq_f32(Bs, Bs);
+            vst3q_f32(dst + static_cast<size_t>(gx - x0) * 3, rgb);
+        }
+#endif
+        for (; gx < x1; ++gx) {
             const int lx = gx - wx0;
             const size_t idx = row + lx;
-            const float uc = u_h[idx];
-            const float vc = v_h[idx];
-            float au = 0.0f, av = 0.0f, aw = 0.0f;
-            for (int dy = -2; dy <= 2; ++dy) {
-                const int ly2 = clamp_i(ly + dy, 0, wh - 1);
-                const size_t nidx = static_cast<size_t>(ly2) * ww + lx;
-                const float nu = u_h[nidx];
-                const float nv = v_h[nidx];
+            const float uc = uh_0[lx];
+            const float vc = vh_0[lx];
+            float au = uc, av = vc, aw = 1.0f;
+            const float* ups[4] = {uh_m2, uh_m1, uh_p1, uh_p2};
+            const float* vps[4] = {vh_m2, vh_m1, vh_p1, vh_p2};
+            const float ws[4]   = {kWs[0], kWs[1], kWs[3], kWs[4]};
+            for (int k = 0; k < 4; ++k) {
+                const float nu = ups[k][lx];
+                const float nv = vps[k][lx];
                 const float du = nu - uc;
                 const float dv = nv - vc;
-                const float d2 = du * du + dv * dv;
-                const float t = 1.0f / (1.0f + 0.5f * d2 * inv_2s2);
-                const float w = kWs[dy + 2] * t * t;
+                const float t = 1.0f / (1.0f + (du * du + dv * dv) * half_inv_2s2);
+                const float w = ws[k] * t * t;
                 au += w * nu;
                 av += w * nv;
                 aw += w;
             }
-            const float iaw = 1.0f / std::max(aw, 1e-8f);
+            const float iaw = 1.0f / aw;
             const float uf = au * iaw;
             const float vf = av * iaw;
             const float u_out = u_buf[idx] + fcs_strength * (uf - u_buf[idx]);
@@ -813,6 +996,38 @@ void rcd_demosaic_wb_band(const float* src_bayer,
             dst[oidx + 1] = G_s * G_s;
             dst[oidx + 2] = B_s * B_s;
         }
+    }
+}
+
+}  // namespace
+
+void rcd_demosaic_wb_band(const float* src_bayer,
+                          int W, int H, int cfa_id,
+                          float wb_r, float wb_g, float wb_b,
+                          int y0, int y1, int x0, int x1,
+                          float* out_rgb_wb,
+                          float fcs_strength,
+                          float fcs_sigma_uv,
+                          float defringe_strength) {
+    if (!src_bayer || !out_rgb_wb || W < 4 || H < 4 || y1 <= y0 || x1 <= x0) return;
+
+    fcs_strength = std::min(1.0f, std::max(0.0f, fcs_strength));
+    fcs_sigma_uv = std::max(0.01f, fcs_sigma_uv);
+    defringe_strength = std::min(1.0f, std::max(0.0f, defringe_strength));
+
+    // L2-cache-friendly 2D horizontal tiling with thread-local scratch reuse
+    // (cuts per-thread working set from ~25 MB to < 1 MB and eliminates ~750 malloc/free/shot)
+    thread_local RcdScratch scratch;
+    const int out_row_stride_floats = (x1 - x0) * 3;
+    constexpr int kTileW = 256;
+    for (int tx0 = x0; tx0 < x1; tx0 += kTileW) {
+        const int tx1 = std::min(x1, tx0 + kTileW);
+        rcd_demosaic_wb_tile(src_bayer, W, H, cfa_id, wb_r, wb_g, wb_b,
+                             y0, y1, tx0, tx1,
+                             out_rgb_wb + static_cast<size_t>(tx0 - x0) * 3,
+                             out_row_stride_floats,
+                             fcs_strength, fcs_sigma_uv, defringe_strength,
+                             scratch);
     }
 }
 

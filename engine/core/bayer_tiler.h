@@ -80,6 +80,15 @@ KSigmaSafeRange compute_ksigma_safe_range(const KSigmaAffine& ksigma,
                                           float start_frac = 0.78f,
                                           float end_frac = 0.94f);
 
+// Returns false if every 2x2 quad in the tile has quad_max >= safe_range.ramp_end
+// (meaning alpha == 0.0 everywhere in this tile, so NPU inference can be skipped bit-exactly).
+bool tile_needs_npu_under_ks_safe(const float* bayer_01,
+                                  int img_h,
+                                  int img_w,
+                                  const TileCoord& coord,
+                                  int tile_size,
+                                  const KSigmaSafeRange& safe_range);
+
 // Fused multi-threaded normalize (acc/wsum) + 2x2 quad luma-adaptive residual blend.
 // Eliminates the intermediate 48 MB denoised buffer and halves memory bandwidth.
 // When safe_range is non-NULL and enabled, smoothly attenuates alpha to 0 per 2x2 quad

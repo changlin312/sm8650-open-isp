@@ -62,6 +62,10 @@ typedef struct {
     int32_t isz_mode;               // 0 = auto (zoom_ratio >= 1.99f), 1 = force 1.0x, 2 = force 2.0x ISZ
     float digital_zoom;             // remaining digital crop zoom (>= 1.0f); Stage 3 JPEG/GainMap only
     int32_t profile_slot;           // 0 = 1.0x main (default), 1 = 2.0x ISZ, 2 = 0.7x UW (Cam 3)
+    uint8_t* ext_rgba8_out;         // optional caller-owned output buffer (eliminates 48 MB malloc+memcpy)
+    size_t ext_rgba8_cap;
+    uint8_t* ext_gainmap_out;       // optional caller-owned gainmap buffer (eliminates 3 MB malloc+memcpy)
+    size_t ext_gainmap_cap;
 } PipelineConfig;
 
 typedef struct {
@@ -89,6 +93,8 @@ typedef struct {
     float gm_ratio_min, gm_ratio_max;
     float gm_gamma, gm_offset_sdr, gm_offset_hdr, gm_headroom_stops;
     RawPipeTimings timings;
+    int32_t ext_rgba8_used;         // 1 if sdr_rgba8_out points to caller's ext_rgba8_out (do not free)
+    int32_t ext_gainmap_used;       // 1 if gainmap_r8_out points to caller's ext_gainmap_out (do not free)
 } RawPipeOutput;
 
 RawPipeHandle* raw_pipe_create(const RawPipeInitConfig* cfg, char* err_buf, int err_len);

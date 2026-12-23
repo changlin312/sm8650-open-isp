@@ -303,7 +303,8 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
         }
     }
 
-    // 5. Configure HTP burst power profile & low RPC control latency (non-fatal if unsupported)
+    // 5. Create HTP power config ID (start in idle power-saver; boost dynamically per burst)
+    rpc_control_latency_ = cfg.rpc_control_latency;
     if (cfg.perf_burst && iface->deviceGetInfrastructure) {
         QnnDevice_Infrastructure_t infra = nullptr;
         if (iface->deviceGetInfrastructure(&infra) == QNN_SUCCESS && infra) {
@@ -315,32 +316,8 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
                     perf.createPowerConfigId(0, 0, &p_id) == QNN_SUCCESS) {
                     power_cfg_id_ = p_id;
                     has_power_cfg_ = true;
-
-                    QnnHtpPerfInfrastructure_PowerConfig_t dcvs = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_INIT;
-                    dcvs.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
-                    dcvs.dcvsV3Config.contextId = p_id;
-                    dcvs.dcvsV3Config.setDcvsEnable = 1;
-                    dcvs.dcvsV3Config.dcvsEnable = 0;  // Disable throttling for burst
-                    dcvs.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
-                    dcvs.dcvsV3Config.setSleepLatency = 1;
-                    dcvs.dcvsV3Config.sleepLatency = 40;
-                    dcvs.dcvsV3Config.setSleepDisable = 1;
-                    dcvs.dcvsV3Config.sleepDisable = 1;
-                    dcvs.dcvsV3Config.setBusParams = 1;
-                    dcvs.dcvsV3Config.busVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-                    dcvs.dcvsV3Config.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-                    dcvs.dcvsV3Config.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-                    dcvs.dcvsV3Config.setCoreParams = 1;
-                    dcvs.dcvsV3Config.coreVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-                    dcvs.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-                    dcvs.dcvsV3Config.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-
-                    QnnHtpPerfInfrastructure_PowerConfig_t rpc = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_INIT;
-                    rpc.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
-                    rpc.rpcControlLatencyConfig = cfg.rpc_control_latency;
-
-                    const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&dcvs, &rpc, nullptr};
-                    perf.setPowerConfig(p_id, cfgs);
+                    power_burst_active_ = false;
+                    set_power_burst(false);
                 }
             }
         }
@@ -628,6 +605,71 @@ bool QnnHtpRunner::load_extra_model(const std::string& context_bin_path, std::st
     return true;
 }
 
+bool QnnHtpRunner::set_power_burst(bool enable) {
+    if (!has_power_cfg_ || !qnn_iface_) return false;
+    const auto* iface = static_cast<const QNN_INTERFACE_VER_TYPE*>(qnn_iface_);
+    if (!iface->deviceGetInfrastructure) return false;
+    QnnDevice_Infrastructure_t infra = nullptr;
+    if (iface->deviceGetInfrastructure(&infra) != QNN_SUCCESS || !infra) return false;
+    auto* htp_infra = reinterpret_cast<QnnHtpDevice_Infrastructure_t*>(infra);
+    if (htp_infra->infraType != QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF ||
+        !htp_infra->perfInfra.setPowerConfig) {
+        return false;
+    }
+
+    QnnHtpPerfInfrastructure_PowerConfig_t dcvs = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_INIT;
+    dcvs.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+    dcvs.dcvsV3Config.contextId = power_cfg_id_;
+    dcvs.dcvsV3Config.setDcvsEnable = 1;
+    dcvs.dcvsV3Config.setSleepLatency = 1;
+    dcvs.dcvsV3Config.setSleepDisable = 1;
+    dcvs.dcvsV3Config.setBusParams = 1;
+    dcvs.dcvsV3Config.setCoreParams = 1;
+
+    if (enable) {
+        dcvs.dcvsV3Config.dcvsEnable = 0;  // Disable throttling during active Stage 2 burst
+        dcvs.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
+        dcvs.dcvsV3Config.sleepLatency = 40;
+        dcvs.dcvsV3Config.sleepDisable = 1;
+        dcvs.dcvsV3Config.busVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        dcvs.dcvsV3Config.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        dcvs.dcvsV3Config.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        dcvs.dcvsV3Config.coreVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        dcvs.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        dcvs.dcvsV3Config.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+
+        QnnHtpPerfInfrastructure_PowerConfig_t rpc = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_INIT;
+        rpc.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
+        rpc.rpcControlLatencyConfig = rpc_control_latency_;
+
+        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&dcvs, &rpc, nullptr};
+        if (htp_infra->perfInfra.setPowerConfig(power_cfg_id_, cfgs) == QNN_SUCCESS) {
+            power_burst_active_ = true;
+            return true;
+        }
+        return false;
+    } else {
+        // Release HTP/bus back to DCVS power-saver during viewfinder idle
+        dcvs.dcvsV3Config.dcvsEnable = 1;
+        dcvs.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE;
+        dcvs.dcvsV3Config.sleepLatency = 1000;
+        dcvs.dcvsV3Config.sleepDisable = 0;
+        dcvs.dcvsV3Config.busVoltageCornerMin = DCVS_VOLTAGE_CORNER_DISABLE;
+        dcvs.dcvsV3Config.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_NOM;
+        dcvs.dcvsV3Config.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_TURBO;
+        dcvs.dcvsV3Config.coreVoltageCornerMin = DCVS_VOLTAGE_CORNER_DISABLE;
+        dcvs.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_NOM;
+        dcvs.dcvsV3Config.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_TURBO;
+
+        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&dcvs, nullptr};
+        if (htp_infra->perfInfra.setPowerConfig(power_cfg_id_, cfgs) == QNN_SUCCESS) {
+            power_burst_active_ = false;
+            return true;
+        }
+        return false;
+    }
+}
+
 bool QnnHtpRunner::execute_slot(int slot, double* exec_ms, std::string* err) {
     if (!ready_ || !models_[active_model_].loaded) {
         if (err) *err = "QnnHtpRunner not initialized";
@@ -745,6 +787,7 @@ bool QnnHtpRunner::execute_slot(int, double*, std::string* err) {
     if (err) *err = "QNN HTP backend is disabled in this build";
     return false;
 }
+bool QnnHtpRunner::set_power_burst(bool) { return false; }
 #endif
 
 }  // namespace sm8650
