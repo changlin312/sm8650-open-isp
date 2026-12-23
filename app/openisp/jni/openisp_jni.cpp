@@ -87,6 +87,8 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     jint cfa_id,
     jfloat iso,
     jfloat zoom_ratio,
+    jboolean isz_active,
+    jfloat digital_zoom,
     jfloatArray j_as_shot_neutral,
     jfloatArray j_color_matrix1,
     jfloatArray j_color_matrix2,
@@ -154,6 +156,8 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     pcfg.cfa_id = cfa_id;
     pcfg.iso = iso;
     pcfg.zoom_ratio = zoom_ratio;
+    pcfg.isz_mode = isz_active ? 2 : 1;
+    pcfg.digital_zoom = digital_zoom;
     pcfg.as_shot_neutral[0] = 0.5f;
     pcfg.as_shot_neutral[1] = 1.0f;
     pcfg.as_shot_neutral[2] = 0.6f;

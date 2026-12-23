@@ -1,0 +1,17 @@
+#pragma once
+
+namespace sm8650 {
+
+// Compute WB-scaled linear camera RGB (unclamped, >= 0) for a horizontal band
+// [y0, y1) and horizontal crop [x0, x1) of an LSC-corrected Bayer image (W x H).
+// Uses Luis Sanz Rodriguez's Ratio Corrected Demosaicing (RCD) in WB domain
+// (eliminating neutral-edge color fringing) with an 8px border halo inside the
+// full W x H image so crop boundaries have zero edge artifacts and peak RAM stays tiny.
+// Writes (y1 - y0) * (x1 - x0) * 3 float32 values in [R_wb, G_wb, B_wb] order.
+void rcd_demosaic_wb_band(const float* src_bayer,
+                          int W, int H, int cfa_id,
+                          float wb_r, float wb_g, float wb_b,
+                          int y0, int y1, int x0, int x1,
+                          float* out_rgb_wb);
+
+}  // namespace sm8650

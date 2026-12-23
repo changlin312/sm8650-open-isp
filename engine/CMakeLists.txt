@@ -26,6 +26,7 @@ set(ENGINE_NPU_SRCS
 
 set(ENGINE_DEVELOP_SRCS
     develop/isp_stage3.cpp
+    develop/rcd_demosaic.cpp
     develop/hdr_iso21496.cpp
 )
 

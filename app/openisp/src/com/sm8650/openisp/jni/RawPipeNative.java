@@ -36,6 +36,8 @@ public final class RawPipeNative {
             int cfaId,
             float iso,
             float zoomRatio,
+            boolean iszActive,
+            float digitalZoom,
             float[] asShotNeutral,
             float[] colorMatrix1,
             float[] colorMatrix2,

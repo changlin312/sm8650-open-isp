@@ -18,6 +18,7 @@ struct HdrDevelopParams {
     int orientation_deg = 0;        // 0, 90, 180, 270 clockwise
     float hdr_headroom_stops = 1.8f; // 0.0f = SDR-only; default 1.8f (~3.48x max linear highlight)
     float exposure_scale = 1.18f;   // clamp(post_raw_boost * 1.18f, 1.0f, 2.5f)
+    float digital_zoom = 1.0f;      // > 1.01f applies centered native-pixel crop (multiple of 4)
 };
 
 struct HdrGainMapMeta {
@@ -43,7 +44,8 @@ bool develop_linear_display_p3_f32(const float* bayer_01,
                                    float* out_resolved_p3_matrix = nullptr);
 
 // Stage 3B — STANDARD reference develop:
-//   Unclamped bilinear LSC -> Malvar-He-Cutler 5x5 demosaic (exact green phase)
+//   Unclamped bilinear LSC -> RCD (Ratio Corrected Demosaicing) in WB domain
+//   -> Optional centered even-aligned digital zoom crop (matches preview FoV)
 //   -> Highlight-preserving WB with smooth green-clip magenta guard
 //   -> Camera -> Linear Display P3 (D65)
 //   -> Subsampled scene analysis (gentle black-point anchor + adaptive ratio_max)

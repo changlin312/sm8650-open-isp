@@ -56,7 +56,9 @@ typedef struct {
     float halation_strength;
     float grain_strength;
     float vignette_strength;
-    float zoom_ratio;               // >= 1.99f selects 2.0x ISZ noise profile if loaded
+    float zoom_ratio;               // >= 1.99f selects 2.0x ISZ noise profile if loaded (when isz_mode==0)
+    int32_t isz_mode;               // 0 = auto (zoom_ratio >= 1.99f), 1 = force 1.0x, 2 = force 2.0x ISZ
+    float digital_zoom;             // remaining digital crop zoom (>= 1.0f); Stage 3 JPEG/GainMap only
 } PipelineConfig;
 
 typedef struct {

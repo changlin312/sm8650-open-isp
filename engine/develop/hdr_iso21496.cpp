@@ -1,4 +1,5 @@
 #include "hdr_iso21496.h"
+#include "rcd_demosaic.h"
 
 #include <algorithm>
 #include <cmath>
@@ -419,6 +420,22 @@ void compute_normalized_wb_gains(const float as_shot_neutral[3],
     }
 }
 
+void compute_centered_crop(int W, int H, float digital_zoom,
+                           int& cx0, int& cy0, int& cw, int& ch) {
+    if (digital_zoom <= 1.01f || W < 64 || H < 64) {
+        cx0 = 0;
+        cy0 = 0;
+        cw = W;
+        ch = H;
+        return;
+    }
+    const float dz = clampf(digital_zoom, 1.0f, 8.0f);
+    cw = clamp_i((static_cast<int>(std::lround(W / dz)) / 4) * 4, 16, W);
+    ch = clamp_i((static_cast<int>(std::lround(H / dz)) / 4) * 4, 16, H);
+    cx0 = ((W - cw) / 4) * 2;
+    cy0 = ((H - ch) / 4) * 2;
+}
+
 }  // namespace
 
 bool develop_linear_display_p3_f32(const float* bayer_01,
@@ -431,37 +448,48 @@ bool develop_linear_display_p3_f32(const float* bayer_01,
     const int H = p.height;
     const int cfa_id = p.cfa_id & 3;
 
+    int cx0 = 0, cy0 = 0, cw = W, ch = H;
+    compute_centered_crop(W, H, p.digital_zoom, cx0, cy0, cw, ch);
+
     std::vector<float> lsc_buf;
     const float* src = apply_unclamped_lsc_if_enabled(bayer_01, p, lsc_buf);
 
     float wb_r, wb_g, wb_b;
     compute_normalized_wb_gains(p.as_shot_neutral, wb_r, wb_g, wb_b);
+    const float inv_wb_g = 1.0f / std::max(wb_g, 1e-4f);
 
     float ccm[9];
     const int ccm_mode = build_wb_cam_to_display_p3_matrix(p, ccm);
     if (out_ccm_mode) *out_ccm_mode = ccm_mode;
     if (out_resolved_p3_matrix) std::memcpy(out_resolved_p3_matrix, ccm, sizeof(ccm));
 
-    const int n_threads = std::min<int>(6, std::max<int>(1, H / 128));
+    const int n_threads = std::min<int>(6, std::max<int>(1, ch / 64));
     auto worker = [&](int t) {
-        int y0 = (H * t) / n_threads;
-        int y1 = (H * (t + 1)) / n_threads;
-        for (int y = y0; y < y1; ++y) {
-            float* dst = out_p3_rgb_f32 + static_cast<size_t>(y) * W * 3;
-            for (int x = 0; x < W; ++x) {
-                float rc, gc, bc;
-                malvar_demosaic_pixel(src, W, H, y, x, cfa_id, rc, gc, bc);
-                float rw = std::max(0.0f, rc) * wb_r;
-                float gw = std::max(0.0f, gc) * wb_g;
-                float bw = std::max(0.0f, bc) * wb_b;
-                float clip_t = smoothstep(0.92f, 0.995f, gc);
-                if (clip_t > 0.0f) {
-                    rw = lerpf(rw, std::min(rw, gw), clip_t);
-                    bw = lerpf(bw, std::min(bw, gw), clip_t);
+        const int ly_start = (ch * t) / n_threads;
+        const int ly_end = (ch * (t + 1)) / n_threads;
+        std::vector<float> chunk_rgb(static_cast<size_t>(64) * cw * 3);
+        for (int ly0 = ly_start; ly0 < ly_end; ly0 += 64) {
+            const int ly1 = std::min(ly_end, ly0 + 64);
+            const int chunk_h = ly1 - ly0;
+            rcd_demosaic_wb_band(src, W, H, cfa_id, wb_r, wb_g, wb_b,
+                                 cy0 + ly0, cy0 + ly1, cx0, cx0 + cw,
+                                 chunk_rgb.data());
+            for (int r = 0; r < chunk_h; ++r) {
+                const float* srow = chunk_rgb.data() + static_cast<size_t>(r) * cw * 3;
+                float* dst = out_p3_rgb_f32 + static_cast<size_t>(ly0 + r) * cw * 3;
+                for (int x = 0; x < cw; ++x) {
+                    float rw = srow[x * 3 + 0];
+                    float gw = srow[x * 3 + 1];
+                    float bw = srow[x * 3 + 2];
+                    float clip_t = smoothstep(0.92f, 0.995f, gw * inv_wb_g);
+                    if (clip_t > 0.0f) {
+                        rw = lerpf(rw, std::min(rw, gw), clip_t);
+                        bw = lerpf(bw, std::min(bw, gw), clip_t);
+                    }
+                    dst[x * 3 + 0] = std::max(0.0f, ccm[0] * rw + ccm[1] * gw + ccm[2] * bw);
+                    dst[x * 3 + 1] = std::max(0.0f, ccm[3] * rw + ccm[4] * gw + ccm[5] * bw);
+                    dst[x * 3 + 2] = std::max(0.0f, ccm[6] * rw + ccm[7] * gw + ccm[8] * bw);
                 }
-                dst[x * 3 + 0] = std::max(0.0f, ccm[0] * rw + ccm[1] * gw + ccm[2] * bw);
-                dst[x * 3 + 1] = std::max(0.0f, ccm[3] * rw + ccm[4] * gw + ccm[5] * bw);
-                dst[x * 3 + 2] = std::max(0.0f, ccm[6] * rw + ccm[7] * gw + ccm[8] * bw);
             }
         }
     };
@@ -489,13 +517,16 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     const int W = p.width;
     const int H = p.height;
     const int cfa_id = p.cfa_id & 3;
+    int cx0 = 0, cy0 = 0, cw = W, ch = H;
+    compute_centered_crop(W, H, p.digital_zoom, cx0, cy0, cw, ch);
+
     const int rot = ((p.orientation_deg % 360) + 360) % 360;
     if (rot == 90 || rot == 270) {
-        out_w = H;
-        out_h = W;
+        out_w = ch;
+        out_h = cw;
     } else {
-        out_w = W;
-        out_h = H;
+        out_w = cw;
+        out_h = ch;
     }
 
     const bool hdr_on = (out_gainmap_r8 != nullptr && p.hdr_headroom_stops > 0.01f);
@@ -504,26 +535,24 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     constexpr float kEpsSdr = 1.0f / 64.0f;
     constexpr float kEpsHdr = 1.0f / 64.0f;
 
-    // 1. Unclamped bilinear LSC (preserves corner highlight headroom > 1.0)
+    // 1. Unclamped bilinear LSC over full sensor coordinates (preserves exact radial vignetting)
     std::vector<float> lsc_buf;
     const float* src = apply_unclamped_lsc_if_enabled(bayer_01, p, lsc_buf);
 
     // Highlight-safe WB gains normalized by min(wb) (G=1.0 on HP3)
     float wb_r, wb_g, wb_b;
     compute_normalized_wb_gains(p.as_shot_neutral, wb_r, wb_g, wb_b);
+    const float inv_wb_g = 1.0f / std::max(wb_g, 1e-4f);
 
     float ccm[9];
     const int ccm_mode_used = build_wb_cam_to_display_p3_matrix(p, ccm);
     out_gm.ccm_mode_used = ccm_mode_used;
     std::memcpy(out_gm.resolved_p3_matrix, ccm, sizeof(ccm));
 
-    auto cam_to_p3_luma = [&](float r_raw, float g_raw, float b_raw,
-                              float& pr, float& pg, float& pb, float& y_p3) {
-        float rw = std::max(0.0f, r_raw) * wb_r;
-        float gw = std::max(0.0f, g_raw) * wb_g;
-        float bw = std::max(0.0f, b_raw) * wb_b;
+    auto wb_to_p3_luma = [&](float rw, float gw, float bw,
+                             float& pr, float& pg, float& pb, float& y_p3) {
         // Smooth magenta-clip guard only near sensor green saturation
-        float clip_t = smoothstep(0.92f, 0.995f, g_raw);
+        float clip_t = smoothstep(0.92f, 0.995f, gw * inv_wb_g);
         if (clip_t > 0.0f) {
             rw = lerpf(rw, std::min(rw, gw), clip_t);
             bw = lerpf(bw, std::min(bw, gw), clip_t);
@@ -534,16 +563,19 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         y_p3 = 0.2289746f * pr + 0.6917385f * pg + 0.0792869f * pb;
     };
 
-    // 2. Pass 1: Fast strided scene analysis (black-point anchor + adaptive ratio_max)
-    const int step_y = std::max(1, H / 64);
-    const int step_x = std::max(1, W / 72);
+    // 2. Pass 1: Fast strided scene analysis inside the cropped output region
+    const int step_y = std::max(1, ch / 64);
+    const int step_x = std::max(1, cw / 72);
     std::vector<float> samples;
-    samples.reserve(((H + step_y - 1) / step_y) * ((W + step_x - 1) / step_x));
-    for (int y = 0; y < H; y += step_y) {
-        for (int x = 0; x < W; x += step_x) {
+    samples.reserve(((ch + step_y - 1) / step_y) * ((cw + step_x - 1) / step_x));
+    for (int ly = 0; ly < ch; ly += step_y) {
+        for (int lx = 0; lx < cw; lx += step_x) {
             float rc, gc, bc, pr, pg, pb, yp;
-            malvar_demosaic_pixel(src, W, H, y, x, cfa_id, rc, gc, bc);
-            cam_to_p3_luma(rc, gc, bc, pr, pg, pb, yp);
+            malvar_demosaic_pixel(src, W, H, cy0 + ly, cx0 + lx, cfa_id, rc, gc, bc);
+            wb_to_p3_luma(std::max(0.0f, rc) * wb_r,
+                          std::max(0.0f, gc) * wb_g,
+                          std::max(0.0f, bc) * wb_b,
+                          pr, pg, pb, yp);
             samples.push_back(yp);
         }
     }
@@ -573,11 +605,11 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     }
     const float inv_log2_rmax = hdr_on ? (1.0f / std::max(1e-5f, std::log2(ratio_max))) : 0.0f;
 
-    // 3. Pass 2: 6-thread full-res HNCS Display P3 develop + half-res ISO 21496-1 Gain Map
+    // 3. Pass 2: 6-thread strip-tiled RCD demosaic + HNCS Display P3 + half-res ISO 21496-1 Gain Map
     const uint8_t* lut = get_p3_srgb_lut();
     const int ow = out_w;
-    const int gm_raw_w = W / 2;
-    const int gm_raw_h = H / 2;
+    const int gm_raw_w = cw / 2;
+    const int gm_raw_h = ch / 2;
     const int gm_ow = out_w / 2;
     const int gm_oh = out_h / 2;
 
@@ -592,17 +624,15 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         out_gm.headroom_stops = std::log2(ratio_max);
     }
 
-    auto eval_pixel = [&](int y, int x, float& out_gnorm) -> uint32_t {
-        float rc, gc, bc, pr, pg, pb, yp;
-        malvar_demosaic_pixel(src, W, H, y, x, cfa_id, rc, gc, bc);
-        cam_to_p3_luma(rc, gc, bc, pr, pg, pb, yp);
+    auto eval_wb_pixel = [&](float rw, float gw, float bw, float& out_gnorm) -> uint32_t {
+        float pr, pg, pb, yp;
+        wb_to_p3_luma(rw, gw, bw, pr, pg, pb, yp);
 
         const float xv = luminance_to_x(yp);
         const float y_sdr = hncs_sdr_curve(xv);
         const float gain = (yp > 1e-6f) ? (y_sdr / yp) : 0.0f;
 
         // Hybrid 70% luminance-preserving + 30% per-channel filmic contrast
-        // (adds natural filmic color richness while keeping neutrals exact 0 chroma)
         const float r_lum = pr * gain;
         const float g_lum = pg * gain;
         const float b_lum = pb * gain;
@@ -668,101 +698,122 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
 
     auto* dst_u32 = reinterpret_cast<uint32_t*>(out_rgba8);
     // Align thread bands to even rows so 2x2 gainmap blocks never straddle threads
-    const int n_half_rows = H / 2;
+    const int n_half_rows = ch / 2;
     const int n_threads = std::min<int>(6, std::max<int>(1, n_half_rows / 64));
 
     auto run_band = [&](int hy_start, int hy_end) {
         const int y_start = hy_start * 2;
-        const int y_end = (hy_end == n_half_rows) ? H : (hy_end * 2);
+        const int y_end = (hy_end == n_half_rows) ? ch : (hy_end * 2);
+        constexpr int kChunkRows = 64;  // even & multiple of 32
+        std::vector<float> chunk_rgb(static_cast<size_t>(kChunkRows) * cw * 3);
 
-        if (rot == 90 || rot == 270) {
-            uint32_t blk[32][32];
-            float gblk[32][32];
-            for (int by = y_start; by < y_end; by += 32) {
-                const int bh = std::min(32, y_end - by);
-                for (int bx = 0; bx < W; bx += 32) {
-                    const int bw = std::min(32, W - bx);
-                    for (int ly = 0; ly < bh; ++ly) {
-                        for (int lx = 0; lx < bw; ++lx) {
-                            blk[ly][lx] = eval_pixel(by + ly, bx + lx, gblk[ly][lx]);
-                        }
-                    }
-                    if (rot == 90) {
-                        for (int lx = 0; lx < bw; ++lx) {
-                            uint32_t* drow = dst_u32 + static_cast<size_t>(bx + lx) * ow;
-                            for (int ly = bh - 1; ly >= 0; --ly) {
-                                drow[H - 1 - (by + ly)] = blk[ly][lx];
+        for (int cy_blk = y_start; cy_blk < y_end; cy_blk += kChunkRows) {
+            const int cy_blk_end = std::min(y_end, cy_blk + kChunkRows);
+            const int chunk_h = cy_blk_end - cy_blk;
+            rcd_demosaic_wb_band(src, W, H, cfa_id, wb_r, wb_g, wb_b,
+                                 cy0 + cy_blk, cy0 + cy_blk_end, cx0, cx0 + cw,
+                                 chunk_rgb.data());
+
+            if (rot == 90 || rot == 270) {
+                uint32_t blk[32][32];
+                float gblk[32][32];
+                for (int r0 = 0; r0 < chunk_h; r0 += 32) {
+                    const int bh = std::min(32, chunk_h - r0);
+                    const int by = cy_blk + r0;
+                    for (int bx = 0; bx < cw; bx += 32) {
+                        const int bw = std::min(32, cw - bx);
+                        for (int ly = 0; ly < bh; ++ly) {
+                            const float* srow = chunk_rgb.data() + static_cast<size_t>(r0 + ly) * cw * 3;
+                            for (int lx = 0; lx < bw; ++lx) {
+                                const size_t si = static_cast<size_t>(bx + lx) * 3;
+                                blk[ly][lx] = eval_wb_pixel(srow[si], srow[si + 1], srow[si + 2], gblk[ly][lx]);
                             }
                         }
-                        if (hdr_on) {
-                            const int gh = bh / 2;
-                            const int gw = bw / 2;
-                            for (int lx = 0; lx < gw; ++lx) {
-                                uint8_t* grow = out_gainmap_r8 + static_cast<size_t>((bx / 2) + lx) * gm_ow;
-                                for (int ly = gh - 1; ly >= 0; --ly) {
-                                    float gavg = 0.25f * (gblk[ly * 2][lx * 2] + gblk[ly * 2][lx * 2 + 1] +
-                                                          gblk[ly * 2 + 1][lx * 2] + gblk[ly * 2 + 1][lx * 2 + 1]);
-                                    grow[gm_raw_h - 1 - ((by / 2) + ly)] =
-                                        static_cast<uint8_t>(clamp_i(static_cast<int>(std::llround(gavg * 255.0f)), 0, 255));
+                        if (rot == 90) {
+                            for (int lx = 0; lx < bw; ++lx) {
+                                uint32_t* drow = dst_u32 + static_cast<size_t>(bx + lx) * ow;
+                                for (int ly = bh - 1; ly >= 0; --ly) {
+                                    drow[ch - 1 - (by + ly)] = blk[ly][lx];
+                                }
+                            }
+                            if (hdr_on) {
+                                const int gh = bh / 2;
+                                const int gw = bw / 2;
+                                for (int lx = 0; lx < gw; ++lx) {
+                                    uint8_t* grow = out_gainmap_r8 + static_cast<size_t>((bx / 2) + lx) * gm_ow;
+                                    for (int ly = gh - 1; ly >= 0; --ly) {
+                                        float gavg = 0.25f * (gblk[ly * 2][lx * 2] + gblk[ly * 2][lx * 2 + 1] +
+                                                              gblk[ly * 2 + 1][lx * 2] + gblk[ly * 2 + 1][lx * 2 + 1]);
+                                        grow[gm_raw_h - 1 - ((by / 2) + ly)] =
+                                            static_cast<uint8_t>(clamp_i(static_cast<int>(std::llround(gavg * 255.0f)), 0, 255));
+                                    }
+                                }
+                            }
+                        } else {
+                            for (int lx = 0; lx < bw; ++lx) {
+                                uint32_t* drow = dst_u32 + static_cast<size_t>(cw - 1 - (bx + lx)) * ow;
+                                for (int ly = 0; ly < bh; ++ly) {
+                                    drow[by + ly] = blk[ly][lx];
+                                }
+                            }
+                            if (hdr_on) {
+                                const int gh = bh / 2;
+                                const int gw = bw / 2;
+                                for (int lx = 0; lx < gw; ++lx) {
+                                    uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(gm_raw_w - 1 - ((bx / 2) + lx)) * gm_ow;
+                                    for (int ly = 0; ly < gh; ++ly) {
+                                        float gavg = 0.25f * (gblk[ly * 2][lx * 2] + gblk[ly * 2][lx * 2 + 1] +
+                                                              gblk[ly * 2 + 1][lx * 2] + gblk[ly * 2 + 1][lx * 2 + 1]);
+                                        grow[(by / 2) + ly] =
+                                            static_cast<uint8_t>(clamp_i(static_cast<int>(std::llround(gavg * 255.0f)), 0, 255));
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        for (int lx = 0; lx < bw; ++lx) {
-                            uint32_t* drow = dst_u32 + static_cast<size_t>(W - 1 - (bx + lx)) * ow;
-                            for (int ly = 0; ly < bh; ++ly) {
-                                drow[by + ly] = blk[ly][lx];
-                            }
-                        }
-                        if (hdr_on) {
-                            const int gh = bh / 2;
-                            const int gw = bw / 2;
-                            for (int lx = 0; lx < gw; ++lx) {
-                                uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(gm_raw_w - 1 - ((bx / 2) + lx)) * gm_ow;
-                                for (int ly = 0; ly < gh; ++ly) {
-                                    float gavg = 0.25f * (gblk[ly * 2][lx * 2] + gblk[ly * 2][lx * 2 + 1] +
-                                                          gblk[ly * 2 + 1][lx * 2] + gblk[ly * 2 + 1][lx * 2 + 1]);
-                                    grow[(by / 2) + ly] =
-                                        static_cast<uint8_t>(clamp_i(static_cast<int>(std::llround(gavg * 255.0f)), 0, 255));
-                                }
-                            }
+                    }
+                }
+            } else if (rot == 180) {
+                std::vector<float> gr0(cw), gr1(cw);
+                for (int r = 0; r + 1 < chunk_h; r += 2) {
+                    const int y = cy_blk + r;
+                    const float* s0 = chunk_rgb.data() + static_cast<size_t>(r) * cw * 3;
+                    const float* s1 = chunk_rgb.data() + static_cast<size_t>(r + 1) * cw * 3;
+                    uint32_t* d0 = dst_u32 + static_cast<size_t>(ch - 1 - y) * ow;
+                    uint32_t* d1 = dst_u32 + static_cast<size_t>(ch - 2 - y) * ow;
+                    for (int x = 0; x < cw; ++x) {
+                        const size_t si = static_cast<size_t>(x) * 3;
+                        d0[cw - 1 - x] = eval_wb_pixel(s0[si], s0[si + 1], s0[si + 2], gr0[x]);
+                        d1[cw - 1 - x] = eval_wb_pixel(s1[si], s1[si + 1], s1[si + 2], gr1[x]);
+                    }
+                    if (hdr_on) {
+                        uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(gm_raw_h - 1 - (y / 2)) * gm_ow;
+                        for (int x = 0; x < gm_raw_w; ++x) {
+                            float gavg = 0.25f * (gr0[x * 2] + gr0[x * 2 + 1] + gr1[x * 2] + gr1[x * 2 + 1]);
+                            grow[gm_raw_w - 1 - x] =
+                                static_cast<uint8_t>(clamp_i(static_cast<int>(std::llround(gavg * 255.0f)), 0, 255));
                         }
                     }
                 }
-            }
-        } else if (rot == 180) {
-            std::vector<float> gr0(W), gr1(W);
-            for (int y = y_start; y + 1 < y_end; y += 2) {
-                uint32_t* d0 = dst_u32 + static_cast<size_t>(H - 1 - y) * ow;
-                uint32_t* d1 = dst_u32 + static_cast<size_t>(H - 2 - y) * ow;
-                for (int x = 0; x < W; ++x) {
-                    d0[W - 1 - x] = eval_pixel(y, x, gr0[x]);
-                    d1[W - 1 - x] = eval_pixel(y + 1, x, gr1[x]);
-                }
-                if (hdr_on) {
-                    uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(gm_raw_h - 1 - (y / 2)) * gm_ow;
-                    for (int x = 0; x < gm_raw_w; ++x) {
-                        float gavg = 0.25f * (gr0[x * 2] + gr0[x * 2 + 1] + gr1[x * 2] + gr1[x * 2 + 1]);
-                        grow[gm_raw_w - 1 - x] =
-                            static_cast<uint8_t>(clamp_i(static_cast<int>(std::llround(gavg * 255.0f)), 0, 255));
+            } else {
+                std::vector<float> gr0(cw), gr1(cw);
+                for (int r = 0; r + 1 < chunk_h; r += 2) {
+                    const int y = cy_blk + r;
+                    const float* s0 = chunk_rgb.data() + static_cast<size_t>(r) * cw * 3;
+                    const float* s1 = chunk_rgb.data() + static_cast<size_t>(r + 1) * cw * 3;
+                    uint32_t* d0 = dst_u32 + static_cast<size_t>(y) * ow;
+                    uint32_t* d1 = dst_u32 + static_cast<size_t>(y + 1) * ow;
+                    for (int x = 0; x < cw; ++x) {
+                        const size_t si = static_cast<size_t>(x) * 3;
+                        d0[x] = eval_wb_pixel(s0[si], s0[si + 1], s0[si + 2], gr0[x]);
+                        d1[x] = eval_wb_pixel(s1[si], s1[si + 1], s1[si + 2], gr1[x]);
                     }
-                }
-            }
-        } else {
-            std::vector<float> gr0(W), gr1(W);
-            for (int y = y_start; y + 1 < y_end; y += 2) {
-                uint32_t* d0 = dst_u32 + static_cast<size_t>(y) * ow;
-                uint32_t* d1 = dst_u32 + static_cast<size_t>(y + 1) * ow;
-                for (int x = 0; x < W; ++x) {
-                    d0[x] = eval_pixel(y, x, gr0[x]);
-                    d1[x] = eval_pixel(y + 1, x, gr1[x]);
-                }
-                if (hdr_on) {
-                    uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(y / 2) * gm_ow;
-                    for (int x = 0; x < gm_raw_w; ++x) {
-                        float gavg = 0.25f * (gr0[x * 2] + gr0[x * 2 + 1] + gr1[x * 2] + gr1[x * 2 + 1]);
-                        grow[x] =
-                            static_cast<uint8_t>(clamp_i(static_cast<int>(std::llround(gavg * 255.0f)), 0, 255));
+                    if (hdr_on) {
+                        uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(y / 2) * gm_ow;
+                        for (int x = 0; x < gm_raw_w; ++x) {
+                            float gavg = 0.25f * (gr0[x * 2] + gr0[x * 2 + 1] + gr1[x * 2] + gr1[x * 2 + 1]);
+                            grow[x] =
+                                static_cast<uint8_t>(clamp_i(static_cast<int>(std::llround(gavg * 255.0f)), 0, 255));
+                        }
                     }
                 }
             }
