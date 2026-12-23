@@ -3,6 +3,7 @@
 #include "../core/hp3_ksigma.h"
 #include "../develop/hdr_iso21496.h"
 #include "../develop/isp_stage3.h"
+#include "../develop/rcd_demosaic.h"
 #include "../gpu/hdrplus_opencl.h"
 
 #include <cmath>
@@ -401,6 +402,133 @@ int main(int argc, char** argv) {
         if (lin_mode != 1 || ldiff > 1e-4f) {
             std::fprintf(stderr, "[FAIL] TEST 9c neutral linear P3 check failed\n");
             return 24;
+        }
+    }
+
+    // 10. Test RCD demosaic neutrality & sharp vertical edge anti-zipper (64x64 GBRG)
+    {
+        const int W = 64, H = 64;
+        const float asn[3] = {0.5f, 1.0f, 0.6f};
+        const float wb_r = 1.0f / asn[0], wb_g = 1.0f / asn[1], wb_b = 1.0f / asn[2];
+        const float wb_min = std::min(wb_r, std::min(wb_g, wb_b));
+        const float gr = wb_r / wb_min, gg = wb_g / wb_min, gb = wb_b / wb_min;
+
+        // 10a. Flat neutral gray
+        std::vector<float> flat(W * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                int p = ((y & 1) << 1) | (x & 1);
+                float lvl = 0.25f;
+                flat[y * W + x] = (p == 2) ? (lvl * asn[0]) : ((p == 1) ? (lvl * asn[2]) : (lvl * asn[1]));
+            }
+        }
+        std::vector<float> out_flat(W * H * 3, 0.0f);
+        sm8650::rcd_demosaic_wb_band(flat.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, out_flat.data());
+        float max_flat_err = 0.0f;
+        for (int y = 4; y < H - 4; ++y) {
+            for (int x = 4; x < W - 4; ++x) {
+                const float* q = &out_flat[(y * W + x) * 3];
+                max_flat_err = std::max(max_flat_err, std::fabs(q[0] - q[1]));
+                max_flat_err = std::max(max_flat_err, std::fabs(q[2] - q[1]));
+            }
+        }
+
+        // 10b. Sharp vertical neutral step edge (x < 32 -> 0.1, x >= 32 -> 0.8)
+        std::vector<float> edge(W * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                int p = ((y & 1) << 1) | (x & 1);
+                float lvl = (x < 32) ? 0.10f : 0.80f;
+                edge[y * W + x] = (p == 2) ? (lvl * asn[0]) : ((p == 1) ? (lvl * asn[2]) : (lvl * asn[1]));
+            }
+        }
+        std::vector<float> out_edge(W * H * 3, 0.0f);
+        sm8650::rcd_demosaic_wb_band(edge.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, out_edge.data());
+        float max_fc = 0.0f;
+        float max_step_err = 0.0f;
+        for (int y = 8; y < H - 8; ++y) {
+            for (int x = 8; x < W - 8; ++x) {
+                const float* q = &out_edge[(y * W + x) * 3];
+                max_fc = std::max(max_fc, std::fabs(q[0] - q[1]));
+                max_fc = std::max(max_fc, std::fabs(q[2] - q[1]));
+                float expected = (x < 32) ? 0.10f : 0.80f;
+                max_step_err = std::max(max_step_err, std::fabs(q[1] - expected));
+            }
+        }
+        // Verify strip-tiled parity across a band boundary (y=32)
+        std::vector<float> strip_top(32 * W * 3), strip_bot(32 * W * 3);
+        sm8650::rcd_demosaic_wb_band(edge.data(), W, H, 0, gr, gg, gb, 0, 32, 0, W, strip_top.data());
+        sm8650::rcd_demosaic_wb_band(edge.data(), W, H, 0, gr, gg, gb, 32, 64, 0, W, strip_bot.data());
+        float max_seam = 0.0f;
+        for (int x = 0; x < W * 3; ++x) {
+            max_seam = std::max(max_seam, std::fabs(strip_top[31 * W * 3 + x] - out_edge[31 * W * 3 + x]));
+            max_seam = std::max(max_seam, std::fabs(strip_bot[x] - out_edge[32 * W * 3 + x]));
+        }
+        std::printf("[TEST 10] RCD demosaic: flat_err=%.2e edge_fc=%.4f step_err=%.4f seam_err=%.2e\n",
+                    max_flat_err, max_fc, max_step_err, max_seam);
+        if (max_flat_err > 1e-5f || max_fc > 0.02f || max_seam > 1e-6f) {
+            std::fprintf(stderr, "[FAIL] TEST 10 RCD anti-zipper/neutrality check failed\n");
+            return 30;
+        }
+    }
+
+    // 11. Test Stage 3 digital crop (2.0x) + 90-deg rotation + Gain Map alignment (128x96 GBRG)
+    {
+        const int W = 128, H = 96;
+        const float asn[3] = {0.5f, 1.0f, 0.6f};
+        std::vector<float> bayer(W * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                // Inside centered 2x crop: x in [32..96), y in [24..72)
+                // Left half (x < 64) mid-gray 0.18, right half (x >= 64) specular highlight 2.5
+                float lvl = (x < 64) ? 0.18f : 2.5f;
+                int p = ((y & 1) << 1) | (x & 1);
+                bayer[y * W + x] = (p == 2) ? (lvl * asn[0]) : ((p == 1) ? (lvl * asn[2]) : (lvl * asn[1]));
+            }
+        }
+        sm8650::HdrDevelopParams hp;
+        hp.width = W;
+        hp.height = H;
+        hp.cfa_id = 0;
+        hp.as_shot_neutral[0] = asn[0];
+        hp.as_shot_neutral[1] = asn[1];
+        hp.as_shot_neutral[2] = asn[2];
+        const float cm1[9] = {
+            191.f/128.f, -91.f/128.f, -29.f/128.f,
+           -124.f/128.f, 240.f/128.f,   5.f/128.f,
+              5.f/128.f, -18.f/128.f,  93.f/128.f
+        };
+        for (int i = 0; i < 9; ++i) hp.color_matrix1[i] = cm1[i];
+        hp.orientation_deg = 90;
+        hp.hdr_headroom_stops = 1.8f;
+        hp.exposure_scale = 1.18f;
+        hp.digital_zoom = 2.0f;
+
+        std::vector<uint8_t> rgba(48 * 64 * 4, 0);
+        std::vector<uint8_t> gm(24 * 32, 0);
+        int ow = 0, oh = 0;
+        sm8650::HdrGainMapMeta gm_meta;
+        if (!sm8650::develop_stage3_hncs_hdr(bayer.data(), hp, rgba.data(), ow, oh, gm.data(), gm_meta)) {
+            std::fprintf(stderr, "[FAIL] TEST 11 develop_stage3_hncs_hdr(dz=2.0) failed\n");
+            return 31;
+        }
+        if (ow != 48 || oh != 64 || gm_meta.gainmap_w != 24 || gm_meta.gainmap_h != 32) {
+            std::fprintf(stderr, "[FAIL] TEST 11 dims %dx%d gm=%dx%d != expected 48x64 / 24x32\n",
+                         ow, oh, gm_meta.gainmap_w, gm_meta.gainmap_h);
+            return 32;
+        }
+        // Rotated 90 deg CW: x < 64 maps to upper half (dy < 32), x >= 64 maps to lower half (dy >= 32)
+        const uint8_t* mid_px = &rgba[(12 * ow + 24) * 4];
+        int mid_chroma = std::max(std::abs((int)mid_px[0] - (int)mid_px[1]),
+                                  std::abs((int)mid_px[2] - (int)mid_px[1]));
+        uint8_t gm_mid = gm[6 * gm_meta.gainmap_w + 12];
+        uint8_t gm_spec = gm[26 * gm_meta.gainmap_w + 12];
+        std::printf("[TEST 11] Crop(dz=2.0)+90deg: out=%dx%d gm=%dx%d midRGB=(%u,%u,%u) midChroma=%d gmMid=%u gmSpec=%u\n",
+                    ow, oh, gm_meta.gainmap_w, gm_meta.gainmap_h,
+                    mid_px[0], mid_px[1], mid_px[2], mid_chroma, gm_mid, gm_spec);
+        if (mid_chroma > 1 || gm_mid != 0 || gm_spec <= 120) {
+            std::fprintf(stderr, "[FAIL] TEST 11 crop/gainmap invariant check failed\n");
+            return 33;
         }
     }
 

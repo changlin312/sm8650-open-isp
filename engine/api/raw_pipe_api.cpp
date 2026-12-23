@@ -240,7 +240,10 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     const std::string cfa = cfa_id_to_str(cfg->cfa_id);
 
     const double iso = std::max(50.0, static_cast<double>(cfg->iso));
-    const bool use_isz = handle->has_profile_isz && (cfg->zoom_ratio >= 1.99f);
+    const bool hal_isz = (cfg->isz_mode == 2) ? true
+                       : ((cfg->isz_mode == 1) ? false : (cfg->zoom_ratio >= 1.99f));
+    const bool use_isz = handle->has_profile_isz && hal_isz;
+    const float eff_dz = (cfg->digital_zoom > 1.01f) ? cfg->digital_zoom : 1.0f;
     const char* profile_tag = use_isz ? "2.0x_isz" : "1.0x";
     const sm8650::HP3NoiseProfile& src_prof = use_isz ? handle->profile_isz : handle->profile;
 
@@ -470,6 +473,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         hp.hdr_headroom_stops = cfg->hdr_headroom_stops;
         const float boost = (cfg->post_raw_boost > 0.0f) ? cfg->post_raw_boost : 1.0f;
         hp.exposure_scale = std::min(2.5f, std::max(1.0f, boost * 1.18f));
+        hp.digital_zoom = eff_dz;
 
         int ow = 0, oh = 0;
         sm8650::HdrGainMapMeta gm_meta;
@@ -545,9 +549,9 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                          : ((ccm_mode_used == 2) ? "DNG_CM1_CM2_BRADFORD"
                          : ((ccm_mode_used == 0) ? "IDENTITY" : "N/A"));
     (void)ccm_name;
-    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s zoom=%.2f s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
+    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s isz_mode=%d zoom=%.2f dz=%.2f out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
                  "alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
-                 img_w, img_h, num_frames, profile_tag, cfg->zoom_ratio, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b, n_eff, ccm_name,
+                 img_w, img_h, num_frames, profile_tag, cfg->isz_mode, cfg->zoom_ratio, eff_dz, out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b, n_eff, ccm_name,
                  p3_mat_log[0], p3_mat_log[1], p3_mat_log[2],
                  p3_mat_log[0], p3_mat_log[4], p3_mat_log[8],
                  mt.alloc_ms, mt.upload_ms, mt.align_ms, mt.wiener_ms, mt.download_ms,

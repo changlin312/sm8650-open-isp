@@ -153,6 +153,8 @@ public final class Camera2Controller {
     private long lockedExpNs = 0L;
     private int lockedIso = 100;
     private float lockedZoom = 1.0f;
+    private boolean burstIszActive = false;
+    private float burstDigitalCropZoom = 1.0f;
     private float burstAlphaShadow = 0.85f;
     private float burstAlphaHighlight = 0.15f;
     private float burstHdrHeadroomStops = 1.8f;
@@ -952,6 +954,8 @@ public final class Camera2Controller {
             lockedExpNs = expNs;
             lockedIso = iso;
             lockedZoom = zoom;
+            burstIszActive = false;
+            burstDigitalCropZoom = 1.0f;
             burstAlphaShadow = alphaShadow;
             burstAlphaHighlight = alphaHighlight;
             burstHdrHeadroomStops = hdrHeadroomStops;
@@ -1127,6 +1131,24 @@ public final class Camera2Controller {
                 System.arraycopy(bl4, 0, burstBlackLevels, idx * 4, 4);
                 System.arraycopy(np6, 0, burstNoiseProfiles, idx * 6, 6);
                 if (idx == 0) {
+                    Float resZoom = res.get(CaptureResult.CONTROL_ZOOM_RATIO);
+                    Rect cropReg = res.get(CaptureResult.SCALER_CROP_REGION);
+                    Rect activeArr = characteristics != null
+                            ? characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) : null;
+                    burstIszActive = (lockedZoom >= 1.99f) && (resZoom != null)
+                            && (resZoom <= lockedZoom * 0.65f);
+                    float cropZoom = (activeArr != null && cropReg != null && cropReg.width() > 0)
+                            ? ((float) activeArr.width() / (float) cropReg.width()) : 1.0f;
+                    float resZoomVal = (resZoom != null && resZoom >= 1.0f)
+                            ? resZoom
+                            : (burstIszActive ? Math.max(1.0f, lockedZoom / 2.0f) : Math.max(1.0f, lockedZoom));
+                    burstDigitalCropZoom = Math.max(1.0f, Math.min(8.0f, Math.max(resZoomVal, cropZoom)));
+                    Log.i(TAG, String.format(Locale.US,
+                            "OPENISP_BURST_ISZ req_zoom=%.2f res_zoom=%s crop_zoom=%.3f isz=%s digital_zoom=%.3f",
+                            lockedZoom,
+                            resZoom != null ? String.format(Locale.US, "%.3f", resZoom) : "null",
+                            cropZoom, burstIszActive, burstDigitalCropZoom));
+
                     Integer prb = res.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
                     if (prb != null && prb > 0) {
                         burstPostRawBoost = prb / 100.0f;
@@ -1226,6 +1248,8 @@ public final class Camera2Controller {
                         (float) lockedIso,
                         lockedExpNs,
                         lockedZoom,
+                        burstIszActive,
+                        burstDigitalCropZoom,
                         burstAsShotNeutral,
                         colorMatrix1.clone(),
                         colorMatrix2.clone(),
