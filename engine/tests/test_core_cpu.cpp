@@ -859,8 +859,8 @@ int main(int argc, char** argv) {
                         float r_raw = 0.45f, g_raw = 0.58f, b_raw = 0.15f;
                         bayer[y * W + x] = (p == 2) ? r_raw : ((p == 1) ? b_raw : g_raw);
                     } else {
-                        // Right: TRUE sensor-saturated G neutral highlight (G_pre=1.0, R/B raw elevated)
-                        float r_raw = 0.65f, g_raw = 1.00f, b_raw = 0.72f;
+                        // Right: TRUE sensor-saturated G neutral highlight (G_pre=1.0, R/B=1.30x neutral)
+                        float r_raw = 0.65f, g_raw = 1.00f, b_raw = 0.78f;
                         bayer[y * W + x] = (p == 2) ? r_raw : ((p == 1) ? b_raw : g_raw);
                     }
                 }
@@ -906,10 +906,129 @@ int main(int argc, char** argv) {
             std::printf("[TEST 13c] Stage3 pre-LSC guard: unsat_R/G=%.3f (expect >1.35) "
                         "sat_lin_chroma=%.2e sat_s3b_RGB=(%u,%u,%u) chroma=%d\n",
                         r_ratio, sat_chroma, rpx[0], rpx[1], rpx[2], s3b_sat_chroma);
-            if (r_ratio < 1.35f || sat_chroma > 1e-4f || s3b_sat_chroma > 1) {
-                std::fprintf(stderr, "[FAIL] TEST 13c Stage 3 pre-LSC guard check failed\n");
+            if (r_ratio < 1.35f || sat_chroma > 1e-4f || s3b_sat_chroma > 1 || rp[1] < 2.2f) {
+                std::fprintf(stderr, "[FAIL] TEST 13c Stage 3 pre-LSC guard check failed (rp_g=%.3f)\n", rp[1]);
                 return 42;
             }
+        }
+    }
+
+    // 14. Test IQ Q2: Chroma-aware Highlight Recovery + Highlight-Edge Purple-Fringe Defringe
+    {
+        const int W = 64, H = 64;
+        const float asn[3] = {0.5f, 1.0f, 0.6f};
+        const float wb_r = 1.0f / asn[0], wb_g = 1.0f / asn[1], wb_b = 1.0f / asn[2];
+        const float wb_min = std::min(wb_r, std::min(wb_g, wb_b));
+        const float gr = wb_r / wb_min, gg = wb_g / wb_min, gb = wb_b / wb_min;
+
+        // 14a. Chroma-aware highlight recovery across 3 quadrants:
+        //   TL: G-clipped blue sky (rw=0.70, gw=1.00 clipped, bw=1.55) -> preserve B > G > R, zero magenta
+        //   TR: G-clipped golden sunset (rw=1.70, gw=1.00 clipped, bw=0.55) -> preserve R > G > B, zero magenta
+        //   BL: All-3-clipped lightbox (r_raw=1.0, g_raw=1.0, b_raw=1.0) -> exact neutral (2.0, 2.0, 2.0)
+        std::vector<float> hl_bayer(W * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                int p = ((y & 1) << 1) | (x & 1);
+                float r_raw, g_raw, b_raw;
+                if (y < 32 && x < 32) {
+                    r_raw = 0.70f / gr; g_raw = 1.00f; b_raw = 1.55f / gb;
+                } else if (y < 32 && x >= 32) {
+                    r_raw = 1.70f / gr; g_raw = 1.00f; b_raw = 0.55f / gb;
+                } else {
+                    r_raw = 1.00f; g_raw = 1.00f; b_raw = 1.00f;
+                }
+                hl_bayer[y * W + x] = (p == 2) ? r_raw : ((p == 1) ? b_raw : g_raw);
+            }
+        }
+        sm8650::HdrDevelopParams hp;
+        hp.width = W;
+        hp.height = H;
+        hp.cfa_id = 0;
+        hp.as_shot_neutral[0] = asn[0];
+        hp.as_shot_neutral[1] = asn[1];
+        hp.as_shot_neutral[2] = asn[2];
+        hp.fcs_strength = 0.0f;
+        hp.defringe_strength = 0.0f;
+        std::memset(hp.color_matrix1, 0, sizeof(hp.color_matrix1));
+        std::memset(hp.color_matrix2, 0, sizeof(hp.color_matrix2));
+        std::memset(hp.color_correction_transform, 0, sizeof(hp.color_correction_transform));
+        std::vector<float> hl_p3(static_cast<size_t>(W) * H * 3, 0.0f);
+        if (!sm8650::develop_linear_display_p3_f32(hl_bayer.data(), hp, hl_p3.data())) {
+            std::fprintf(stderr, "[FAIL] TEST 14a develop_linear_display_p3_f32 failed\n");
+            return 43;
+        }
+        const float* sky = &hl_p3[(16 * W + 16) * 3];
+        const float* sun = &hl_p3[(16 * W + 48) * 3];
+        const float* lbx = &hl_p3[(48 * W + 16) * 3];
+        const float lbx_chroma = std::max(std::fabs(lbx[0] - lbx[1]), std::fabs(lbx[2] - lbx[1]));
+        std::printf("[TEST 14a] HLRec: sky=(%.3f,%.3f,%.3f) sun=(%.3f,%.3f,%.3f) lbx=(%.3f,%.3f,%.3f,ch=%.2e)\n",
+                    sky[0], sky[1], sky[2], sun[0], sun[1], sun[2], lbx[0], lbx[1], lbx[2], lbx_chroma);
+        if (!(sky[2] > sky[1] + 0.15f && sky[1] > sky[0] + 0.15f)) {
+            std::fprintf(stderr, "[FAIL] TEST 14a blue sky hue not preserved\n");
+            return 44;
+        }
+        if (!(sun[0] > sun[1] + 0.25f && sun[1] > sun[2] + 0.25f)) {
+            std::fprintf(stderr, "[FAIL] TEST 14a golden sunset hue not preserved\n");
+            return 45;
+        }
+        if (lbx_chroma > 1e-4f || lbx[1] < 1.95f) {
+            std::fprintf(stderr, "[FAIL] TEST 14a all-3-clipped lightbox neutral/headroom check failed\n");
+            return 46;
+        }
+
+        // 14b. Backlit dark-branch-vs-bright-sky 2px purple fringe vs uniform purple flower
+        std::vector<float> pf_bayer(W * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                int p = ((y & 1) << 1) | (x & 1);
+                float r_c, g_c, b_c;
+                if (y < 32) {
+                    // Top half: backlit branch (x < 30 dark, x in [30..31] purple fringe, x >= 32 bright sky)
+                    if (x < 30) { r_c = 0.05f; g_c = 0.05f; b_c = 0.05f; }
+                    else if (x < 32) { r_c = 0.28f; g_c = 0.08f; b_c = 0.30f; }
+                    else { r_c = 0.90f; g_c = 0.90f; b_c = 0.90f; }
+                } else {
+                    // Bottom half: uniform purple flower (no bright highlight edge)
+                    r_c = 0.28f; g_c = 0.08f; b_c = 0.30f;
+                }
+                pf_bayer[y * W + x] = (p == 2) ? (r_c * asn[0]) : ((p == 1) ? (b_c * asn[2]) : (g_c * asn[1]));
+            }
+        }
+        std::vector<float> pf_off(W * H * 3, 0.0f), pf_on(W * H * 3, 0.0f);
+        std::vector<float> pf_top(32 * W * 3, 0.0f), pf_bot(32 * W * 3, 0.0f);
+        sm8650::rcd_demosaic_wb_band(pf_bayer.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, pf_off.data(), 0.0f, 0.08f, 0.0f);
+        sm8650::rcd_demosaic_wb_band(pf_bayer.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, pf_on.data(), 0.0f, 0.08f, 0.85f);
+        sm8650::rcd_demosaic_wb_band(pf_bayer.data(), W, H, 0, gr, gg, gb, 0, 32, 0, W, pf_top.data(), 0.0f, 0.08f, 0.85f);
+        sm8650::rcd_demosaic_wb_band(pf_bayer.data(), W, H, 0, gr, gg, gb, 32, 64, 0, W, pf_bot.data(), 0.0f, 0.08f, 0.85f);
+
+        auto purple_mag = [](const float* q) { return std::max(0.0f, std::min(q[0], q[2]) - q[1]); };
+        double fr_off = 0.0, fr_on = 0.0, fl_off = 0.0, fl_on = 0.0;
+        for (int y = 8; y < 24; ++y) {
+            for (int x = 30; x < 32; ++x) {
+                fr_off += purple_mag(&pf_off[(y * W + x) * 3]);
+                fr_on  += purple_mag(&pf_on[(y * W + x) * 3]);
+            }
+        }
+        for (int y = 44; y < 56; ++y) {
+            for (int x = 16; x < 48; ++x) {
+                fl_off += purple_mag(&pf_off[(y * W + x) * 3]);
+                fl_on  += purple_mag(&pf_on[(y * W + x) * 3]);
+            }
+        }
+        float seam_pf = 0.0f;
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < W * 3; ++x) {
+                seam_pf = std::max(seam_pf, std::fabs(pf_top[y * W * 3 + x] - pf_on[y * W * 3 + x]));
+                seam_pf = std::max(seam_pf, std::fabs(pf_bot[y * W * 3 + x] - pf_on[(y + 32) * W * 3 + x]));
+            }
+        }
+        const double fr_drop = (fr_off > 1e-8) ? (1.0 - fr_on / fr_off) : 0.0;
+        const double fl_keep = (fl_off > 1e-8) ? (fl_on / fl_off) : 0.0;
+        std::printf("[TEST 14b] Defringe: fringe_drop=%.1f%% flower_keep=%.2f%% seam=%.2e\n",
+                    fr_drop * 100.0, fl_keep * 100.0, seam_pf);
+        if (fr_drop < 0.60 || fl_keep < 0.98 || seam_pf >= 1e-5f) {
+            std::fprintf(stderr, "[FAIL] TEST 14b Defringe check failed\n");
+            return 47;
         }
     }
 
