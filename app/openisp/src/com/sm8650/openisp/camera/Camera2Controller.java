@@ -106,6 +106,8 @@ public final class Camera2Controller {
     private final float[] colorMatrix1 = new float[9];
     private final float[] colorMatrix2 = new float[9];
     private int sensorOrientationDeg = 90;
+    private int lensFacing = CameraCharacteristics.LENS_FACING_BACK;
+    private volatile int deviceOrientationDeg = 0;
     private int minIso = 100;
     private int maxIso = 12800;
     private long minExpNs = 85_040L;
@@ -153,6 +155,7 @@ public final class Camera2Controller {
     private long lockedExpNs = 0L;
     private int lockedIso = 100;
     private float lockedZoom = 1.0f;
+    private int burstOrientationDeg = 90;
     private boolean burstIszActive = false;
     private float burstDigitalCropZoom = 1.0f;
     private float burstAlphaShadow = 0.85f;
@@ -202,6 +205,20 @@ public final class Camera2Controller {
         if (attachedParent != null) {
             attachedParent.addOnLayoutChangeListener(parentLayoutListener);
         }
+    }
+
+    public void setDeviceOrientationDeg(int deg) {
+        int norm = ((deg % 360) + 360) % 360;
+        int snapped = ((norm + 45) / 90 * 90) % 360;
+        deviceOrientationDeg = snapped;
+    }
+
+    private int computeCaptureOrientationDeg() {
+        int dev = deviceOrientationDeg;
+        if (lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+            return (sensorOrientationDeg - dev + 360) % 360;
+        }
+        return (sensorOrientationDeg + dev) % 360;
     }
 
     public void setZoom(float zoom) {
@@ -403,6 +420,8 @@ public final class Camera2Controller {
 
         Integer orient = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
         sensorOrientationDeg = (orient != null) ? orient : 90;
+        Integer facing = characteristics.get(CameraCharacteristics.LENS_FACING);
+        lensFacing = (facing != null) ? facing : CameraCharacteristics.LENS_FACING_BACK;
 
         Range<Integer> isoR = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
         if (isoR != null) {
@@ -954,6 +973,7 @@ public final class Camera2Controller {
             lockedExpNs = expNs;
             lockedIso = iso;
             lockedZoom = zoom;
+            burstOrientationDeg = computeCaptureOrientationDeg();
             burstIszActive = false;
             burstDigitalCropZoom = 1.0f;
             burstAlphaShadow = alphaShadow;
@@ -1102,9 +1122,13 @@ public final class Camera2Controller {
 
             byte[] dngTpl = null;
             if (idx == 0 && burstSaveDng) {
+                int shotOrient;
+                synchronized (burstLock) {
+                    shotOrient = burstOrientationDeg;
+                }
                 try (DngCreator dng = new DngCreator(characteristics, res);
                      ByteArrayOutputStream baos = new ByteArrayOutputStream(totalBytes + 65536)) {
-                    dng.setOrientation(degToExifOrientation(sensorOrientationDeg));
+                    dng.setOrientation(degToExifOrientation(shotOrient));
                     src.rewind();
                     dng.writeImage(baos, img);
                     dngTpl = baos.toByteArray();
@@ -1257,7 +1281,7 @@ public final class Camera2Controller {
                         burstLscBuf,
                         burstLscW,
                         burstLscH,
-                        sensorOrientationDeg,
+                        burstOrientationDeg,
                         burstAlphaShadow,
                         burstAlphaHighlight,
                         burstHdrHeadroomStops,

@@ -245,12 +245,12 @@ public final class CaptureQueue {
 
             String logMsg = String.format(
                     Locale.US,
-                    "OPENISP_SHOT_DONE zoom=%.1fx isz=%s dz=%.2f frames=%d iso=%.0f boost=%.2f n_eff=%.3f " +
+                    "OPENISP_SHOT_DONE zoom=%.1fx isz=%s dz=%.2f rot=%d frames=%d iso=%.0f boost=%.2f n_eff=%.3f " +
                             "cl_alloc=%.1f upload=%.1f align=%.1f wiener=%.1f dl=%.1f " +
                             "s2_wall=%.1f s2_npu=%.1f s3_dev=%.1f engine_total=%.1f jni_wall=%.1f " +
                             "jpg_ms=%.1f dng_ms=%.1f out=%dx%d gm=%dx%d ratioMax=%.3f headroom=%.2fEV " +
                             "verified_gm=%s verified_rmax=%.3f jpg=%s dng=%s",
-                    job.zoomRatio, job.iszActive, job.digitalCropZoom, job.frameBuffers.length, job.iso, job.postRawBoost, outTimings[9],
+                    job.zoomRatio, job.iszActive, job.digitalCropZoom, job.orientationDeg, job.frameBuffers.length, job.iso, job.postRawBoost, outTimings[9],
                     outTimings[0], outTimings[1], outTimings[2], outTimings[3], outTimings[4],
                     outTimings[5], outTimings[6], outTimings[7], outTimings[8], jniWallMs,
                     jpgMs, dngMs, sdrW, sdrH, gmW, gmH, gmRatioMax, gmHeadroomStops,

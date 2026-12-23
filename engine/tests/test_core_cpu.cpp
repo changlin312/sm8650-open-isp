@@ -499,36 +499,52 @@ int main(int argc, char** argv) {
               5.f/128.f, -18.f/128.f,  93.f/128.f
         };
         for (int i = 0; i < 9; ++i) hp.color_matrix1[i] = cm1[i];
-        hp.orientation_deg = 90;
         hp.hdr_headroom_stops = 1.8f;
         hp.exposure_scale = 1.18f;
         hp.digital_zoom = 2.0f;
 
-        std::vector<uint8_t> rgba(48 * 64 * 4, 0);
-        std::vector<uint8_t> gm(24 * 32, 0);
-        int ow = 0, oh = 0;
-        sm8650::HdrGainMapMeta gm_meta;
-        if (!sm8650::develop_stage3_hncs_hdr(bayer.data(), hp, rgba.data(), ow, oh, gm.data(), gm_meta)) {
-            std::fprintf(stderr, "[FAIL] TEST 11 develop_stage3_hncs_hdr(dz=2.0) failed\n");
-            return 31;
-        }
-        if (ow != 48 || oh != 64 || gm_meta.gainmap_w != 24 || gm_meta.gainmap_h != 32) {
-            std::fprintf(stderr, "[FAIL] TEST 11 dims %dx%d gm=%dx%d != expected 48x64 / 24x32\n",
-                         ow, oh, gm_meta.gainmap_w, gm_meta.gainmap_h);
-            return 32;
-        }
-        // Rotated 90 deg CW: x < 64 maps to upper half (dy < 32), x >= 64 maps to lower half (dy >= 32)
-        const uint8_t* mid_px = &rgba[(12 * ow + 24) * 4];
-        int mid_chroma = std::max(std::abs((int)mid_px[0] - (int)mid_px[1]),
-                                  std::abs((int)mid_px[2] - (int)mid_px[1]));
-        uint8_t gm_mid = gm[6 * gm_meta.gainmap_w + 12];
-        uint8_t gm_spec = gm[26 * gm_meta.gainmap_w + 12];
-        std::printf("[TEST 11] Crop(dz=2.0)+90deg: out=%dx%d gm=%dx%d midRGB=(%u,%u,%u) midChroma=%d gmMid=%u gmSpec=%u\n",
-                    ow, oh, gm_meta.gainmap_w, gm_meta.gainmap_h,
-                    mid_px[0], mid_px[1], mid_px[2], mid_chroma, gm_mid, gm_spec);
-        if (mid_chroma > 1 || gm_mid != 0 || gm_spec <= 120) {
-            std::fprintf(stderr, "[FAIL] TEST 11 crop/gainmap invariant check failed\n");
-            return 33;
+        const struct {
+            int rot;
+            int exp_w, exp_h;
+            int exp_gmw, exp_gmh;
+            int mid_x, mid_y;
+            int gm_mid_x, gm_mid_y;
+            int gm_spec_x, gm_spec_y;
+        } kCases[4] = {
+            {  0, 64, 48, 32, 24, 16, 24,  8, 12, 24, 12},
+            { 90, 48, 64, 24, 32, 24, 12, 12,  6, 12, 26},
+            {180, 64, 48, 32, 24, 48, 24, 24, 12,  8, 12},
+            {270, 48, 64, 24, 32, 24, 52, 12, 26, 12,  6},
+        };
+        for (const auto& tc : kCases) {
+            hp.orientation_deg = tc.rot;
+            std::vector<uint8_t> rgba(static_cast<size_t>(tc.exp_w) * tc.exp_h * 4, 0);
+            std::vector<uint8_t> gm(static_cast<size_t>(tc.exp_gmw) * tc.exp_gmh, 0);
+            int ow = 0, oh = 0;
+            sm8650::HdrGainMapMeta gm_meta;
+            if (!sm8650::develop_stage3_hncs_hdr(bayer.data(), hp, rgba.data(), ow, oh, gm.data(), gm_meta)) {
+                std::fprintf(stderr, "[FAIL] TEST 11 develop_stage3_hncs_hdr(dz=2.0, rot=%d) failed\n", tc.rot);
+                return 31;
+            }
+            if (ow != tc.exp_w || oh != tc.exp_h ||
+                gm_meta.gainmap_w != tc.exp_gmw || gm_meta.gainmap_h != tc.exp_gmh) {
+                std::fprintf(stderr, "[FAIL] TEST 11 rot=%d dims %dx%d gm=%dx%d != expected %dx%d / %dx%d\n",
+                             tc.rot, ow, oh, gm_meta.gainmap_w, gm_meta.gainmap_h,
+                             tc.exp_w, tc.exp_h, tc.exp_gmw, tc.exp_gmh);
+                return 32;
+            }
+            const uint8_t* mid_px = &rgba[(tc.mid_y * ow + tc.mid_x) * 4];
+            int mid_chroma = std::max(std::abs((int)mid_px[0] - (int)mid_px[1]),
+                                      std::abs((int)mid_px[2] - (int)mid_px[1]));
+            uint8_t gm_mid = gm[tc.gm_mid_y * gm_meta.gainmap_w + tc.gm_mid_x];
+            uint8_t gm_spec = gm[tc.gm_spec_y * gm_meta.gainmap_w + tc.gm_spec_x];
+            std::printf("[TEST 11] Crop(dz=2.0)+%ddeg: out=%dx%d gm=%dx%d midRGB=(%u,%u,%u) midChroma=%d gmMid=%u gmSpec=%u\n",
+                        tc.rot, ow, oh, gm_meta.gainmap_w, gm_meta.gainmap_h,
+                        mid_px[0], mid_px[1], mid_px[2], mid_chroma, gm_mid, gm_spec);
+            if (mid_chroma > 1 || gm_mid != 0 || gm_spec <= 120) {
+                std::fprintf(stderr, "[FAIL] TEST 11 rot=%d crop/gainmap invariant check failed\n", tc.rot);
+                return 33;
+            }
         }
     }
 
