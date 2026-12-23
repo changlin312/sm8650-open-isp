@@ -56,11 +56,15 @@ import java.util.concurrent.Executor;
 
 public final class Camera2Controller {
     private static final String TAG = "OpenISP";
+    public static final String CAM_MAIN = "0";
+    public static final String CAM_FRONT = "1";
+    public static final String CAM_UW = "3";
+    public static final float UW_BASE_ZOOM = 0.7f;
 
     public interface Listener {
         void onStatus(String status);
         void onPreviewModeChanged(String modeBadge);
-        void onCameraCapabilities(int minIso, int maxIso, long minExpNs, long maxExpNs,
+        void onCameraCapabilities(String cameraId, int minIso, int maxIso, long minExpNs, long maxExpNs,
                                   float minZoom, float maxZoom,
                                   int minAeComp, int maxAeComp, float aeStepEv);
         void onLiveMetrics(float zoom, boolean iszActive, int iso, long expNs,
@@ -74,7 +78,7 @@ public final class Camera2Controller {
     private final CameraManager cameraManager;
     private final SurfaceView surfaceView;
     private final Listener listener;
-    private final String cameraId = "0";
+    private volatile String cameraId = CAM_MAIN;
 
     private CameraCharacteristics characteristics;
     private CameraDevice cameraDevice;
@@ -91,6 +95,8 @@ public final class Camera2Controller {
 
     private volatile boolean surfaceReady = false;
     private volatile float currentZoom = 1.0f;
+    private volatile float displayZoom = 1.0f;
+    private volatile boolean isSwitchingCamera = false;
     private volatile boolean isCapturingBurst = false;
     private volatile boolean wantAutoCapture = false;
     private volatile TotalCaptureResult lastPreviewResult;
@@ -98,6 +104,7 @@ public final class Camera2Controller {
 
     private boolean hwIsoPriority = false;
     private boolean hwShutterPriority = false;
+    private boolean hasAutoFocus = true;
 
     // Sensor static ranges/meta
     private int staticCfaId = 0; // OpenCL: 0=GBRG, 1=RGGB, 2=GRBG, 3=BGGR
@@ -155,6 +162,9 @@ public final class Camera2Controller {
     private long lockedExpNs = 0L;
     private int lockedIso = 100;
     private float lockedZoom = 1.0f;
+    private float burstDisplayZoom = 1.0f;
+    private String burstCameraId = CAM_MAIN;
+    private int burstProfileSlot = 0;
     private int burstOrientationDeg = 90;
     private boolean burstIszActive = false;
     private float burstDigitalCropZoom = 1.0f;
@@ -221,8 +231,69 @@ public final class Camera2Controller {
         return (sensorOrientationDeg + dev) % 360;
     }
 
+    public String getCameraId() {
+        return cameraId;
+    }
+
+    public boolean isUltraWide() {
+        return CAM_UW.equals(cameraId);
+    }
+
+    public boolean isFront() {
+        return CAM_FRONT.equals(cameraId);
+    }
+
+    public boolean isSwitchingCamera() {
+        return isSwitchingCamera;
+    }
+
+    /** Explicitly switch physical camera; zoom resets to targetCamZoom (default 1.0x). */
+    public void switchCamera(String newCameraId, float targetCamZoom) {
+        if (isCapturingBurst || newCameraId == null) return;
+        float camZ = Math.max(1.0f, targetCamZoom);
+        float dispZ = CAM_UW.equals(newCameraId) ? (UW_BASE_ZOOM * camZ) : camZ;
+        if (newCameraId.equals(this.cameraId) && camHandler != null && cameraDevice != null) {
+            setZoom(camZ);
+            return;
+        }
+        this.cameraId = newCameraId;
+        this.currentZoom = camZ;
+        this.displayZoom = dispZ;
+        this.pendingLogZoom = this.currentZoom;
+        this.lastLoggedZoom = -1.0f;
+        this.zoomSettleFrames = 0;
+        if (camHandler == null) return;
+
+        isSwitchingCamera = true;
+        camHandler.post(() -> {
+            camHandler.removeCallbacks(returnToCafRunnable);
+            tapAfActive = false;
+            waitingForAfLock = false;
+            activeMeteringAreas = null;
+            lastPreviewResult = null;
+            previewFrameCount = 0;
+
+            if (captureSession != null) {
+                try { captureSession.stopRepeating(); } catch (Exception ignored) {}
+                try { captureSession.close(); } catch (Exception ignored) {}
+                captureSession = null;
+            }
+            if (cameraDevice != null) {
+                try { cameraDevice.close(); } catch (Exception ignored) {}
+                cameraDevice = null;
+            }
+            if (rawReader != null) {
+                try { rawReader.close(); } catch (Exception ignored) {}
+                rawReader = null;
+            }
+            openCamera();
+        });
+    }
+
+    /** Zoom strictly within the currently active physical camera (never switches lenses). */
     public void setZoom(float zoom) {
         float clamped = clampZoom(zoom);
+        this.displayZoom = CAM_UW.equals(cameraId) ? (UW_BASE_ZOOM * clamped) : clamped;
         if (Math.abs(clamped - this.currentZoom) < 0.002f) return;
         this.currentZoom = clamped;
         this.pendingLogZoom = clamped;
@@ -380,11 +451,13 @@ public final class Camera2Controller {
 
             Log.i(TAG, "Opening cam=" + cameraId + " raw=" + rawSize + " preview=" + previewSize
                     + " cfaId=" + staticCfaId + " orient=" + sensorOrientationDeg
+                    + " iso=[" + minIso + "," + maxIso + "]"
                     + " hwIsoPrio=" + hwIsoPriority + " hwShutterPrio=" + hwShutterPriority);
-            listener.onCameraCapabilities(minIso, maxIso, minExpNs, maxExpNs,
+            listener.onCameraCapabilities(cameraId, minIso, maxIso, minExpNs, maxExpNs,
                     minZoom, maxZoom, minAeComp, maxAeComp, aeStepEv);
             cameraManager.openCamera(cameraId, stateCallback, camHandler);
         } catch (Exception e) {
+            isSwitchingCamera = false;
             Log.e(TAG, "openCamera failed", e);
             listener.onStatus("openCamera failed: " + e.getMessage());
         }
@@ -423,6 +496,9 @@ public final class Camera2Controller {
         Integer facing = characteristics.get(CameraCharacteristics.LENS_FACING);
         lensFacing = (facing != null) ? facing : CameraCharacteristics.LENS_FACING_BACK;
 
+        Float minFd = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+        hasAutoFocus = (minFd != null && minFd > 0.0f);
+
         Range<Integer> isoR = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
         if (isoR != null) {
             minIso = isoR.getLower();
@@ -437,6 +513,11 @@ public final class Camera2Controller {
         if (zoomR != null) {
             minZoom = zoomR.getLower();
             maxZoom = zoomR.getUpper();
+        }
+        currentZoom = clampZoom(currentZoom);
+        synchronized (expLock) {
+            expState.manualIso = clampIso(expState.manualIso);
+            expState.manualExpNs = clampExp(expState.manualExpNs);
         }
         Range<Integer> aeCompR = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
         if (aeCompR != null) {
@@ -521,6 +602,7 @@ public final class Camera2Controller {
         public void onError(CameraDevice camera, int error) {
             camera.close();
             cameraDevice = null;
+            isSwitchingCamera = false;
             Log.e(TAG, "CameraDevice error=" + error);
             listener.onStatus("Camera error: " + error);
         }
@@ -584,7 +666,8 @@ public final class Camera2Controller {
                         @Override
                         public void onConfigured(CameraCaptureSession session) {
                             captureSession = session;
-                            Log.i(TAG, "OPENISP_PREVIEW_MODE mode=SDR previewSize=" + previewSize
+                            isSwitchingCamera = false;
+                            Log.i(TAG, "OPENISP_PREVIEW_MODE cam=" + cameraId + " mode=SDR previewSize=" + previewSize
                                     + " rawSize=" + rawSize);
                             listener.onPreviewModeChanged("SDR");
                             startPreviewRepeating();
@@ -592,6 +675,7 @@ public final class Camera2Controller {
 
                         @Override
                         public void onConfigureFailed(CameraCaptureSession session) {
+                            isSwitchingCamera = false;
                             Log.w(TAG, "Session configure failed (SDR)");
                             listener.onStatus("Session configure failed (SDR)");
                         }
@@ -714,8 +798,9 @@ public final class Camera2Controller {
             b.addTarget(s);
             b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
             b.set(CaptureRequest.CONTROL_AF_MODE,
-                    tapAfActive ? CaptureRequest.CONTROL_AF_MODE_AUTO
-                                : CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                    !hasAutoFocus ? CaptureRequest.CONTROL_AF_MODE_OFF
+                                  : (tapAfActive ? CaptureRequest.CONTROL_AF_MODE_AUTO
+                                                 : CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE));
             b.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
             b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
             b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
@@ -797,7 +882,7 @@ public final class Camera2Controller {
                 }
             }
 
-            boolean iszActive = currentZoom >= 1.99f && resZoomObj != null
+            boolean iszActive = CAM_MAIN.equals(cameraId) && currentZoom >= 1.99f && resZoomObj != null
                     && resZoomObj <= currentZoom * 0.65f;
 
             if (previewFrameCount % 6 == 1) {
@@ -805,7 +890,7 @@ public final class Camera2Controller {
                 synchronized (expLock) {
                     shownEv = expState.evLocked ? expState.manualEv : 0.0f;
                 }
-                listener.onLiveMetrics(currentZoom, iszActive, iso, expNs, shownEv, fd, afState);
+                listener.onLiveMetrics(displayZoom, iszActive, iso, expNs, shownEv, fd, afState);
             }
 
             if (wantAutoCapture && previewFrameCount >= 18 && !isCapturingBurst) {
@@ -860,8 +945,8 @@ public final class Camera2Controller {
         activeMeteringAreas = new MeteringRectangle[]{
                 new MeteringRectangle(left, top, box, box, MeteringRectangle.METERING_WEIGHT_MAX)
         };
-        tapAfActive = true;
-        waitingForAfLock = true;
+        tapAfActive = hasAutoFocus;
+        waitingForAfLock = hasAutoFocus;
         afFramesSinceTap = 0;
 
         boolean needRemeterPulse;
@@ -880,6 +965,10 @@ public final class Camera2Controller {
 
         try {
             startPreviewRepeating();
+            if (!hasAutoFocus) {
+                listener.onFocusLockResult(true);
+                return;
+            }
             CaptureRequest.Builder b = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
             b.addTarget(targetSurface);
             b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
@@ -973,6 +1062,9 @@ public final class Camera2Controller {
             lockedExpNs = expNs;
             lockedIso = iso;
             lockedZoom = zoom;
+            burstDisplayZoom = displayZoom;
+            burstCameraId = cameraId;
+            burstProfileSlot = CAM_UW.equals(cameraId) ? 2 : (CAM_FRONT.equals(cameraId) ? 3 : 0);
             burstOrientationDeg = computeCaptureOrientationDeg();
             burstIszActive = false;
             burstDigitalCropZoom = 1.0f;
@@ -1012,11 +1104,13 @@ public final class Camera2Controller {
                 b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs);
                 b.set(CaptureRequest.SENSOR_SENSITIVITY, iso);
                 b.set(CaptureRequest.CONTROL_AWB_LOCK, true);
-                if (focusDist != null) {
+                if (hasAutoFocus && focusDist != null) {
                     b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
                     b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDist);
                 } else {
-                    b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                    b.set(CaptureRequest.CONTROL_AF_MODE,
+                            hasAutoFocus ? CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                                         : CaptureRequest.CONTROL_AF_MODE_OFF);
                 }
                 b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
                 b.set(CaptureRequest.CONTROL_ENABLE_ZSL, false);
@@ -1159,8 +1253,10 @@ public final class Camera2Controller {
                     Rect cropReg = res.get(CaptureResult.SCALER_CROP_REGION);
                     Rect activeArr = characteristics != null
                             ? characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) : null;
-                    burstIszActive = (lockedZoom >= 1.99f) && (resZoom != null)
+                    burstIszActive = CAM_MAIN.equals(burstCameraId) && (lockedZoom >= 1.99f) && (resZoom != null)
                             && (resZoom <= lockedZoom * 0.65f);
+                    burstProfileSlot = CAM_UW.equals(burstCameraId) ? 2
+                            : (CAM_FRONT.equals(burstCameraId) ? 3 : (burstIszActive ? 1 : 0));
                     float cropZoom = (activeArr != null && cropReg != null && cropReg.width() > 0)
                             ? ((float) activeArr.width() / (float) cropReg.width()) : 1.0f;
                     float resZoomVal = (resZoom != null && resZoom >= 1.0f)
@@ -1168,8 +1264,8 @@ public final class Camera2Controller {
                             : (burstIszActive ? Math.max(1.0f, lockedZoom / 2.0f) : Math.max(1.0f, lockedZoom));
                     burstDigitalCropZoom = Math.max(1.0f, Math.min(8.0f, Math.max(resZoomVal, cropZoom)));
                     Log.i(TAG, String.format(Locale.US,
-                            "OPENISP_BURST_ISZ req_zoom=%.2f res_zoom=%s crop_zoom=%.3f isz=%s digital_zoom=%.3f",
-                            lockedZoom,
+                            "OPENISP_BURST_ISZ cam=%s slot=%d req_zoom=%.2f disp_zoom=%.2f res_zoom=%s crop_zoom=%.3f isz=%s digital_zoom=%.3f",
+                            burstCameraId, burstProfileSlot, lockedZoom, burstDisplayZoom,
                             resZoom != null ? String.format(Locale.US, "%.3f", resZoom) : "null",
                             cropZoom, burstIszActive, burstDigitalCropZoom));
 
@@ -1272,7 +1368,10 @@ public final class Camera2Controller {
                         (float) lockedIso,
                         lockedExpNs,
                         lockedZoom,
+                        burstDisplayZoom,
                         burstIszActive,
+                        burstProfileSlot,
+                        burstCameraId,
                         burstDigitalCropZoom,
                         burstAsShotNeutral,
                         colorMatrix1.clone(),

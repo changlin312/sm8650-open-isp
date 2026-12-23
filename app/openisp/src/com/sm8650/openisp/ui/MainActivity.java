@@ -56,7 +56,14 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "openisp_prefs";
     private static final String PREF_SAVE_DNG = "save_dng";
 
-    private static final float[] ZOOM_PRESETS = {1.0f, 2.0f, 5.0f};
+    private static final String[] LENS_IDS = {
+            Camera2Controller.CAM_UW,
+            Camera2Controller.CAM_MAIN,
+            Camera2Controller.CAM_FRONT
+    };
+    private static final String[] LENS_LABELS = {"0.7x 超广", "1.0x 主摄", "前置"};
+    private static final float[] ZOOM_PRESETS_MAIN = {1.0f, 2.0f, 5.0f};
+    private static final float[] ZOOM_PRESETS_OTHER = {1.0f, 1.5f, 2.0f};
     private static final int[] FRAME_OPTIONS = {8, 6, 4};
     private static final float[] HDR_STOPS_OPTIONS = {1.8f, 2.0f, 1.5f, 0.0f};
     private static final String[] MODES = {"STANDARD", "FILM", "VIDEO"};
@@ -84,6 +91,7 @@ public class MainActivity extends Activity {
     // Runtime capabilities & live readout
     private String hwBadge = "Init";
     private String previewBadge = "...";
+    private String activeCameraId = Camera2Controller.CAM_MAIN;
     private float minZoom = 1.0f;
     private float maxZoom = 8.0f;
     private int[] isoStops = ExposureControlState.ISO_STOPS;
@@ -118,6 +126,7 @@ public class MainActivity extends Activity {
     private Button alphaBtn;
     private Button modeBtn;
 
+    private final List<Button> lensButtons = new ArrayList<>();
     private final List<Button> zoomPresetButtons = new ArrayList<>();
     private TextView zoomReadout;
     private SeekBar zoomSeekBar;
@@ -152,7 +161,7 @@ public class MainActivity extends Activity {
 
         captureQueue = new CaptureQueue(this, queueListener);
         camera = new Camera2Controller(this, surfaceView, cameraListener);
-        camera.setZoom(currentZoom);
+        camera.switchCamera(activeCameraId, currentZoom);
         camera.applyExposureState(exposureState);
         orientationListener = new OrientationEventListener(this, SensorManager.SENSOR_DELAY_NORMAL) {
             @Override
@@ -182,7 +191,7 @@ public class MainActivity extends Activity {
         applyWindowColorMode();
         refreshAllUi();
         if (camera != null) {
-            camera.setZoom(currentZoom);
+            camera.switchCamera(activeCameraId, currentZoom);
             camera.applyExposureState(exposureState);
             if (autoCapturePending && captureQueue.isEngineReady()) {
                 camera.setWantAutoCapture(true);
@@ -197,8 +206,24 @@ public class MainActivity extends Activity {
     private void parseIntent(Intent intent) {
         if (intent == null) return;
         if (intent.getBooleanExtra("self_test", false)) pendingSelfTest = true;
+        String camExtra = intent.getStringExtra("cam");
+        if (Camera2Controller.CAM_UW.equals(camExtra)) {
+            activeCameraId = Camera2Controller.CAM_UW;
+            currentZoom = 1.0f;
+        } else if (Camera2Controller.CAM_FRONT.equals(camExtra)) {
+            activeCameraId = Camera2Controller.CAM_FRONT;
+            currentZoom = 1.0f;
+        } else if (Camera2Controller.CAM_MAIN.equals(camExtra)) {
+            activeCameraId = Camera2Controller.CAM_MAIN;
+        }
         if (intent.hasExtra("zoom")) {
-            currentZoom = Math.max(minZoom, Math.min(maxZoom, intent.getFloatExtra("zoom", currentZoom)));
+            float z = intent.getFloatExtra("zoom", currentZoom);
+            if (z < 0.95f && camExtra == null) {
+                activeCameraId = Camera2Controller.CAM_UW;
+                currentZoom = Math.max(1.0f, z / Camera2Controller.UW_BASE_ZOOM);
+            } else {
+                currentZoom = Math.max(1.0f, Math.min(maxZoom, z));
+            }
         }
         if (intent.hasExtra("frames")) {
             currentFrames = Math.max(2, Math.min(12, intent.getIntExtra("frames", currentFrames)));
@@ -352,16 +377,31 @@ public class MainActivity extends Activity {
         deck.setBackgroundColor(Color.parseColor("#0D0D0D"));
         deck.setPadding(dp(8), dp(6), dp(8), dp(8));
 
-        // Zoom row: 1.0x | 2.0x | 5.0x + live readout + smooth log slider
+        // Lens row: dedicated physical camera buttons (0.7x UW | 1.0x Main | Front)
+        LinearLayout lensRow = new LinearLayout(this);
+        lensRow.setOrientation(LinearLayout.HORIZONTAL);
+        lensRow.setGravity(Gravity.CENTER_VERTICAL);
+        lensRow.setPadding(0, 0, 0, dp(4));
+        for (int i = 0; i < LENS_IDS.length; i++) {
+            final String targetCam = LENS_IDS[i];
+            Button b = makeChip(LENS_LABELS[i], v -> selectLensFromUi(targetCam));
+            lensButtons.add(b);
+            lensRow.addView(b, chipLp(1f, 32));
+        }
+        deck.addView(lensRow);
+
+        // Zoom row (strictly within the active physical camera; never switches lenses)
         LinearLayout zoomPresetRow = new LinearLayout(this);
         zoomPresetRow.setOrientation(LinearLayout.HORIZONTAL);
         zoomPresetRow.setGravity(Gravity.CENTER_VERTICAL);
-        for (float z : ZOOM_PRESETS) {
-            final float zf = z;
-            String label = (Math.abs(z - 2.0f) < 0.05f) ? "2.0x ISZ" : String.format(Locale.US, "%.1fx", z);
-            Button b = makeChip(label, v -> setZoomFromUi(zf, true));
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            Button b = makeChip("1.0x", v -> {
+                float[] presets = activeZoomPresets();
+                if (idx < presets.length) setZoomFromUi(presets[idx], true);
+            });
             zoomPresetButtons.add(b);
-            zoomPresetRow.addView(b, chipLp(1f, 32));
+            zoomPresetRow.addView(b, chipLp(1f, 30));
         }
         zoomReadout = new TextView(this);
         zoomReadout.setTextColor(Color.parseColor("#90CAF9"));
@@ -587,6 +627,23 @@ public class MainActivity extends Activity {
         });
     }
 
+    private float[] activeZoomPresets() {
+        return Camera2Controller.CAM_MAIN.equals(activeCameraId)
+                ? ZOOM_PRESETS_MAIN : ZOOM_PRESETS_OTHER;
+    }
+
+    private void selectLensFromUi(String targetCameraId) {
+        if (camera != null && camera.isCapturingBurst()) return;
+        if (targetCameraId.equals(activeCameraId)) return;
+        activeCameraId = targetCameraId;
+        currentZoom = 1.0f;
+        liveIszActive = false;
+        if (camera != null) camera.switchCamera(targetCameraId, 1.0f);
+        refreshZoomUi(true);
+        updateShutterState();
+        updateHudLine();
+    }
+
     private void setZoomFromUi(float z, boolean syncSeek) {
         currentZoom = Math.max(minZoom, Math.min(maxZoom, z));
         if (camera != null) camera.setZoom(currentZoom);
@@ -693,14 +750,27 @@ public class MainActivity extends Activity {
     }
 
     private void refreshZoomUi(boolean syncSeek) {
-        for (int i = 0; i < ZOOM_PRESETS.length; i++) {
-            boolean sel = Math.abs(currentZoom - ZOOM_PRESETS[i]) < 0.08f;
-            zoomPresetButtons.get(i).setBackground(pillBg(
+        for (int i = 0; i < LENS_IDS.length && i < lensButtons.size(); i++) {
+            boolean sel = LENS_IDS[i].equals(activeCameraId);
+            lensButtons.get(i).setBackground(pillBg(
+                    sel ? Color.parseColor("#E65100") : Color.parseColor("#1E1E1E"),
+                    sel ? Color.parseColor("#FFB74D") : Color.parseColor("#37474F"), 8));
+        }
+        float[] presets = activeZoomPresets();
+        boolean isMain = Camera2Controller.CAM_MAIN.equals(activeCameraId);
+        for (int i = 0; i < zoomPresetButtons.size() && i < presets.length; i++) {
+            float z = presets[i];
+            String label = (isMain && Math.abs(z - 2.0f) < 0.05f)
+                    ? "2.0x ISZ" : String.format(Locale.US, "%.1fx", z);
+            Button b = zoomPresetButtons.get(i);
+            b.setText(label);
+            boolean sel = Math.abs(currentZoom - z) < 0.08f;
+            b.setBackground(pillBg(
                     sel ? Color.parseColor("#1976D2") : Color.parseColor("#1E1E1E"),
                     sel ? Color.parseColor("#90CAF9") : Color.parseColor("#37474F"), 8));
         }
-        String iszTag = (liveIszActive && currentZoom >= 1.95f) ? "★" : "";
-        zoomReadout.setText(String.format(Locale.US, "%.1fx%s", currentZoom, iszTag));
+        String tag = (isMain && liveIszActive && currentZoom >= 1.95f) ? "★" : "";
+        zoomReadout.setText(String.format(Locale.US, "%.1fx%s", currentZoom, tag));
         if (syncSeek && zoomSeekBar != null) {
             suppressZoomSeek = true;
             zoomSeekBar.setProgress(zoomToProgress(currentZoom));
@@ -799,11 +869,13 @@ public class MainActivity extends Activity {
     private void updateHudLine() {
         if (hudText == null) return;
         int q = captureQueue != null ? captureQueue.getInFlight() : 0;
-        String isz = liveIszActive ? " ISZ" : "";
+        String lensTag = Camera2Controller.CAM_UW.equals(activeCameraId) ? "UW "
+                : (Camera2Controller.CAM_FRONT.equals(activeCameraId) ? "FRONT "
+                : (liveIszActive ? "ISZ " : ""));
         String line = String.format(Locale.US,
-                "[%s] | %.1fx%s | ISO %d | %s | EV %s | %.2fD | Q:%d/%d",
+                "[%s] | %s%.1fx | ISO %d | %s | EV %s | %.2fD | Q:%d/%d",
                 previewBadge,
-                currentZoom, isz,
+                lensTag, currentZoom,
                 liveIso,
                 ExposureControlState.formatShutter(liveExpNs),
                 ExposureControlState.formatEv(exposureState.evLocked ? exposureState.manualEv : 0.0f),
@@ -815,7 +887,7 @@ public class MainActivity extends Activity {
     private void updateShutterState() {
         if (shutterBtn == null) return;
         boolean ready = captureQueue != null && captureQueue.canAccept()
-                && camera != null && !camera.isCapturingBurst();
+                && camera != null && !camera.isCapturingBurst() && !camera.isSwitchingCamera();
         shutterBtn.setEnabled(ready);
         shutterBtn.setBackground(makeShutterDrawable(ready));
     }
@@ -964,21 +1036,35 @@ public class MainActivity extends Activity {
         @Override
         public void onPreviewModeChanged(String modeBadge) {
             previewBadge = modeBadge;
-            runOnUiThread(MainActivity.this::updateHudLine);
+            runOnUiThread(() -> {
+                updateShutterState();
+                updateHudLine();
+            });
         }
 
         @Override
-        public void onCameraCapabilities(int minIso, int maxIso, long minExpNs, long maxExpNs,
+        public void onCameraCapabilities(String camId, int minIso, int maxIso, long minExpNs, long maxExpNs,
                                          float minZoom, float maxZoom,
                                          int minAeComp, int maxAeComp, float aeStepEv) {
             runOnUiThread(() -> {
+                MainActivity.this.activeCameraId = camId;
                 MainActivity.this.minIso = Math.max(50, minIso);
+                MainActivity.this.minZoom = Math.max(1.0f, minZoom);
                 MainActivity.this.maxZoom = Math.max(2.0f, maxZoom);
-                MainActivity.this.minZoom = Math.max(0.5f, minZoom);
+                MainActivity.this.currentZoom = Math.max(MainActivity.this.minZoom,
+                        Math.min(MainActivity.this.maxZoom, MainActivity.this.currentZoom));
                 MainActivity.this.isoStops = ExposureControlState.filterIsoStops(minIso, maxIso);
                 MainActivity.this.shutterStops = ExposureControlState.filterShutterStops(minExpNs, maxExpNs);
+                if (exposureState.isoLocked) {
+                    exposureState.manualIso = Math.max(minIso, Math.min(maxIso, exposureState.manualIso));
+                }
+                if (exposureState.shutterLocked) {
+                    exposureState.manualExpNs = Math.max(minExpNs, Math.min(maxExpNs, exposureState.manualExpNs));
+                }
                 refreshZoomUi(true);
                 refreshProUi();
+                updateShutterState();
+                updateHudLine();
             });
         }
 

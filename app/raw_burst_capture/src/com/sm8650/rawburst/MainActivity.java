@@ -21,6 +21,7 @@ import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.DngCreator;
 import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.BlackLevelPattern;
+import android.hardware.camera2.params.ColorSpaceTransform;
 import android.hardware.camera2.params.LensShadingMap;
 import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.RggbChannelVector;
@@ -33,6 +34,7 @@ import android.os.HandlerThread;
 import android.util.Log;
 import android.util.Pair;
 import android.util.Range;
+import android.util.Rational;
 import android.util.Size;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -72,9 +74,11 @@ public class MainActivity extends Activity {
     private static final float[] EV_OPTIONS = {-1.0f, -0.5f, 0.0f};
     private static final String[] SCENE_OPTIONS = {"night", "isz21", "indoor", "backlit", "gt100"};
     private static final int[] DARK_SWEEP_ISOS = {100, 400, 800, 1600, 3200, 6400, 12800};
+    private static final int[] DARK_SWEEP_ISOS_LOW = {100, 200, 400, 800, 1200, 1600};
     private static final long DARK_SWEEP_EXP_NS = 33_333_333L; // 1/30s fixed dark exposure
     private static final int DARK_SWEEP_FRAMES = 8;
     private static final int[] PTC_SWEEP_ISOS = {100, 400, 800, 1600, 3200, 6400};
+    private static final int[] PTC_SWEEP_ISOS_LOW = {100, 200, 400, 800, 1200, 1600};
     private static final int PTC_SWEEP_FRAMES = 4;
 
     private static class SweepStep {
@@ -98,6 +102,7 @@ public class MainActivity extends Activity {
     private String sweepName = "";
     private Button darkSweepBtn;
     private Button ptcSweepBtn;
+    private Button camToggleBtn;
 
     private String currentCameraId = "0";
     private float currentZoom = 1.0f;
@@ -163,8 +168,13 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        String prevCam = currentCameraId;
         parseLaunchIntent(intent);
         refreshOptionButtons();
+        if (!prevCam.equals(currentCameraId) && !isCapturingBurst) {
+            reopenCamera();
+            return;
+        }
         if (captureSession != null && !isCapturingBurst) {
             startPreviewRepeating();
             if (autoCapturePending && lastPreviewResult != null) {
@@ -230,8 +240,17 @@ public class MainActivity extends Activity {
         panel.setBackgroundColor(Color.parseColor("#111111"));
         panel.setPadding(16, 12, 16, 24);
 
-        // Row 1: Zoom + Cam toggle
+        // Row 1: Cam toggle + Zoom
         LinearLayout rowZoom = makeRow();
+        camToggleBtn = makeChipButton("Cam 0", v -> {
+            if (isCapturingBurst) return;
+            String next = "3".equals(currentCameraId) ? "0" : "3";
+            currentCameraId = next;
+            if ("3".equals(next)) currentZoom = 1.0f;
+            refreshOptionButtons();
+            reopenCamera();
+        });
+        rowZoom.addView(camToggleBtn, chipLp());
         for (float z : ZOOM_OPTIONS) {
             final float zf = z;
             Button b = makeChipButton(String.format(Locale.US, "%.1fx", z), v -> {
@@ -340,6 +359,11 @@ public class MainActivity extends Activity {
     }
 
     private void refreshOptionButtons() {
+        if (camToggleBtn != null) {
+            boolean isUw = "3".equals(currentCameraId);
+            camToggleBtn.setText(isUw ? "Cam3 0.7x" : "Cam0 1x");
+            camToggleBtn.setBackgroundColor(isUw ? Color.parseColor("#E65100") : Color.parseColor("#37474F"));
+        }
         for (int i = 0; i < ZOOM_OPTIONS.length; i++) {
             boolean sel = Math.abs(currentZoom - ZOOM_OPTIONS[i]) < 0.01f;
             zoomButtons.get(i).setBackgroundColor(sel ? Color.parseColor("#1976D2") : Color.parseColor("#2A2A2A"));
@@ -452,6 +476,7 @@ public class MainActivity extends Activity {
             previewSize = pickBestPreview(prevSizes, 1440, 1080);
 
             Log.i(TAG, "Opening cam=" + currentCameraId + " raw=" + rawSize + " preview=" + previewSize);
+            updateSweepButtonLabels();
             rawReader = ImageReader.newInstance(rawSize.getWidth(), rawSize.getHeight(),
                     ImageFormat.RAW_SENSOR, 14);
             rawReader.setOnImageAvailableListener(onRawAvailable, bgHandler);
@@ -461,6 +486,34 @@ public class MainActivity extends Activity {
             Log.e(TAG, "openCamera failed", e);
             setStatus("openCamera failed: " + e.getMessage());
         }
+    }
+
+    private void reopenCamera() {
+        lastPreviewResult = null;
+        closeCamera();
+        if (textureView.isAvailable()) {
+            openCamera();
+        }
+    }
+
+    private int[] getAdaptiveSweepIsos(boolean isDark) {
+        Range<Integer> isoRange = characteristics != null
+                ? characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) : null;
+        if (isoRange != null && isoRange.getUpper() <= 1600) {
+            return isDark ? DARK_SWEEP_ISOS_LOW : PTC_SWEEP_ISOS_LOW;
+        }
+        return isDark ? DARK_SWEEP_ISOS : PTC_SWEEP_ISOS;
+    }
+
+    private void updateSweepButtonLabels() {
+        int[] dIsos = getAdaptiveSweepIsos(true);
+        int[] pIsos = getAdaptiveSweepIsos(false);
+        final String dLabel = String.format(Locale.US, "DARK (%d-%d)", dIsos[0], dIsos[dIsos.length - 1]);
+        final String pLabel = String.format(Locale.US, "PTC (%d-%d)", pIsos[0], pIsos[pIsos.length - 1]);
+        runOnUiThread(() -> {
+            if (darkSweepBtn != null) darkSweepBtn.setText(dLabel);
+            if (ptcSweepBtn != null) ptcSweepBtn.setText(pLabel);
+        });
     }
 
     private void closeCamera() {
@@ -634,9 +687,10 @@ public class MainActivity extends Activity {
         Range<Integer> isoRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
         long exp = expRange != null ? expRange.clamp(DARK_SWEEP_EXP_NS) : DARK_SWEEP_EXP_NS;
         float zoom = clampZoom(currentZoom);
+        int[] sweepIsos = getAdaptiveSweepIsos(true);
         synchronized (burstLock) {
             sweepQueue.clear();
-            for (int iso : DARK_SWEEP_ISOS) {
+            for (int iso : sweepIsos) {
                 int cIso = isoRange != null ? isoRange.clamp(iso) : iso;
                 sweepQueue.add(new SweepStep("calib_dark_iso" + cIso, cIso, exp, DARK_SWEEP_FRAMES, zoom));
             }
@@ -664,9 +718,10 @@ public class MainActivity extends Activity {
         // Maintain constant exposure value (EV) across ISOs so flat field never clips
         double baseEv = (double) refExp * (double) refIso;
         float zoom = clampZoom(currentZoom);
+        int[] sweepIsos = getAdaptiveSweepIsos(false);
         synchronized (burstLock) {
             sweepQueue.clear();
-            for (int iso : PTC_SWEEP_ISOS) {
+            for (int iso : sweepIsos) {
                 int cIso = isoRange != null ? isoRange.clamp(iso) : iso;
                 long exp = Math.round(baseEv / Math.max(1, cIso));
                 if (expRange != null) exp = expRange.clamp(exp);
@@ -734,6 +789,7 @@ public class MainActivity extends Activity {
             captureBtn.setBackgroundColor(Color.parseColor("#616161"));
             if (darkSweepBtn != null) darkSweepBtn.setEnabled(false);
             if (ptcSweepBtn != null) ptcSweepBtn.setEnabled(false);
+            if (camToggleBtn != null) camToggleBtn.setEnabled(false);
         });
 
         try {
@@ -921,6 +977,17 @@ public class MainActivity extends Activity {
                 a.put(awb.getRed()).put(awb.getGreenEven()).put(awb.getGreenOdd()).put(awb.getBlue());
                 o.put("awbGains", a);
             }
+            ColorSpaceTransform cct = res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM);
+            if (cct != null) {
+                JSONArray a = new JSONArray();
+                for (int r = 0; r < 3; r++) {
+                    for (int c = 0; c < 3; c++) {
+                        Rational rat = cct.getElement(c, r);
+                        a.put(rat != null && rat.getDenominator() != 0 ? rat.doubleValue() : 0.0);
+                    }
+                }
+                o.put("colorCorrectionTransform", a);
+            }
             LensShadingMap lsm = res.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP);
             if (lsm != null) {
                 o.put("lscSize", lsm.getColumnCount() + "x" + lsm.getRowCount());
@@ -1016,6 +1083,7 @@ public class MainActivity extends Activity {
             captureBtn.setBackgroundColor(Color.parseColor("#C62828"));
             if (darkSweepBtn != null) darkSweepBtn.setEnabled(true);
             if (ptcSweepBtn != null) ptcSweepBtn.setEnabled(true);
+            if (camToggleBtn != null) camToggleBtn.setEnabled(true);
             Toast.makeText(this, statusText.getText(), Toast.LENGTH_SHORT).show();
         });
     }

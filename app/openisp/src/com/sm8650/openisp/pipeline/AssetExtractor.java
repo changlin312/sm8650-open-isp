@@ -14,6 +14,7 @@ public final class AssetExtractor {
     public static final String MODEL_NAME = "pmrid_hp3_eld_v1_w8a16_v75.bin";
     public static final String NOISE_PROFILE_NAME = "hp3_eld_noise_profile_1.0x.json";
     public static final String NOISE_PROFILE_ISZ_NAME = "hp3_eld_noise_profile_2.0x.json";
+    public static final String NOISE_PROFILE_UW_NAME = "uw_eld_noise_profile_0.7x.json";
 
     private AssetExtractor() {}
 

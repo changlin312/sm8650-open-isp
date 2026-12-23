@@ -134,7 +134,7 @@ def _resolve_actual_iso(meta: dict[str, Any]) -> int:
     """Resolve actual sensor ISO from per-frame results (handles HAL clamping e.g. 12800 -> 6400)."""
     frame_isos = [int(f["iso"]) for f in meta.get("frames", []) if f.get("iso") is not None]
     raw_iso = int(round(float(np.mean(frame_isos)))) if frame_isos else int(meta["lockedIso"])
-    std_steps = (100, 200, 400, 800, 1600, 3200, 6400, 12800)
+    std_steps = (100, 200, 400, 800, 1200, 1600, 3200, 6400, 12800)
     for step in std_steps:
         if abs(raw_iso - step) <= 0.02 * step:
             return step
@@ -397,6 +397,7 @@ def fit_eld_profile(
     exclude_ptc_isos: list[int] | None = None,
     dark_folders_used: list[str] | None = None,
     ptc_folders_used: list[str] | None = None,
+    sensor_name: str = "Samsung HP3 (Meizu 21 Cam 0)",
 ) -> dict[str, Any]:
     dark_sorted = sorted(dark_results, key=lambda d: d["iso"])
     ptc_sorted = sorted(ptc_results, key=lambda d: d["iso"])
@@ -464,7 +465,7 @@ def fit_eld_profile(
 
     drop_plot_keys = ("mu_sample", "var_sample", "var_lf_sample", "ch_sample", "folders")
     profile = {
-        "sensor": "Samsung HP3 (Meizu 21 Cam 0)",
+        "sensor": sensor_name,
         "zoom_mode": zoom_label,
         "cfa": dark_sorted[0]["cfa"],
         "white_level_dn": float(dark_sorted[0]["white_level_dn"]),
@@ -563,7 +564,10 @@ def fit_eld_profile(
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--raw-dir", type=Path, default=Path("local_data/raw_datasets"))
-    parser.add_argument("--zoom", type=str, default="1.0", help="Zoom label e.g. 1.0 or 2.0")
+    parser.add_argument("--zoom", type=str, default="1.0", help="Folder zoom tag e.g. 1.0 or 2.0")
+    parser.add_argument("--cam", type=str, default=None, help="Optional camera ID filter e.g. 0 or 3")
+    parser.add_argument("--zoom-label", type=str, default=None, help="Output zoom_mode label e.g. 0.7x (defaults to <zoom>x)")
+    parser.add_argument("--sensor-name", type=str, default="Samsung HP3 (Meizu 21 Cam 0)", help="Sensor name stored in output JSON")
     parser.add_argument("--ptc-mode", choices=("auto", "pixel", "lowfreq"), default="auto", help="PTC gain estimator mode")
     parser.add_argument("--exclude-ptc-iso", action="append", type=int, default=[], help="Exclude ISO from linear K(ISO) fit")
     parser.add_argument("--exclude-pattern", action="append", default=[], help="Substring to exclude matching burst folders")
@@ -571,11 +575,13 @@ def main() -> int:
     parser.add_argument("--out-plot", type=Path, default=None)
     args = parser.parse_args()
 
+    zoom_label = args.zoom_label or f"{args.zoom}x"
     out_json = args.out_json or Path(f"manifests/hp3_eld_noise_profile_{args.zoom}x.json")
     out_plot = args.out_plot or Path(f"reports/phase1_eld_calibration_{args.zoom}x.png")
 
-    dark_pat = re.compile(rf"^calib_dark_iso\d+_cam\d+_{re.escape(args.zoom)}x_")
-    ptc_pat = re.compile(rf"^calib_ptc_iso\d+_cam\d+_{re.escape(args.zoom)}x_")
+    cam_re = re.escape(args.cam) if args.cam is not None else r"\d+"
+    dark_pat = re.compile(rf"^calib_dark_iso\d+_cam{cam_re}_{re.escape(args.zoom)}x_")
+    ptc_pat = re.compile(rf"^calib_ptc_iso\d+_cam{cam_re}_{re.escape(args.zoom)}x_")
 
     def _excluded(name: str) -> bool:
         return any(pat in name for pat in args.exclude_pattern)
@@ -683,13 +689,14 @@ def main() -> int:
     profile = fit_eld_profile(
         dark_results,
         ptc_results,
-        f"{args.zoom}x",
+        zoom_label,
         out_json,
         out_plot,
         ptc_mode=args.ptc_mode,
         exclude_ptc_isos=args.exclude_ptc_iso,
         dark_folders_used=[d["folder"] for d in dark_results],
         ptc_folders_used=ptc_folders_used,
+        sensor_name=args.sensor_name,
     )
     print(f"[OK] Saved ELD profile: {out_json}")
     print(f"[OK] Saved diagnostic plot: {out_plot}")

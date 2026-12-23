@@ -14,6 +14,7 @@ public final class RawPipeNative {
             String modelBinPath,
             String noiseProfilePath,
             String noiseProfileIszPath,
+            String noiseProfileUwPath,
             boolean enableOpenCL,
             boolean enableIon);
 
@@ -37,6 +38,7 @@ public final class RawPipeNative {
             float iso,
             float zoomRatio,
             boolean iszActive,
+            int profileSlot,
             float digitalZoom,
             float[] asShotNeutral,
             float[] colorMatrix1,

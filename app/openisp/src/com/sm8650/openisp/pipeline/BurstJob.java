@@ -14,7 +14,10 @@ public final class BurstJob {
     public final float iso;
     public final long exposureNs;
     public final float zoomRatio;
+    public final float displayZoom;
     public final boolean iszActive;
+    public final int profileSlot;
+    public final String cameraId;
     public final float digitalCropZoom;
     public final float[] asShotNeutral;
     public final float[] colorMatrix1;
@@ -44,7 +47,10 @@ public final class BurstJob {
             float iso,
             long exposureNs,
             float zoomRatio,
+            float displayZoom,
             boolean iszActive,
+            int profileSlot,
+            String cameraId,
             float digitalCropZoom,
             float[] asShotNeutral,
             float[] colorMatrix1,
@@ -72,7 +78,10 @@ public final class BurstJob {
         this.iso = iso;
         this.exposureNs = exposureNs;
         this.zoomRatio = zoomRatio;
+        this.displayZoom = displayZoom;
         this.iszActive = iszActive;
+        this.profileSlot = profileSlot;
+        this.cameraId = cameraId;
         this.digitalCropZoom = digitalCropZoom;
         this.asShotNeutral = asShotNeutral;
         this.colorMatrix1 = colorMatrix1;
