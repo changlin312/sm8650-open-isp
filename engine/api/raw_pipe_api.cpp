@@ -308,112 +308,125 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     // Stage 2: 2-slot double-buffered ION HTP v75 overlap-tile denoise + adaptive residual blend
     const sm8650::KSigmaAffine ks = sm8650::compute_ksigma_affine(
         src_prof, handle->profile, iso, std::max(1.0, static_cast<double>(n_eff)));
+    const sm8650::KSigmaSafeRange ks_safe = sm8650::compute_ksigma_safe_range(
+        ks,
+        handle->npu.input_spec().scale, handle->npu.input_spec().offset,
+        handle->npu.output_spec().scale, handle->npu.output_spec().offset);
 
     auto t_s2_0 = Clock::now();
-    const sm8650::TileGrid grid = sm8650::build_bayer_tile_grid(img_h, img_w, 512, 32);
-    std::vector<float> acc(static_cast<size_t>(grid.padded_h) * grid.padded_w, 0.0f);
-    std::vector<float> wsum(static_cast<size_t>(grid.padded_h) * grid.padded_w, 0.0f);
-    const size_t n_tiles = grid.tiles.size();
-    double npu_ms = 0.0;
-
-    if (n_tiles <= 1) {
-        sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, grid.tiles[0], grid.tile_size,
-                                      ks, handle->npu.input_spec().scale, handle->npu.input_spec().offset,
-                                      handle->npu.input_buffer(0));
-        double ex = 0.0;
-        if (!handle->npu.execute_slot(0, &ex, &err)) {
-            write_str_buf(err_buf, err_len, "Stage 2 NPU tile 0 failed: " + err);
-            return -3;
-        }
-        npu_ms += ex;
-        sm8650::unpack_nchw_u16_and_accumulate(handle->npu.output_buffer(0), grid, grid.tiles[0], cfa, ks,
-                                               handle->npu.output_spec().scale, handle->npu.output_spec().offset,
-                                               acc, wsum);
-    } else {
-        sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, grid.tiles[0], grid.tile_size,
-                                      ks, handle->npu.input_spec().scale, handle->npu.input_spec().offset,
-                                      handle->npu.input_buffer(0));
-
-        std::mutex mtx;
-        std::condition_variable cv;
-        int job_idx = -1;
-        bool job_ready = false;
-        bool stop_worker = false;
-
-        std::thread cpu_worker([&]() {
-            while (true) {
-                int i = -1;
-                {
-                    std::unique_lock<std::mutex> wlk(mtx);
-                    cv.wait(wlk, [&]() { return job_ready || stop_worker; });
-                    if (stop_worker) return;
-                    i = job_idx;
-                    job_ready = false;
-                }
-                const int other = (i & 1) ^ 1;
-                if (i > 0) {
-                    sm8650::unpack_nchw_u16_and_accumulate(
-                        handle->npu.output_buffer(other), grid, grid.tiles[i - 1], cfa, ks,
-                        handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
-                }
-                if (static_cast<size_t>(i + 1) < n_tiles) {
-                    sm8650::pack_tile_to_nchw_u16(
-                        merged_bayer.data(), img_h, img_w, cfa, grid.tiles[i + 1], grid.tile_size,
-                        ks, handle->npu.input_spec().scale, handle->npu.input_spec().offset,
-                        handle->npu.input_buffer(other));
-                }
-                {
-                    std::lock_guard<std::mutex> wlk(mtx);
-                    job_idx = -1;
-                }
-                cv.notify_one();
-            }
-        });
-
-        bool failed = false;
-        for (size_t i = 0; i < n_tiles; ++i) {
-            {
-                std::lock_guard<std::mutex> wlk(mtx);
-                job_idx = static_cast<int>(i);
-                job_ready = true;
-            }
-            cv.notify_one();
-
-            double ex = 0.0;
-            bool ok_exec = handle->npu.execute_slot(static_cast<int>(i & 1), &ex, &err);
-            npu_ms += ex;
-
-            {
-                std::unique_lock<std::mutex> wlk(mtx);
-                cv.wait(wlk, [&]() { return job_idx == -1; });
-            }
-            if (!ok_exec) {
-                failed = true;
-                break;
-            }
-        }
-        {
-            std::lock_guard<std::mutex> wlk(mtx);
-            stop_worker = true;
-        }
-        cv.notify_one();
-        cpu_worker.join();
-        if (failed) {
-            write_str_buf(err_buf, err_len, "Stage 2 NPU execute failed: " + err);
-            return -3;
-        }
-        const int last_slot = static_cast<int>((n_tiles - 1) & 1);
-        sm8650::unpack_nchw_u16_and_accumulate(
-            handle->npu.output_buffer(last_slot), grid, grid.tiles[n_tiles - 1], cfa, ks,
-            handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
-    }
-
     const size_t n_px = static_cast<size_t>(img_h) * img_w;
     std::vector<float> final_bayer(n_px);
-    const float a_sh = (cfg->alpha_shadow > 0.0f || cfg->alpha_highlight > 0.0f) ? cfg->alpha_shadow : 0.85f;
-    const float a_hi = (cfg->alpha_shadow > 0.0f || cfg->alpha_highlight > 0.0f) ? cfg->alpha_highlight : 0.15f;
-    sm8650::finalize_and_blend_bayer(grid, acc, wsum, merged_bayer.data(),
-                                     a_sh, a_hi, 0.04f, 0.35f, final_bayer.data());
+    double npu_ms = 0.0;
+
+    if (ks_safe.enabled && ks_safe.ramp_end <= 0.0f) {
+        // Extreme low ISO: even black level exceeds uFxp_16 ceiling; bypass NPU cleanly.
+        for (size_t i = 0; i < n_px; ++i) {
+            float v = merged_bayer[i];
+            final_bayer[i] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+        }
+    } else {
+        const sm8650::TileGrid grid = sm8650::build_bayer_tile_grid(img_h, img_w, 512, 32);
+        std::vector<float> acc(static_cast<size_t>(grid.padded_h) * grid.padded_w, 0.0f);
+        std::vector<float> wsum(static_cast<size_t>(grid.padded_h) * grid.padded_w, 0.0f);
+        const size_t n_tiles = grid.tiles.size();
+
+        if (n_tiles <= 1) {
+            sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, grid.tiles[0], grid.tile_size,
+                                          ks, handle->npu.input_spec().scale, handle->npu.input_spec().offset,
+                                          handle->npu.input_buffer(0));
+            double ex = 0.0;
+            if (!handle->npu.execute_slot(0, &ex, &err)) {
+                write_str_buf(err_buf, err_len, "Stage 2 NPU tile 0 failed: " + err);
+                return -3;
+            }
+            npu_ms += ex;
+            sm8650::unpack_nchw_u16_and_accumulate(handle->npu.output_buffer(0), grid, grid.tiles[0], cfa, ks,
+                                                   handle->npu.output_spec().scale, handle->npu.output_spec().offset,
+                                                   acc, wsum);
+        } else {
+            sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, grid.tiles[0], grid.tile_size,
+                                          ks, handle->npu.input_spec().scale, handle->npu.input_spec().offset,
+                                          handle->npu.input_buffer(0));
+
+            std::mutex mtx;
+            std::condition_variable cv;
+            int job_idx = -1;
+            bool job_ready = false;
+            bool stop_worker = false;
+
+            std::thread cpu_worker([&]() {
+                while (true) {
+                    int i = -1;
+                    {
+                        std::unique_lock<std::mutex> wlk(mtx);
+                        cv.wait(wlk, [&]() { return job_ready || stop_worker; });
+                        if (stop_worker) return;
+                        i = job_idx;
+                        job_ready = false;
+                    }
+                    const int other = (i & 1) ^ 1;
+                    if (i > 0) {
+                        sm8650::unpack_nchw_u16_and_accumulate(
+                            handle->npu.output_buffer(other), grid, grid.tiles[i - 1], cfa, ks,
+                            handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
+                    }
+                    if (static_cast<size_t>(i + 1) < n_tiles) {
+                        sm8650::pack_tile_to_nchw_u16(
+                            merged_bayer.data(), img_h, img_w, cfa, grid.tiles[i + 1], grid.tile_size,
+                            ks, handle->npu.input_spec().scale, handle->npu.input_spec().offset,
+                            handle->npu.input_buffer(other));
+                    }
+                    {
+                        std::lock_guard<std::mutex> wlk(mtx);
+                        job_idx = -1;
+                    }
+                    cv.notify_one();
+                }
+            });
+
+            bool failed = false;
+            for (size_t i = 0; i < n_tiles; ++i) {
+                {
+                    std::lock_guard<std::mutex> wlk(mtx);
+                    job_idx = static_cast<int>(i);
+                    job_ready = true;
+                }
+                cv.notify_one();
+
+                double ex = 0.0;
+                bool ok_exec = handle->npu.execute_slot(static_cast<int>(i & 1), &ex, &err);
+                npu_ms += ex;
+
+                {
+                    std::unique_lock<std::mutex> wlk(mtx);
+                    cv.wait(wlk, [&]() { return job_idx == -1; });
+                }
+                if (!ok_exec) {
+                    failed = true;
+                    break;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> wlk(mtx);
+                stop_worker = true;
+            }
+            cv.notify_one();
+            cpu_worker.join();
+            if (failed) {
+                write_str_buf(err_buf, err_len, "Stage 2 NPU execute failed: " + err);
+                return -3;
+            }
+            const int last_slot = static_cast<int>((n_tiles - 1) & 1);
+            sm8650::unpack_nchw_u16_and_accumulate(
+                handle->npu.output_buffer(last_slot), grid, grid.tiles[n_tiles - 1], cfa, ks,
+                handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
+        }
+
+        const float a_sh = (cfg->alpha_shadow > 0.0f || cfg->alpha_highlight > 0.0f) ? cfg->alpha_shadow : 0.85f;
+        const float a_hi = (cfg->alpha_shadow > 0.0f || cfg->alpha_highlight > 0.0f) ? cfg->alpha_highlight : 0.15f;
+        sm8650::finalize_and_blend_bayer(grid, acc, wsum, merged_bayer.data(),
+                                         a_sh, a_hi, 0.04f, 0.35f, final_bayer.data(), &ks_safe);
+    }
     const double stage2_wall_ms = ms_since(t_s2_0);
 
     // Optional 16-bit linear Bayer output for DNG saving
@@ -558,9 +571,10 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                          : ((ccm_mode_used == 2) ? "DNG_CM1_CM2_BRADFORD"
                          : ((ccm_mode_used == 0) ? "IDENTITY" : "N/A"));
     (void)ccm_name;
-    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
+    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
                  "alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
-                 img_w, img_h, num_frames, profile_tag, cfg->isz_mode, cfg->zoom_ratio, eff_dz, fcs_log, out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b, n_eff, ccm_name,
+                 img_w, img_h, num_frames, profile_tag, cfg->isz_mode, cfg->zoom_ratio, eff_dz, fcs_log, out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b,
+                 ks_safe.ramp_start, ks_safe.ramp_end, n_eff, ccm_name,
                  p3_mat_log[0], p3_mat_log[1], p3_mat_log[2],
                  p3_mat_log[0], p3_mat_log[4], p3_mat_log[8],
                  mt.alloc_ms, mt.upload_ms, mt.align_ms, mt.wiener_ms, mt.download_ms,

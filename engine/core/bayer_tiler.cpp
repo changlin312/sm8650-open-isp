@@ -265,6 +265,51 @@ void finalize_tiled_bayer(const TileGrid& grid,
     }
 }
 
+KSigmaSafeRange compute_ksigma_safe_range(const KSigmaAffine& ksigma,
+                                          double q_in_scale,
+                                          int32_t q_in_offset,
+                                          double q_out_scale,
+                                          int32_t q_out_offset,
+                                          float start_frac,
+                                          float end_frac) {
+    KSigmaSafeRange r;
+    const double fm = static_cast<double>(ksigma.fwd_mul);
+    if (fm <= 1e-6 || q_in_scale <= 0.0 || q_out_scale <= 0.0) {
+        return r;
+    }
+    const double q_in_max = (65535.0 + static_cast<double>(q_in_offset)) * q_in_scale;
+    const double q_out_max = (65535.0 + static_cast<double>(q_out_offset)) * q_out_scale;
+    const double x_k_max = std::min(q_in_max, q_out_max);
+    if (x_k_max <= 0.0) {
+        return r;
+    }
+
+    const double fa = static_cast<double>(ksigma.fwd_add);
+    const double s_frac = std::min(1.0, std::max(0.0, static_cast<double>(start_frac)));
+    const double e_frac = std::min(1.0, std::max(s_frac + 1e-4, static_cast<double>(end_frac)));
+
+    const double ramp_start = (x_k_max * s_frac - fa) / fm;
+    const double ramp_end = (x_k_max * e_frac - fa) / fm;
+    r.ramp_start = static_cast<float>(ramp_start);
+    r.ramp_end = static_cast<float>(ramp_end);
+    r.enabled = (r.ramp_start < 1.0f);
+    return r;
+}
+
+namespace {
+
+inline float apply_ksigma_safe_guard(float alpha, float q_max, const KSigmaSafeRange* safe_range) {
+    if (!safe_range || !safe_range->enabled) return alpha;
+    if (q_max >= safe_range->ramp_end) return 0.0f;
+    if (q_max <= safe_range->ramp_start) return alpha;
+    const float span = std::max(1e-5f, safe_range->ramp_end - safe_range->ramp_start);
+    const float ct = (q_max - safe_range->ramp_start) / span;
+    const float guard = 1.0f - ct * ct * (3.0f - 2.0f * ct);  // C1 smooth fade to 0
+    return alpha * guard;
+}
+
+}  // namespace
+
 void finalize_and_blend_bayer(const TileGrid& grid,
                               const std::vector<float>& acc,
                               const std::vector<float>& wsum,
@@ -273,11 +318,13 @@ void finalize_and_blend_bayer(const TileGrid& grid,
                               float alpha_highlight,
                               float luma_low,
                               float luma_high,
-                              float* out_01) {
+                              float* out_01,
+                              const KSigmaSafeRange* safe_range) {
     const int H = grid.img_h;
     const int W = grid.img_w;
     const int PW = grid.padded_w;
     const bool const_alpha = (std::fabs(alpha_shadow - alpha_highlight) < 1e-6f);
+    const bool use_guard = (safe_range != nullptr && safe_range->enabled);
     const float inv_range = 1.0f / std::max(1e-5f, luma_high - luma_low);
     const int h2 = H / 2;
     const int n_threads = 4;
@@ -292,6 +339,29 @@ void finalize_and_blend_bayer(const TileGrid& grid,
             const size_t d0 = static_cast<size_t>(y) * W;
             const size_t d1 = static_cast<size_t>(y + 1) * W;
             for (int x = 0; x < W; x += 2) {
+                const float m00 = merged_01[d0 + x];
+                const float m01 = merged_01[d0 + x + 1];
+                const float m10 = merged_01[d1 + x];
+                const float m11 = merged_01[d1 + x + 1];
+
+                float a = alpha_shadow;
+                if (!const_alpha) {
+                    const float luma = 0.25f * (m00 + m01 + m10 + m11);
+                    const float t = std::min(1.0f, std::max(0.0f, (luma - luma_low) * inv_range));
+                    a = alpha_shadow + (alpha_highlight - alpha_shadow) * t;
+                }
+                if (use_guard) {
+                    const float q_max = std::max(std::max(m00, m01), std::max(m10, m11));
+                    a = apply_ksigma_safe_guard(a, q_max, safe_range);
+                }
+                if (a <= 0.0f) {
+                    out_01[d0 + x]     = m00 < 0.0f ? 0.0f : (m00 > 1.0f ? 1.0f : m00);
+                    out_01[d0 + x + 1] = m01 < 0.0f ? 0.0f : (m01 > 1.0f ? 1.0f : m01);
+                    out_01[d1 + x]     = m10 < 0.0f ? 0.0f : (m10 > 1.0f ? 1.0f : m10);
+                    out_01[d1 + x + 1] = m11 < 0.0f ? 0.0f : (m11 > 1.0f ? 1.0f : m11);
+                    continue;
+                }
+
                 float d00 = acc[s0 + x]     / std::max(wsum[s0 + x], 1e-6f);
                 float d01 = acc[s0 + x + 1] / std::max(wsum[s0 + x + 1], 1e-6f);
                 float d10 = acc[s1 + x]     / std::max(wsum[s1 + x], 1e-6f);
@@ -301,18 +371,11 @@ void finalize_and_blend_bayer(const TileGrid& grid,
                 d10 = d10 < 0.0f ? 0.0f : (d10 > 1.0f ? 1.0f : d10);
                 d11 = d11 < 0.0f ? 0.0f : (d11 > 1.0f ? 1.0f : d11);
 
-                float a = alpha_shadow;
-                if (!const_alpha) {
-                    const float luma = 0.25f * (merged_01[d0 + x] + merged_01[d0 + x + 1] +
-                                                merged_01[d1 + x] + merged_01[d1 + x + 1]);
-                    const float t = std::min(1.0f, std::max(0.0f, (luma - luma_low) * inv_range));
-                    a = alpha_shadow + (alpha_highlight - alpha_shadow) * t;
-                }
                 const float ia = 1.0f - a;
-                float o00 = ia * merged_01[d0 + x]     + a * d00;
-                float o01 = ia * merged_01[d0 + x + 1] + a * d01;
-                float o10 = ia * merged_01[d1 + x]     + a * d10;
-                float o11 = ia * merged_01[d1 + x + 1] + a * d11;
+                float o00 = ia * m00 + a * d00;
+                float o01 = ia * m01 + a * d01;
+                float o10 = ia * m10 + a * d10;
+                float o11 = ia * m11 + a * d11;
                 out_01[d0 + x]     = o00 < 0.0f ? 0.0f : (o00 > 1.0f ? 1.0f : o00);
                 out_01[d0 + x + 1] = o01 < 0.0f ? 0.0f : (o01 > 1.0f ? 1.0f : o01);
                 out_01[d1 + x]     = o10 < 0.0f ? 0.0f : (o10 > 1.0f ? 1.0f : o10);
@@ -335,9 +398,11 @@ void residual_blend_bayer(const float* merged_01,
                           float alpha_highlight,
                           float luma_low,
                           float luma_high,
-                          float* out_01) {
+                          float* out_01,
+                          const KSigmaSafeRange* safe_range) {
     const size_t n = static_cast<size_t>(img_h) * img_w;
-    if (std::fabs(alpha_shadow - alpha_highlight) < 1e-6f) {
+    const bool use_guard = (safe_range != nullptr && safe_range->enabled);
+    if (!use_guard && std::fabs(alpha_shadow - alpha_highlight) < 1e-6f) {
         const float a = alpha_shadow;
         const float ia = 1.0f - a;
         for (size_t i = 0; i < n; ++i) {
@@ -351,16 +416,23 @@ void residual_blend_bayer(const float* merged_01,
         const size_t r0 = static_cast<size_t>(y) * img_w;
         const size_t r1 = static_cast<size_t>(y + 1) * img_w;
         for (int x = 0; x < img_w; x += 2) {
+            const float m00 = merged_01[r0 + x];
+            const float m01 = merged_01[r0 + x + 1];
+            const float m10 = merged_01[r1 + x];
+            const float m11 = merged_01[r1 + x + 1];
             // Compute per-2x2-quad luma so all 4 CFA pixels share identical alpha (zero chroma shift)
-            const float luma = 0.25f * (merged_01[r0 + x] + merged_01[r0 + x + 1] +
-                                        merged_01[r1 + x] + merged_01[r1 + x + 1]);
+            const float luma = 0.25f * (m00 + m01 + m10 + m11);
             const float t = std::min(1.0f, std::max(0.0f, (luma - luma_low) * inv_range));
-            const float a = alpha_shadow + (alpha_highlight - alpha_shadow) * t;
+            float a = alpha_shadow + (alpha_highlight - alpha_shadow) * t;
+            if (use_guard) {
+                const float q_max = std::max(std::max(m00, m01), std::max(m10, m11));
+                a = apply_ksigma_safe_guard(a, q_max, safe_range);
+            }
             const float ia = 1.0f - a;
-            out_01[r0 + x]     = std::min(1.0f, std::max(0.0f, ia * merged_01[r0 + x]     + a * denoised_01[r0 + x]));
-            out_01[r0 + x + 1] = std::min(1.0f, std::max(0.0f, ia * merged_01[r0 + x + 1] + a * denoised_01[r0 + x + 1]));
-            out_01[r1 + x]     = std::min(1.0f, std::max(0.0f, ia * merged_01[r1 + x]     + a * denoised_01[r1 + x]));
-            out_01[r1 + x + 1] = std::min(1.0f, std::max(0.0f, ia * merged_01[r1 + x + 1] + a * denoised_01[r1 + x + 1]));
+            out_01[r0 + x]     = std::min(1.0f, std::max(0.0f, ia * m00 + a * denoised_01[r0 + x]));
+            out_01[r0 + x + 1] = std::min(1.0f, std::max(0.0f, ia * m01 + a * denoised_01[r0 + x + 1]));
+            out_01[r1 + x]     = std::min(1.0f, std::max(0.0f, ia * m10 + a * denoised_01[r1 + x]));
+            out_01[r1 + x + 1] = std::min(1.0f, std::max(0.0f, ia * m11 + a * denoised_01[r1 + x + 1]));
         }
     }
 }

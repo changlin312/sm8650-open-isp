@@ -652,6 +652,217 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 13. Test highlight magenta-clip regression:
+    //     13a. Stage 2 low-ISO K-Sigma uFxp_16 ceiling fallback (1.0x ISO100/400/1600 + 2.0x ISZ ISO160)
+    //     13b. Stage 2 extreme low-ISO (ISO 50) exact passthrough
+    //     13c. Stage 3 pre-LSC vs post-LSC magenta-clip guard (Stage 3A + Stage 3B)
+    {
+        sm8650::HP3NoiseProfile prof_isz;
+        const std::string isz_path = repo_root + "/manifests/hp3_eld_noise_profile_2.0x.json";
+        if (!sm8650::load_hp3_profile_json(isz_path, prof_isz, &err)) {
+            std::fprintf(stderr, "[FAIL] TEST 13 load 2.0x profile: %s\n", err.c_str());
+            return 35;
+        }
+        // Exact QNN W8A16 context binary tensor quantization specs (reports/phase2_pmrid_w8a16_compile.md)
+        constexpr double kQInScale = 0.05798729136586189;
+        constexpr int32_t kQInOffset = -16;
+        constexpr double kQOutScale = 0.058124;
+        constexpr int32_t kQOutOffset = -20;
+
+        auto sim_stage2_identity_npu = [&](const std::vector<float>& merged, int H, int W,
+                                           const sm8650::KSigmaAffine& ks,
+                                           const sm8650::KSigmaSafeRange* safe_range,
+                                           std::vector<float>& out) {
+            const sm8650::TileGrid g = sm8650::build_bayer_tile_grid(H, W, 64, 0);
+            std::vector<float> acc(static_cast<size_t>(g.padded_h) * g.padded_w, 0.0f);
+            std::vector<float> wsum(static_cast<size_t>(g.padded_h) * g.padded_w, 0.0f);
+            const size_t n_u16 = static_cast<size_t>(g.tile_size) * g.tile_size;
+            std::vector<uint16_t> in_u16(n_u16), out_u16(n_u16);
+            for (const auto& tc : g.tiles) {
+                sm8650::pack_tile_to_nchw_u16(merged.data(), H, W, "GBRG", tc, g.tile_size,
+                                              ks, kQInScale, kQInOffset, in_u16.data());
+                // Ideal identity NPU in x_k domain quantized to output uFxp_16
+                for (size_t i = 0; i < n_u16; ++i) {
+                    const double xk = (static_cast<double>(in_u16[i]) + kQInOffset) * kQInScale;
+                    double qo = std::nearbyint(xk / kQOutScale - kQOutOffset);
+                    qo = std::min(65535.0, std::max(0.0, qo));
+                    out_u16[i] = static_cast<uint16_t>(qo);
+                }
+                sm8650::unpack_nchw_u16_and_accumulate(out_u16.data(), g, tc, "GBRG", ks,
+                                                       kQOutScale, kQOutOffset, acc, wsum);
+            }
+            out.resize(static_cast<size_t>(H) * W);
+            sm8650::finalize_and_blend_bayer(g, acc, wsum, merged.data(),
+                                             0.85f, 0.15f, 0.04f, 0.35f, out.data(), safe_range);
+        };
+
+        const int W = 64, H = 64;
+        const float asn[3] = {0.5f, 1.0f, 0.6f};
+        std::vector<float> scene(W * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                // Top-left: bright unsaturated overcast sky (G=0.60)
+                // Top-right: clipped neutral lightbox / specular (G=1.00)
+                // Bottom: shadow (G=0.02)
+                float lvl = (y >= 32) ? 0.02f : ((x < 32) ? 0.60f : 1.00f);
+                int p = ((y & 1) << 1) | (x & 1);
+                scene[y * W + x] = (p == 2) ? (lvl * asn[0]) : ((p == 1) ? (lvl * asn[2]) : (lvl * asn[1]));
+            }
+        }
+
+        const struct {
+            const char* label;
+            const sm8650::HP3NoiseProfile* src;
+            double iso;
+            double neff;
+            bool expect_active;
+        } kIsoCases[4] = {
+            {"1.0x_ISO100",     &prof,     100.0, 6.5, true},
+            {"2.0xISZ_ISO160",  &prof_isz, 160.0, 6.5, true},
+            {"1.0x_ISO400",     &prof,     400.0, 6.5, true},
+            {"1.0x_ISO1600",    &prof,    1600.0, 6.5, false},
+        };
+
+        for (const auto& tc : kIsoCases) {
+            const sm8650::KSigmaAffine ks = sm8650::compute_ksigma_affine(*tc.src, prof, tc.iso, tc.neff);
+            const sm8650::KSigmaSafeRange sr = sm8650::compute_ksigma_safe_range(
+                ks, kQInScale, kQInOffset, kQOutScale, kQOutOffset);
+            if (sr.enabled != tc.expect_active) {
+                std::fprintf(stderr, "[FAIL] TEST 13a %s safe_range.enabled=%d expected=%d [%.4f,%.4f]\n",
+                             tc.label, sr.enabled ? 1 : 0, tc.expect_active ? 1 : 0,
+                             sr.ramp_start, sr.ramp_end);
+                return 36;
+            }
+
+            std::vector<float> bad_out, good_out;
+            sim_stage2_identity_npu(scene, H, W, ks, nullptr, bad_out);
+            sim_stage2_identity_npu(scene, H, W, ks, &sr, good_out);
+
+            // Check top-right clipped lightbox pixel quad (y=16, x=48 -> Gb, B, R, Gr)
+            auto quad_wb_rgb = [&](const std::vector<float>& b, int qy, int qx, float& rw, float& gw, float& bw) {
+                float gb = b[qy * W + qx];
+                float bl = b[qy * W + qx + 1];
+                float rd = b[(qy + 1) * W + qx];
+                float gr = b[(qy + 1) * W + qx + 1];
+                rw = rd / asn[0];
+                gw = 0.5f * (gb + gr) / asn[1];
+                bw = bl / asn[2];
+            };
+            float br_sky, bg_sky, bb_sky, br_lb, bg_lb, bb_lb;
+            float gr_sky, gg_sky, gb_sky, gr_lb, gg_lb, gb_lb;
+            quad_wb_rgb(bad_out, 16, 16, br_sky, bg_sky, bb_sky);
+            quad_wb_rgb(bad_out, 16, 48, br_lb, bg_lb, bb_lb);
+            quad_wb_rgb(good_out, 16, 16, gr_sky, gg_sky, gb_sky);
+            quad_wb_rgb(good_out, 16, 48, gr_lb, gg_lb, gb_lb);
+
+            std::printf("[TEST 13a] %s safe=[%.3f,%.3f] | old_sky=(%.3f,%.3f,%.3f) old_lb=(%.3f,%.3f,%.3f) | "
+                        "new_sky=(%.3f,%.3f,%.3f) new_lb=(%.3f,%.3f,%.3f)\n",
+                        tc.label, sr.ramp_start, sr.ramp_end,
+                        br_sky, bg_sky, bb_sky, br_lb, bg_lb, bb_lb,
+                        gr_sky, gg_sky, gb_sky, gr_lb, gg_lb, gb_lb);
+
+            if (tc.expect_active) {
+                // Confirm the old unprotected path really reproduces magenta (R,B > G)
+                if (!(br_lb > bg_lb + 0.005f && bb_lb > bg_lb + 0.005f)) {
+                    std::fprintf(stderr, "[FAIL] TEST 13a %s failed to reproduce magenta on old path!\n", tc.label);
+                    return 37;
+                }
+                // Confirm the fixed path keeps sky & lightbox exact neutral and G unclipped
+                float sky_chroma = std::max(std::fabs(gr_sky - gg_sky), std::fabs(gb_sky - gg_sky));
+                float lb_chroma = std::max(std::fabs(gr_lb - gg_lb), std::fabs(gb_lb - gg_lb));
+                if (sky_chroma > 1e-4f || lb_chroma > 1e-4f || gg_lb < 0.999f) {
+                    std::fprintf(stderr, "[FAIL] TEST 13a %s fixed path chroma/clip check failed!\n", tc.label);
+                    return 38;
+                }
+            }
+        }
+
+        // 13b. Extreme low ISO 50: ramp_end <= 0 -> exact passthrough of merged_01
+        {
+            const sm8650::KSigmaAffine ks50 = sm8650::compute_ksigma_affine(prof, prof, 50.0, 6.5);
+            const sm8650::KSigmaSafeRange sr50 = sm8650::compute_ksigma_safe_range(
+                ks50, kQInScale, kQInOffset, kQOutScale, kQOutOffset);
+            std::vector<float> out50;
+            sim_stage2_identity_npu(scene, H, W, ks50, &sr50, out50);
+            float max_diff50 = 0.0f;
+            for (size_t i = 0; i < scene.size(); ++i) {
+                max_diff50 = std::max(max_diff50, std::fabs(out50[i] - scene[i]));
+            }
+            std::printf("[TEST 13b] ISO50 safe=[%.4f,%.4f] max_diff=%.2e\n",
+                        sr50.ramp_start, sr50.ramp_end, max_diff50);
+            if (!sr50.enabled || sr50.ramp_end > 0.0f || max_diff50 > 1e-6f) {
+                std::fprintf(stderr, "[FAIL] TEST 13b ISO50 passthrough check failed\n");
+                return 39;
+            }
+        }
+
+        // 13c. Stage 3 pre-LSC vs post-LSC magenta-clip guard (Stage 3A linear P3 & Stage 3B HNCS HDR)
+        {
+            // Constant 1.8x LSC map simulates strong corner shading correction gain
+            std::vector<float> lsc(2 * 2 * 4, 1.8f);
+            std::vector<float> bayer(W * H);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    int p = ((y & 1) << 1) | (x & 1);
+                    if (x < W / 2) {
+                        // Left: UNSATURATED warm highlight (G_pre=0.58 << 0.92, G_post_lsc=1.044 > 0.995!)
+                        float r_raw = 0.45f, g_raw = 0.58f, b_raw = 0.15f;
+                        bayer[y * W + x] = (p == 2) ? r_raw : ((p == 1) ? b_raw : g_raw);
+                    } else {
+                        // Right: TRUE sensor-saturated G neutral highlight (G_pre=1.0, R/B raw elevated)
+                        float r_raw = 0.65f, g_raw = 1.00f, b_raw = 0.72f;
+                        bayer[y * W + x] = (p == 2) ? r_raw : ((p == 1) ? b_raw : g_raw);
+                    }
+                }
+            }
+            sm8650::HdrDevelopParams hp;
+            hp.width = W;
+            hp.height = H;
+            hp.cfa_id = 0;
+            hp.as_shot_neutral[0] = asn[0];
+            hp.as_shot_neutral[1] = asn[1];
+            hp.as_shot_neutral[2] = asn[2];
+            hp.lsc_map = lsc.data();
+            hp.lsc_w = 2;
+            hp.lsc_h = 2;
+            // Identity matrix so Stage 3A directly reflects WB + magenta-clip guard behavior
+            std::memset(hp.color_matrix1, 0, sizeof(hp.color_matrix1));
+            std::memset(hp.color_matrix2, 0, sizeof(hp.color_matrix2));
+            std::memset(hp.color_correction_transform, 0, sizeof(hp.color_correction_transform));
+            hp.hdr_headroom_stops = 1.8f;
+
+            std::vector<float> p3_lin(static_cast<size_t>(W) * H * 3, 0.0f);
+            if (!sm8650::develop_linear_display_p3_f32(bayer.data(), hp, p3_lin.data())) {
+                std::fprintf(stderr, "[FAIL] TEST 13c develop_linear_display_p3_f32 failed\n");
+                return 40;
+            }
+            // Left (unsaturated warm highlight): rw=0.45*2*1.8=1.62 > gw=0.58*1.8=1.044 MUST NOT be clamped!
+            const float* lp = &p3_lin[(32 * W + 16) * 3];
+            // Right (sensor-saturated G highlight): rw, bw MUST be clamped down to gw -> neutral!
+            const float* rp = &p3_lin[(32 * W + 48) * 3];
+            const float r_ratio = lp[0] / std::max(1e-5f, lp[1]);
+            const float sat_chroma = std::max(std::fabs(rp[0] - rp[1]), std::fabs(rp[2] - rp[1]));
+
+            std::vector<uint8_t> rgba(W * H * 4, 0), gm((W / 2) * (H / 2), 0);
+            int ow = 0, oh = 0;
+            sm8650::HdrGainMapMeta gmm;
+            if (!sm8650::develop_stage3_hncs_hdr(bayer.data(), hp, rgba.data(), ow, oh, gm.data(), gmm)) {
+                std::fprintf(stderr, "[FAIL] TEST 13c develop_stage3_hncs_hdr failed\n");
+                return 41;
+            }
+            const uint8_t* rpx = &rgba[(32 * ow + 48) * 4];
+            int s3b_sat_chroma = std::max(std::abs((int)rpx[0] - (int)rpx[1]),
+                                          std::abs((int)rpx[2] - (int)rpx[1]));
+            std::printf("[TEST 13c] Stage3 pre-LSC guard: unsat_R/G=%.3f (expect >1.35) "
+                        "sat_lin_chroma=%.2e sat_s3b_RGB=(%u,%u,%u) chroma=%d\n",
+                        r_ratio, sat_chroma, rpx[0], rpx[1], rpx[2], s3b_sat_chroma);
+            if (r_ratio < 1.35f || sat_chroma > 1e-4f || s3b_sat_chroma > 1) {
+                std::fprintf(stderr, "[FAIL] TEST 13c Stage 3 pre-LSC guard check failed\n");
+                return 42;
+            }
+        }
+    }
+
     std::printf("\n[ALL HOST CORE TESTS PASSED]\n");
     return 0;
 }
