@@ -45,11 +45,12 @@ $QnnStubSo = Join-Path $QairtRoot "lib\aarch64-android\libQnnHtpV75Stub.so"
 $QnnSysSo = Join-Path $QairtRoot "lib\aarch64-android\libQnnSystem.so"
 $QnnSkelSo = Join-Path $QairtRoot "lib\hexagon-v75\unsigned\libQnnHtpV75Skel.so"
 $ModelBin = Join-Path $RepoRoot "local_data\qnn_binaries\pmrid_hp3_eld_v1_w8a16_v75.bin"
+$ModelIszBin = Join-Path $RepoRoot "local_data\qnn_binaries\pmrid_hp3_isz_v1_w8a16_v75.bin"
 $NoiseJson = Join-Path $RepoRoot "manifests\hp3_eld_noise_profile_1.0x.json"
 $NoiseIszJson = Join-Path $RepoRoot "manifests\hp3_eld_noise_profile_2.0x.json"
 $NoiseUwJson = Join-Path $RepoRoot "manifests\uw_eld_noise_profile_0.7x.json"
 
-foreach ($req in @($EngineSo, $QnnHtpSo, $QnnStubSo, $QnnSysSo, $QnnSkelSo, $ModelBin, $NoiseJson, $NoiseIszJson, $NoiseUwJson)) {
+foreach ($req in @($EngineSo, $QnnHtpSo, $QnnStubSo, $QnnSysSo, $QnnSkelSo, $ModelBin, $ModelIszBin, $NoiseJson, $NoiseIszJson, $NoiseUwJson)) {
   if (-not (Test-Path $req)) { throw "Missing required asset/library: $req" }
 }
 
@@ -110,6 +111,7 @@ try {
   Add-ZipFile $QnnSkelSo  "lib/arm64-v8a/libQnnHtpV75Skel.so"  ([System.IO.Compression.CompressionLevel]::Fastest)
   # Uncompressed assets so AssetManager.openFd().getLength() works reliably
   Add-ZipFile $ModelBin     "assets/models/pmrid_hp3_eld_v1_w8a16_v75.bin"      ([System.IO.Compression.CompressionLevel]::NoCompression)
+  Add-ZipFile $ModelIszBin  "assets/models/pmrid_hp3_isz_v1_w8a16_v75.bin"      ([System.IO.Compression.CompressionLevel]::NoCompression)
   Add-ZipFile $NoiseJson    "assets/models/hp3_eld_noise_profile_1.0x.json"     ([System.IO.Compression.CompressionLevel]::NoCompression)
   Add-ZipFile $NoiseIszJson "assets/models/hp3_eld_noise_profile_2.0x.json"     ([System.IO.Compression.CompressionLevel]::NoCompression)
   Add-ZipFile $NoiseUwJson  "assets/models/uw_eld_noise_profile_0.7x.json"      ([System.IO.Compression.CompressionLevel]::NoCompression)

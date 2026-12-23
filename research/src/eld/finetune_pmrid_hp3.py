@@ -209,9 +209,9 @@ def sample_iso_neff() -> tuple[float, float]:
     return 3200.0, 6.5
 
 
-def load_pmrid_network(pmrid_meg_dir: Path, device: torch.device) -> nn.Module:
+def load_pmrid_network(pmrid_meg_dir: Path, device: torch.device, init_ckpt: Path | None = None) -> nn.Module:
     net_py = pmrid_meg_dir / "models" / "net_torch.py"
-    ckpt = pmrid_meg_dir / "models" / "torch_pretrained.ckp"
+    ckpt = init_ckpt if init_ckpt is not None else (pmrid_meg_dir / "models" / "torch_pretrained.ckp")
     spec = importlib.util.spec_from_file_location("pmrid_net_torch", str(net_py))
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -247,6 +247,8 @@ def main() -> int:
     parser.add_argument("--profile", type=Path, default=Path("manifests/hp3_eld_noise_profile_1.0x.json"))
     parser.add_argument("--gt-dir", type=Path, default=Path("local_data/raw_datasets/hp3_clean_gt_v1"))
     parser.add_argument("--pmrid-repo", type=Path, default=Path("local_data/checkpoints/repos/PMRID-MegEngine"))
+    parser.add_argument("--init-ckpt", type=Path, default=None, help="Optional warm-start .pth/.ckp weights")
+    parser.add_argument("--model-name", type=str, default="pmrid_hp3_eld_v1", help="Output checkpoint stem")
     parser.add_argument("--out-dir", type=Path, default=Path("local_data/checkpoints/pmrid_hp3_eld"))
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--samples-per-epoch", type=int, default=256)
@@ -269,11 +271,16 @@ def main() -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[INFO] Device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})")
 
-    net = load_pmrid_network(args.pmrid_repo, device)
+    net = load_pmrid_network(args.pmrid_repo, device, init_ckpt=args.init_ckpt)
     synth = (
         HP3ELDNoiseSynthesizer.from_json(args.profile)
         if args.profile.exists()
         else HP3ELDNoiseSynthesizer(default_synthetic_profile())
+    )
+    print(
+        f"[INFO] Profile: {args.profile} | spatial_corr={synth.use_spatial_corr} "
+        f"ch_k_scale={[round(x, 3) for x in synth.ch_k_scale]} "
+        f"ch_rho_x={[round(x, 3) for x in synth.ch_rho_x]}"
     )
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
@@ -332,8 +339,8 @@ def main() -> int:
     val_items = build_fixed_val_set(val_paths, synth, patch_4ch=args.patch_4ch, n_crops=32, seed=args.seed)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    best_path = args.out_dir / "pmrid_hp3_eld_v1_best.pth"
-    last_path = args.out_dir / "pmrid_hp3_eld_v1_last.pth"
+    best_path = args.out_dir / f"{args.model_name}_best.pth"
+    last_path = args.out_dir / f"{args.model_name}_last.pth"
     hist_path = args.out_dir / "train_history.json"
 
     if device.type == "cuda":
@@ -372,7 +379,7 @@ def main() -> int:
         for clean in dl:
             clean = clean.to(device, non_blocking=True)
             iso, n_eff = sample_iso_neff()
-            noisy = synth.add_noise(clean, iso=iso, n_eff=n_eff)
+            noisy = synth.add_noise(clean, iso=iso, n_eff=n_eff, jitter_corr=synth.use_spatial_corr)
             x_in = synth.ksigma_transform(noisy, iso=iso, n_eff=n_eff, inverse=False) * args.inp_scale
             t_gt = synth.ksigma_transform(clean, iso=iso, n_eff=n_eff, inverse=False) * args.inp_scale
 

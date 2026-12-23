@@ -31,6 +31,7 @@ struct QnnHtpConfig {
 class QnnHtpRunner {
 public:
     static constexpr int kNumSlots = 2;
+    static constexpr int kMaxModels = 2;
 
     QnnHtpRunner() = default;
     ~QnnHtpRunner();
@@ -38,32 +39,54 @@ public:
     QnnHtpRunner(const QnnHtpRunner&) = delete;
     QnnHtpRunner& operator=(const QnnHtpRunner&) = delete;
 
-    // Load QNN HTP v75 backend + context binary with 2-slot double-buffered ION/RAW buffers.
+    // Load QNN HTP v75 backend + primary context binary (model 0) with 2-slot ION/RAW buffers.
     bool init(const QnnHtpConfig& cfg, std::string* err = nullptr);
+    // Load an additional context binary (model 1, e.g. 2.0x ISZ) sharing backend/device/ION buffers.
+    bool load_extra_model(const std::string& context_bin_path, std::string* err = nullptr);
     void shutdown();
 
     bool is_ready() const { return ready_; }
-    const std::string& graph_name() const { return graph_name_; }
+    bool has_model(int idx) const {
+        return idx >= 0 && idx < kMaxModels && models_[idx].loaded;
+    }
+    bool set_active_model(int idx) {
+        if (!has_model(idx)) return false;
+        active_model_ = idx;
+        return true;
+    }
+    int active_model() const { return active_model_; }
+
+    const std::string& graph_name() const { return models_[active_model_].graph_name; }
     const std::string& mem_mode() const { return mem_mode_; }
-    const QnnTensorSpec& input_spec() const { return in_spec_; }
-    const QnnTensorSpec& output_spec() const { return out_spec_; }
-    double init_ms() const { return init_ms_; }
+    const QnnTensorSpec& input_spec() const { return models_[active_model_].in_spec; }
+    const QnnTensorSpec& output_spec() const { return models_[active_model_].out_spec; }
+    double init_ms() const { return models_[active_model_].init_ms; }
 
     // Direct pointers to persistent mapped input/output uFxp_16 buffers (slot 0 or 1, zero memcpy).
     uint16_t* input_buffer(int slot = 0) { return reinterpret_cast<uint16_t*>(in_buf_[slot & 1]); }
     const uint16_t* output_buffer(int slot = 0) const { return reinterpret_cast<const uint16_t*>(out_buf_[slot & 1]); }
 
-    // Execute the persistent graph on Hexagon HTP v75 using the specified buffer slot.
+    // Execute the active persistent graph on Hexagon HTP v75 using the specified buffer slot.
     bool execute_slot(int slot, double* exec_ms = nullptr, std::string* err = nullptr);
     bool execute(double* exec_ms = nullptr, std::string* err = nullptr) { return execute_slot(0, exec_ms, err); }
 
 private:
+    struct ModelSlot {
+        bool loaded = false;
+        std::string graph_name;
+        QnnTensorSpec in_spec;
+        QnnTensorSpec out_spec;
+        double init_ms = 0.0;
+        void* ctx_handle = nullptr;
+        void* graph_handle = nullptr;
+        void* in_mem_handle[kNumSlots] = {nullptr, nullptr};
+        void* out_mem_handle[kNumSlots] = {nullptr, nullptr};
+    };
+
     bool ready_ = false;
-    std::string graph_name_;
+    int active_model_ = 0;
     std::string mem_mode_ = "NONE";
-    QnnTensorSpec in_spec_;
-    QnnTensorSpec out_spec_;
-    double init_ms_ = 0.0;
+    ModelSlot models_[kMaxModels];
 
     void* in_buf_[kNumSlots] = {nullptr, nullptr};
     void* out_buf_[kNumSlots] = {nullptr, nullptr};
@@ -78,10 +101,6 @@ private:
     void* log_handle_ = nullptr;
     void* backend_handle_ = nullptr;
     void* device_handle_ = nullptr;
-    void* ctx_handle_ = nullptr;
-    void* graph_handle_ = nullptr;
-    void* in_mem_handle_[kNumSlots] = {nullptr, nullptr};
-    void* out_mem_handle_[kNumSlots] = {nullptr, nullptr};
     uint32_t power_cfg_id_ = 0;
     bool has_power_cfg_ = false;
 };

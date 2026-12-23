@@ -74,6 +74,7 @@ public final class CaptureQueue {
             }
             try {
                 File modelFile = AssetExtractor.extractModelAsset(appCtx, AssetExtractor.MODEL_NAME);
+                File modelIszFile = AssetExtractor.extractModelAsset(appCtx, AssetExtractor.MODEL_ISZ_NAME);
                 File profFile = AssetExtractor.extractModelAsset(appCtx, AssetExtractor.NOISE_PROFILE_NAME);
                 File profIszFile = AssetExtractor.extractModelAsset(appCtx, AssetExtractor.NOISE_PROFILE_ISZ_NAME);
                 File profUwFile = AssetExtractor.extractModelAsset(appCtx, AssetExtractor.NOISE_PROFILE_UW_NAME);
@@ -82,6 +83,7 @@ public final class CaptureQueue {
                 handle = RawPipeNative.nativeCreate(
                         nativeLibDir,
                         modelFile.getAbsolutePath(),
+                        modelIszFile.getAbsolutePath(),
                         profFile.getAbsolutePath(),
                         profIszFile.getAbsolutePath(),
                         profUwFile.getAbsolutePath(),

@@ -37,6 +37,7 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeCreate(
     JNIEnv* env, jclass,
     jstring j_native_lib_dir,
     jstring j_model_bin_path,
+    jstring j_model_bin_isz_path,
     jstring j_noise_profile_path,
     jstring j_noise_profile_isz_path,
     jstring j_noise_profile_uw_path,
@@ -44,6 +45,7 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeCreate(
     jboolean enable_ion) {
     std::string lib_dir = jstr_to_std(env, j_native_lib_dir);
     std::string model_path = jstr_to_std(env, j_model_bin_path);
+    std::string model_isz_path = jstr_to_std(env, j_model_bin_isz_path);
     std::string prof_path = jstr_to_std(env, j_noise_profile_path);
     std::string prof_isz_path = jstr_to_std(env, j_noise_profile_isz_path);
     std::string prof_uw_path = jstr_to_std(env, j_noise_profile_uw_path);
@@ -51,6 +53,7 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeCreate(
     RawPipeInitConfig cfg = {};
     cfg.native_lib_dir = lib_dir.c_str();
     cfg.model_bin_path = model_path.c_str();
+    cfg.model_bin_isz_path = model_isz_path.empty() ? nullptr : model_isz_path.c_str();
     cfg.noise_profile_path = prof_path.c_str();
     cfg.enable_opencl = enable_opencl ? 1 : 0;
     cfg.enable_ion = enable_ion ? 1 : 0;

@@ -12,6 +12,7 @@ public final class RawPipeNative {
     public static native long nativeCreate(
             String nativeLibDir,
             String modelBinPath,
+            String modelBinIszPath,
             String noiseProfilePath,
             String noiseProfileIszPath,
             String noiseProfileUwPath,
