@@ -172,6 +172,8 @@ public final class Camera2Controller {
     private float burstAlphaHighlight = 0.15f;
     private float burstHdrHeadroomStops = 1.8f;
     private float burstPostRawBoost = 1.0f;
+    private float burstEttrGain = 1.0f;
+    private double burstMeteredProduct = 0.0;
     private boolean burstSaveDng = false;
 
     private ByteBuffer[] burstBuffers;
@@ -1046,6 +1048,36 @@ public final class Camera2Controller {
         Float focusDist = ref.get(CaptureResult.LENS_FOCUS_DISTANCE);
         float zoom = clampZoom(currentZoom);
 
+        // Google HDR+ Auto-ETTR (Uniform Underexposure-to-Protect-Highlights):
+        // In Auto Exposure + HDR mode, uniformly underexpose all burst frames by up to -1.25 EV
+        // in bright/moderate light (ISO <= 800, tapering to 0 EV at ISO >= 1600) so highlights
+        // stay physically unclipped with zero cross-exposure ghosting or flicker seams.
+        // Stage 3 linearly restores exposure via burstEttrGain + halo-free local shadow lift.
+        final double meteredProduct = (double) iso * (double) expNs;
+        float ettrEv = 0.0f;
+        if (!st.isoLocked && !st.shutterLocked && !st.evLocked && hdrHeadroomStops > 0.01f) {
+            if (iso <= 200) {
+                ettrEv = -1.25f;
+            } else if (iso <= 800) {
+                float t = (iso - 200.0f) / 600.0f;
+                ettrEv = -1.25f + 0.75f * t;  // -1.25 -> -0.50 EV
+            } else if (iso < 1600) {
+                float t = (iso - 800.0f) / 800.0f;
+                ettrEv = -0.50f * (1.0f - t); // -0.50 -> 0.00 EV
+            }
+        }
+        float plannedEttrGain = 1.0f;
+        if (ettrEv < -0.02f) {
+            double scale = Math.pow(2.0, ettrEv);
+            long newExp = clampExp(Math.round(expNs * scale));
+            double remScale = (expNs > 0) ? (scale / ((double) newExp / (double) expNs)) : 1.0;
+            int newIso = (remScale < 0.98) ? clampIso((int) Math.round(iso * remScale)) : iso;
+            expNs = newExp;
+            iso = newIso;
+            double actualProd = Math.max(1.0, (double) iso * (double) expNs);
+            plannedEttrGain = (float) Math.max(1.0, Math.min(3.0, meteredProduct / actualProd));
+        }
+
         isCapturingBurst = true;
         synchronized (burstLock) {
             for (Image img : pendingImages.values()) {
@@ -1071,7 +1103,9 @@ public final class Camera2Controller {
             burstAlphaShadow = alphaShadow;
             burstAlphaHighlight = alphaHighlight;
             burstHdrHeadroomStops = hdrHeadroomStops;
-            burstPostRawBoost = 1.0f;
+            burstPostRawBoost = plannedEttrGain;
+            burstEttrGain = plannedEttrGain;
+            burstMeteredProduct = meteredProduct;
             burstSaveDng = saveDng;
 
             burstBuffers = new ByteBuffer[frameCount];
@@ -1088,8 +1122,8 @@ public final class Camera2Controller {
 
         try {
             Log.i(TAG, String.format(Locale.US,
-                    "OPENISP_BURST_START frames=%d zoom=%.2fx iso=%d expNs=%d dng=%s isoLock=%s shLock=%s evLock=%s",
-                    frameCount, zoom, iso, expNs, saveDng,
+                    "OPENISP_BURST_START frames=%d zoom=%.2fx iso=%d expNs=%d ettrEv=%.2f ettrGain=%.2fx dng=%s isoLock=%s shLock=%s evLock=%s",
+                    frameCount, zoom, iso, expNs, ettrEv, plannedEttrGain, saveDng,
                     st.isoLocked, st.shutterLocked, st.evLocked));
             listener.onStatus(String.format(Locale.US, "Capturing %df @ %.1fx ISO%d %s...",
                     frameCount, zoom, iso, ExposureControlState.formatShutter(expNs)));
@@ -1270,9 +1304,19 @@ public final class Camera2Controller {
                             cropZoom, burstIszActive, burstDigitalCropZoom));
 
                     Integer prb = res.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
-                    if (prb != null && prb > 0) {
-                        burstPostRawBoost = prb / 100.0f;
+                    float halBoost = (prb != null && prb > 0) ? (prb / 100.0f) : 1.0f;
+                    float actualEttr = burstEttrGain;
+                    if (burstEttrGain > 1.01f && burstMeteredProduct > 0.0) {
+                        Integer aIso = res.get(CaptureResult.SENSOR_SENSITIVITY);
+                        Long aExp = res.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                        if (aIso != null && aIso > 0 && aExp != null && aExp > 0) {
+                            actualEttr = (float) Math.max(1.0, Math.min(3.0,
+                                    burstMeteredProduct / ((double) aIso * (double) aExp)));
+                            lockedIso = aIso;
+                            lockedExpNs = aExp;
+                        }
                     }
+                    burstPostRawBoost = halBoost * actualEttr;
                     Rational[] ncp = res.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
                     if (ncp != null && ncp.length >= 3) {
                         for (int c = 0; c < 3; c++) {

@@ -17,11 +17,12 @@ struct HdrDevelopParams {
     int lsc_h = 0;
     int orientation_deg = 0;        // 0, 90, 180, 270 clockwise
     float hdr_headroom_stops = 1.8f; // 0.0f = SDR-only; default 1.8f (~3.48x max linear highlight)
-    float exposure_scale = 1.18f;   // clamp(post_raw_boost * 1.18f, 1.0f, 2.5f)
+    float exposure_scale = 1.18f;   // clamp(post_raw_boost * 1.18f, 1.0f, 4.0f) — includes Auto-ETTR lift
     float digital_zoom = 1.0f;      // > 1.01f applies centered native-pixel crop (multiple of 4)
     float fcs_strength = 0.0f;      // [0,1] post-RCD luma-invariant chroma false-color suppression
     float fcs_sigma_uv = 0.08f;     // relative chromaticity edge-preservation sigma in sqrt-WB space
     float defringe_strength = 0.75f; // [0,1] highlight-edge purple/CA defringe (luma-preserving)
+    float local_shadow_lift = 1.0f; // [0,1] adaptive halo-free local shadow recovery in high-DR scenes
 };
 
 struct HdrGainMapMeta {
