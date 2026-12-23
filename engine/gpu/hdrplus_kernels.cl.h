@@ -173,6 +173,8 @@ __kernel void align_pyramid_level_wg(
     __global const float* alt,
     __global int* dy_buf_base,
     __global int* dx_buf_base,
+    __global float* sub_dy_buf_base,
+    __global float* sub_dx_buf_base,
     int hl,
     int wl,
     int ny,
@@ -194,10 +196,13 @@ __kernel void align_pyramid_level_wg(
     int slot_off = shift_slot * ny * nx;
     __global int* dy_buf = dy_buf_base + slot_off;
     __global int* dx_buf = dx_buf_base + slot_off;
+    __global float* sub_dy_buf = sub_dy_buf_base + slot_off;
+    __global float* sub_dx_buf = sub_dx_buf_base + slot_off;
 
     __local float ref_s[1024];  // max 32x32
     __local float alt_s[1296];  // max (32+4)x(32+4) = 36x36
     __local float red_err[64];
+    __local float cand_err[25]; // max 5x5 fine-level SAD grid for parabolic sub-pixel fit
     __local int red_dy[64];
     __local int red_dx[64];
     __local int dy0_s;
@@ -291,6 +296,8 @@ __kernel void align_pyramid_level_wg(
         float best_err = 1e30f;
         int best_dy = dy0;
         int best_dx = dx0;
+        int best_oy = rad;
+        int best_ox = rad;
         for (int oy_i = 0; oy_i < side; ++oy_i) {
             for (int ox_i = 0; ox_i < side; ++ox_i) {
                 float part = 0.0f;
@@ -305,10 +312,16 @@ __kernel void align_pyramid_level_wg(
                     if (tid < stride) red_err[tid] += red_err[tid + stride];
                     barrier(CLK_LOCAL_MEM_FENCE);
                 }
-                if (tid == 0 && red_err[0] < best_err) {
-                    best_err = red_err[0];
-                    best_dy = dy0 + (oy_i - rad);
-                    best_dx = dx0 + (ox_i - rad);
+                if (tid == 0) {
+                    float e = red_err[0];
+                    if (side <= 5) cand_err[oy_i * side + ox_i] = e;
+                    if (e < best_err) {
+                        best_err = e;
+                        best_dy = dy0 + (oy_i - rad);
+                        best_dx = dx0 + (ox_i - rad);
+                        best_oy = oy_i;
+                        best_ox = ox_i;
+                    }
                 }
                 barrier(CLK_LOCAL_MEM_FENCE);
             }
@@ -316,6 +329,24 @@ __kernel void align_pyramid_level_wg(
         if (tid == 0) {
             dy_buf[tile_idx] = best_dy;
             dx_buf[tile_idx] = best_dx;
+            float sdy = 0.0f;
+            float sdx = 0.0f;
+            if (side <= 5 && best_oy > 0 && best_oy < side - 1) {
+                float em = cand_err[(best_oy - 1) * side + best_ox];
+                float e0 = cand_err[best_oy * side + best_ox];
+                float ep = cand_err[(best_oy + 1) * side + best_ox];
+                float denom = 2.0f * (em - 2.0f * e0 + ep);
+                if (denom > 1e-6f) sdy = clamp((em - ep) / denom, -0.5f, 0.5f);
+            }
+            if (side <= 5 && best_ox > 0 && best_ox < side - 1) {
+                float em = cand_err[best_oy * side + (best_ox - 1)];
+                float e0 = cand_err[best_oy * side + best_ox];
+                float ep = cand_err[best_oy * side + (best_ox + 1)];
+                float denom = 2.0f * (em - 2.0f * e0 + ep);
+                if (denom > 1e-6f) sdx = clamp((em - ep) / denom, -0.5f, 0.5f);
+            }
+            sub_dy_buf[tile_idx] = sdy;
+            sub_dx_buf[tile_idx] = sdx;
         }
     }
 }
@@ -460,6 +491,16 @@ inline void fft2d_32x32_par(__local float2 smem[32][33], int lx, int ly, int inv
     }
 }
 
+inline float2 fourier_shift_bin(float2 af, int v, int u, float sub_dy, float sub_dx) {
+    // Signed DFT frequencies; zero at Nyquist (16) to preserve exact Hermitian real output
+    float fy = (v == 16) ? 0.0f : ((v < 16) ? (float)v : (float)(v - 32));
+    float fx = (u == 16) ? 0.0f : ((u < 16) ? (float)u : (float)(u - 32));
+    float ang = 0.19634954084936207f * (fx * sub_dx + fy * sub_dy);  // (2*pi/32) * (u*dx + v*dy)
+    float s = native_sin(ang);
+    float c = native_cos(ang);
+    return (float2)(af.x * c - af.y * s, af.x * s + af.y * c);
+}
+
 inline void wiener_accum(float2 rf, float2 af, float noise_pow, float2* mrg, float* neff_acc) {
     float dr = af.x - rf.x;
     float di = af.y - rf.y;
@@ -477,6 +518,8 @@ __kernel void wiener_merge_32x32_fast(
     __global const float* alt_4ch_stack,
     __global const int* shifts_dy,
     __global const int* shifts_dx,
+    __global const float* shifts_sub_dy,
+    __global const float* shifts_sub_dx,
     __global const float* noise_pow_buf,
     __global const float* win2d,
     __global float* acc_4ch,
@@ -490,7 +533,8 @@ __kernel void wiener_merge_32x32_fast(
     int phase_y,
     int phase_x,
     int stride,
-    int max_shift)
+    int max_shift,
+    float subpixel_scale)
 {
     int lx = get_local_id(0);  // 0..15
     int ly = get_local_id(1);  // 0..7
@@ -570,14 +614,27 @@ __kernel void wiener_merge_32x32_fast(
         barrier(CLK_LOCAL_MEM_FENCE);
         fft2d_32x32_par(smem, lx, ly, 0);
 
-        wiener_accum(ref0, smem[r0][lx],   noise_pow, &mrg0, &neff_acc);
-        wiener_accum(ref1, smem[r0][lx16], noise_pow, &mrg1, &neff_acc);
-        wiener_accum(ref2, smem[r1][lx],   noise_pow, &mrg2, &neff_acc);
-        wiener_accum(ref3, smem[r1][lx16], noise_pow, &mrg3, &neff_acc);
-        wiener_accum(ref4, smem[r2][lx],   noise_pow, &mrg4, &neff_acc);
-        wiener_accum(ref5, smem[r2][lx16], noise_pow, &mrg5, &neff_acc);
-        wiener_accum(ref6, smem[r3][lx],   noise_pow, &mrg6, &neff_acc);
-        wiener_accum(ref7, smem[r3][lx16], noise_pow, &mrg7, &neff_acc);
+        float sub_dy = shifts_sub_dy[k * ny * nx + tile_idx] * subpixel_scale;
+        float sub_dx = shifts_sub_dx[k * ny * nx + tile_idx] * subpixel_scale;
+        int do_sub = (fabs(sub_dy) > 1e-4f || fabs(sub_dx) > 1e-4f);
+
+        float2 a0 = do_sub ? fourier_shift_bin(smem[r0][lx],   r0, lx,   sub_dy, sub_dx) : smem[r0][lx];
+        float2 a1 = do_sub ? fourier_shift_bin(smem[r0][lx16], r0, lx16, sub_dy, sub_dx) : smem[r0][lx16];
+        float2 a2 = do_sub ? fourier_shift_bin(smem[r1][lx],   r1, lx,   sub_dy, sub_dx) : smem[r1][lx];
+        float2 a3 = do_sub ? fourier_shift_bin(smem[r1][lx16], r1, lx16, sub_dy, sub_dx) : smem[r1][lx16];
+        float2 a4 = do_sub ? fourier_shift_bin(smem[r2][lx],   r2, lx,   sub_dy, sub_dx) : smem[r2][lx];
+        float2 a5 = do_sub ? fourier_shift_bin(smem[r2][lx16], r2, lx16, sub_dy, sub_dx) : smem[r2][lx16];
+        float2 a6 = do_sub ? fourier_shift_bin(smem[r3][lx],   r3, lx,   sub_dy, sub_dx) : smem[r3][lx];
+        float2 a7 = do_sub ? fourier_shift_bin(smem[r3][lx16], r3, lx16, sub_dy, sub_dx) : smem[r3][lx16];
+
+        wiener_accum(ref0, a0, noise_pow, &mrg0, &neff_acc);
+        wiener_accum(ref1, a1, noise_pow, &mrg1, &neff_acc);
+        wiener_accum(ref2, a2, noise_pow, &mrg2, &neff_acc);
+        wiener_accum(ref3, a3, noise_pow, &mrg3, &neff_acc);
+        wiener_accum(ref4, a4, noise_pow, &mrg4, &neff_acc);
+        wiener_accum(ref5, a5, noise_pow, &mrg5, &neff_acc);
+        wiener_accum(ref6, a6, noise_pow, &mrg6, &neff_acc);
+        wiener_accum(ref7, a7, noise_pow, &mrg7, &neff_acc);
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
