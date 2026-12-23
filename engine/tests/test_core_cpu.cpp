@@ -1032,6 +1032,82 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 15. Test IQ Q3: Google HDR+ Auto-ETTR Exposure Recovery & Adaptive Local Shadow Lift
+    {
+        const int W = 128, H = 96;
+        const float asn[3] = {0.5f, 1.0f, 0.6f};
+        // High-DR scene: top-left=dark shadow (0.04), top-right=midtone (0.18),
+        // bottom-left=bright cloud (1.20), bottom-right=sunlit sky (3.20 — clips all 3ch at 0EV, unclipped at -1.25EV)
+        auto build_scene = [&](float ettr_scale) {
+            std::vector<float> b(W * H);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    float lvl = (y < H / 2) ? ((x < W / 2) ? 0.04f : 0.18f)
+                                            : ((x < W / 2) ? 1.20f : 3.20f);
+                    lvl *= ettr_scale;
+                    int p = ((y & 1) << 1) | (x & 1);
+                    float raw = (p == 2) ? (lvl * asn[0]) : ((p == 1) ? (lvl * asn[2]) : (lvl * asn[1]));
+                    // Simulate physical sensor clip at 1.0
+                    b[y * W + x] = std::min(1.0f, raw);
+                }
+            }
+            return b;
+        };
+
+        auto bayer_0ev = build_scene(1.0f);
+        auto bayer_ettr = build_scene(0.420448f);  // -1.25 EV uniform underexposure
+
+        sm8650::HdrDevelopParams hp;
+        hp.width = W;
+        hp.height = H;
+        hp.cfa_id = 0;
+        hp.as_shot_neutral[0] = asn[0];
+        hp.as_shot_neutral[1] = asn[1];
+        hp.as_shot_neutral[2] = asn[2];
+        hp.hdr_headroom_stops = 1.8f;
+        hp.orientation_deg = 0;
+        std::memset(hp.color_matrix1, 0, sizeof(hp.color_matrix1));
+        std::memset(hp.color_matrix2, 0, sizeof(hp.color_matrix2));
+        std::memset(hp.color_correction_transform, 0, sizeof(hp.color_correction_transform));
+
+        std::vector<uint8_t> rgba_0ev(W * H * 4), gm_0ev((W / 2) * (H / 2));
+        std::vector<uint8_t> rgba_ettr(W * H * 4), gm_ettr((W / 2) * (H / 2));
+        std::vector<uint8_t> rgba_nolift(W * H * 4), gm_nolift((W / 2) * (H / 2));
+        int ow = 0, oh = 0;
+        sm8650::HdrGainMapMeta meta_0ev, meta_ettr, meta_nolift;
+
+        hp.exposure_scale = 1.18f;
+        hp.local_shadow_lift = 0.0f;
+        sm8650::develop_stage3_hncs_hdr(bayer_0ev.data(), hp, rgba_0ev.data(), ow, oh, gm_0ev.data(), meta_0ev);
+
+        hp.exposure_scale = 1.18f * (1.0f / 0.420448f);  // 2.8065x exact recovery
+        hp.local_shadow_lift = 0.0f;
+        sm8650::develop_stage3_hncs_hdr(bayer_ettr.data(), hp, rgba_nolift.data(), ow, oh, gm_nolift.data(), meta_nolift);
+
+        hp.local_shadow_lift = 1.0f;
+        sm8650::develop_stage3_hncs_hdr(bayer_ettr.data(), hp, rgba_ettr.data(), ow, oh, gm_ettr.data(), meta_ettr);
+
+        int mid_0ev = rgba_0ev[(24 * ow + 96) * 4 + 1];
+        int mid_ettr = rgba_nolift[(24 * ow + 96) * 4 + 1];
+        int sh_nolift = rgba_nolift[(24 * ow + 32) * 4 + 1];
+        int sh_lift = rgba_ettr[(24 * ow + 32) * 4 + 1];
+        int cld_0ev = rgba_0ev[(72 * ow + 32) * 4 + 1];
+        int spec_0ev = rgba_0ev[(72 * ow + 96) * 4 + 1];
+        int cld_ettr = rgba_ettr[(72 * ow + 32) * 4 + 1];
+        int spec_ettr = rgba_ettr[(72 * ow + 96) * 4 + 1];
+        std::printf("[TEST 15] ETTR(-1.25EV): mid=%d->%d sh_lift=%d->%d (+%d) | "
+                    "hi_sep 0EV=%d(%d vs %d) vs ETTR=%d(%d vs %d) | rmax 0EV=%.3f vs ETTR=%.3f\n",
+                    mid_0ev, mid_ettr, sh_nolift, sh_lift, sh_lift - sh_nolift,
+                    spec_0ev - cld_0ev, cld_0ev, spec_0ev,
+                    spec_ettr - cld_ettr, cld_ettr, spec_ettr,
+                    meta_0ev.ratio_max, meta_ettr.ratio_max);
+        if (std::abs(mid_ettr - mid_0ev) > 5 || (sh_lift - sh_nolift) < 6 ||
+            meta_ettr.ratio_max <= meta_0ev.ratio_max + 0.15f) {
+            std::fprintf(stderr, "[FAIL] TEST 15 ETTR exposure recovery / shadow lift / HDR headroom check failed\n");
+            return 48;
+        }
+    }
+
     std::printf("\n[ALL HOST CORE TESTS PASSED]\n");
     return 0;
 }
