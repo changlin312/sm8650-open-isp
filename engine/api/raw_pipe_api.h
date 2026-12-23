@@ -18,9 +18,10 @@ typedef enum {
 typedef struct {
     const char* native_lib_dir;     // applicationInfo.nativeLibraryDir
     const char* model_bin_path;     // filesDir/pmrid_hp3_eld_v1_w8a16_v75.bin
-    const char* noise_profile_path; // filesDir/hp3_eld_noise_profile_1.0x.json
-    int32_t enable_opencl;          // 1 = Adreno 750 OpenCL HDR+
-    int32_t enable_ion;             // 1 = rpcmem/ION zero-copy (2-slot)
+    const char* noise_profile_path;     // filesDir/hp3_eld_noise_profile_1.0x.json (anchor + 1.0x)
+    int32_t enable_opencl;              // 1 = Adreno 750 OpenCL HDR+
+    int32_t enable_ion;                 // 1 = rpcmem/ION zero-copy (2-slot)
+    const char* noise_profile_isz_path; // optional: filesDir/hp3_eld_noise_profile_2.0x.json
 } RawPipeInitConfig;
 
 typedef struct {
@@ -55,6 +56,7 @@ typedef struct {
     float halation_strength;
     float grain_strength;
     float vignette_strength;
+    float zoom_ratio;               // >= 1.99f selects 2.0x ISZ noise profile if loaded
 } PipelineConfig;
 
 typedef struct {

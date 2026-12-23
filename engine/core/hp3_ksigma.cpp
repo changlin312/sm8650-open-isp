@@ -94,11 +94,14 @@ void hp3_get_params_dn(const HP3NoiseProfile& p, double iso, double& out_k_dn, d
     out_sr_dn = sr;
 }
 
-KSigmaAffine compute_ksigma_affine(const HP3NoiseProfile& p, double iso, double n_eff) {
+KSigmaAffine compute_ksigma_affine(const HP3NoiseProfile& src_profile,
+                                   const HP3NoiseProfile& anchor_profile,
+                                   double iso,
+                                   double n_eff) {
     double k_s = 0.0, sr_s = 0.0;
     double k_a = 0.0, sr_a = 0.0;
-    hp3_get_params_dn(p, iso, k_s, sr_s);
-    hp3_get_params_dn(p, p.anchor_iso, k_a, sr_a);
+    hp3_get_params_dn(src_profile, iso, k_s, sr_s);
+    hp3_get_params_dn(anchor_profile, anchor_profile.anchor_iso, k_a, sr_a);
 
     const double ne = std::max(1.0, n_eff);
     const double k_eff = std::max(1e-5, k_s / ne);
@@ -109,14 +112,22 @@ KSigmaAffine compute_ksigma_affine(const HP3NoiseProfile& p, double iso, double 
     const double cvt_b = (var_eff / (k_eff * k_eff) - var_a / (k_a * k_a)) * k_a;
     const double denom_k = std::max(cvt_k, 1e-8);
 
+    const double s_src = std::max(1.0, src_profile.scale_dn);
+    const double s_anc = std::max(1.0, anchor_profile.scale_dn);
+    const double inp_scale = anchor_profile.inp_scale;
+
     KSigmaAffine a;
     a.cvt_k = cvt_k;
     a.cvt_b = cvt_b;
-    a.fwd_mul = static_cast<float>(cvt_k * p.inp_scale);
-    a.fwd_add = static_cast<float>((cvt_b / p.scale_dn) * p.inp_scale);
-    a.inv_mul = static_cast<float>(1.0 / (p.inp_scale * denom_k));
-    a.inv_add = static_cast<float>(-cvt_b / (p.scale_dn * denom_k));
+    a.fwd_mul = static_cast<float>((cvt_k * s_src / s_anc) * inp_scale);
+    a.fwd_add = static_cast<float>((cvt_b / s_anc) * inp_scale);
+    a.inv_mul = static_cast<float>(s_anc / (inp_scale * denom_k * s_src));
+    a.inv_add = static_cast<float>(-cvt_b / (denom_k * s_src));
     return a;
+}
+
+KSigmaAffine compute_ksigma_affine(const HP3NoiseProfile& p, double iso, double n_eff) {
+    return compute_ksigma_affine(p, p, iso, n_eff);
 }
 
 }  // namespace sm8650

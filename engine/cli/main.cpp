@@ -31,10 +31,10 @@ void print_usage() {
         "     raw_pipe_cli --bench-tile <in_u16.raw> --model <bin> [--iters 63] [--out-tile <out_u16.raw>] [--no-ion]\n"
         "  2) Stage-2 12MP denoise on pre-merged DNG:\n"
         "     raw_pipe_cli --input-dng <merged.dng> --iso <iso> --n-eff <neff> --model <bin> --out <out.dng>\n"
-        "                  [--profile <hp3.json>] [--full-ai | --alpha-shadow 0.85 --alpha-highlight 0.15] [--no-ion]\n"
+        "                  [--profile <hp3.json>] [--anchor-profile <hp3_1x.json>] [--full-ai | --alpha-shadow 0.85 --alpha-highlight 0.15] [--no-ion]\n"
         "  3) Full E2E multi-frame HDR+ + HTP v75 pipeline:\n"
         "     raw_pipe_cli --burst-dir <dir> --model <bin> --out <out.dng> [--save-merged <merged.dng>]\n"
-        "                  [--profile <hp3.json>] [--cpu-merge] [--no-ai] [--full-ai] [--no-ion]\n"
+        "                  [--profile <hp3.json>] [--anchor-profile <hp3_1x.json>] [--cpu-merge] [--no-ai] [--full-ai] [--no-ion]\n"
     );
 }
 
@@ -49,6 +49,7 @@ struct CliArgs {
     std::string out_dng;
     std::string save_merged;
     std::string profile_path;
+    std::string anchor_profile_path;
     std::string backend_so = "libQnnHtp.so";
     std::string system_so = "libQnnSystem.so";
 
@@ -84,6 +85,7 @@ bool parse_args(int argc, char** argv, CliArgs& a) {
         else if (k == "--out") a.out_dng = next();
         else if (k == "--save-merged") a.save_merged = next();
         else if (k == "--profile") a.profile_path = next();
+        else if (k == "--anchor-profile") a.anchor_profile_path = next();
         else if (k == "--backend-so") a.backend_so = next();
         else if (k == "--system-so") a.system_so = next();
         else if (k == "--iso") a.iso = std::atof(next().c_str());
@@ -204,8 +206,16 @@ int run_stage2_denoise(const CliArgs& a,
             return 1;
         }
     }
-    const sm8650::KSigmaAffine ks = sm8650::compute_ksigma_affine(prof, iso, n_eff);
-    std::printf("[KSIGMA] iso=%.1f n_eff=%.3f cvt_k=%.6f cvt_b=%.6f\n", iso, n_eff, ks.cvt_k, ks.cvt_b);
+    sm8650::HP3NoiseProfile anchor_prof = prof;
+    if (!a.anchor_profile_path.empty()) {
+        if (!sm8650::load_hp3_profile_json(a.anchor_profile_path, anchor_prof, &err)) {
+            std::fprintf(stderr, "ERR anchor profile: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    const sm8650::KSigmaAffine ks = sm8650::compute_ksigma_affine(prof, anchor_prof, iso, n_eff);
+    std::printf("[KSIGMA] iso=%.1f n_eff=%.3f dual=%d cvt_k=%.6f cvt_b=%.6f fwd=(%.5f,%.5f)\n",
+                iso, n_eff, a.anchor_profile_path.empty() ? 0 : 1, ks.cvt_k, ks.cvt_b, ks.fwd_mul, ks.fwd_add);
 
     sm8650::QnnHtpRunner runner;
     if (!init_htp_runner(a, runner, err)) {

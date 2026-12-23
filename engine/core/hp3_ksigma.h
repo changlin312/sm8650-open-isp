@@ -37,6 +37,14 @@ bool load_hp3_profile_json(const std::string& path, HP3NoiseProfile& out, std::s
 void hp3_get_params_dn(const HP3NoiseProfile& p, double iso, double& out_k_dn, double& out_sr_dn);
 
 // Exact double-precision port of HP3ELDNoiseSynthesizer::ksigma_transform.
+// Maps source noise profile at (iso, N_eff) into anchor_profile's anchor_iso domain
+// (keeping PMRID_HP3_ELD v1 anchored on 1.0x @ ISO 1600 when switching to 2.0x ISZ).
+KSigmaAffine compute_ksigma_affine(const HP3NoiseProfile& src_profile,
+                                   const HP3NoiseProfile& anchor_profile,
+                                   double iso,
+                                   double n_eff);
+
+// Convenience single-profile overload (src_profile == anchor_profile).
 // Accounts for post-merge effective frame count N_eff >= 1.0 (AGENTS.md Pitfall #3).
 KSigmaAffine compute_ksigma_affine(const HP3NoiseProfile& p, double iso, double n_eff);
 
