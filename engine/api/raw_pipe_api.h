@@ -22,6 +22,7 @@ typedef struct {
     int32_t enable_opencl;              // 1 = Adreno 750 OpenCL HDR+
     int32_t enable_ion;                 // 1 = rpcmem/ION zero-copy (2-slot)
     const char* noise_profile_isz_path; // optional: filesDir/hp3_eld_noise_profile_2.0x.json
+    const char* noise_profile_uw_path;  // optional: filesDir/uw_eld_noise_profile_0.7x.json
 } RawPipeInitConfig;
 
 typedef struct {
@@ -59,6 +60,7 @@ typedef struct {
     float zoom_ratio;               // >= 1.99f selects 2.0x ISZ noise profile if loaded (when isz_mode==0)
     int32_t isz_mode;               // 0 = auto (zoom_ratio >= 1.99f), 1 = force 1.0x, 2 = force 2.0x ISZ
     float digital_zoom;             // remaining digital crop zoom (>= 1.0f); Stage 3 JPEG/GainMap only
+    int32_t profile_slot;           // 0 = 1.0x main (default), 1 = 2.0x ISZ, 2 = 0.7x UW (Cam 3)
 } PipelineConfig;
 
 typedef struct {

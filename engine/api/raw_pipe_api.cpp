@@ -73,9 +73,9 @@ std::string read_proc_attr_current() {
 
 struct RawPipeHandle {
     std::mutex exec_mutex;
-    sm8650::HP3NoiseProfile profile;
-    sm8650::HP3NoiseProfile profile_isz;
-    bool has_profile_isz = false;
+    // 3 noise profile slots: 0 = 1.0x main (anchor), 1 = 2.0x ISZ, 2 = 0.7x UW (Cam 3)
+    sm8650::HP3NoiseProfile profiles[3];
+    bool has_profile[3] = {true, false, false};
     sm8650::HdrPlusMerger merger;
     sm8650::QnnHtpRunner npu;
     std::string opencl_device = "DISABLED";
@@ -107,23 +107,38 @@ RawPipeHandle* raw_pipe_create(const RawPipeInitConfig* cfg, char* err_buf, int 
     }
 
     if (cfg->noise_profile_path && cfg->noise_profile_path[0] != '\0') {
-        if (!sm8650::load_hp3_profile_json(cfg->noise_profile_path, h->profile, &err)) {
-            OPENISP_LOGW("Failed loading noise profile (%s); using built-in HP3 defaults", err.c_str());
+        if (!sm8650::load_hp3_profile_json(cfg->noise_profile_path, h->profiles[0], &err)) {
+            OPENISP_LOGW("Failed loading 1.0x noise profile (%s); using built-in HP3 defaults", err.c_str());
             err.clear();
         }
     }
 
     if (cfg->noise_profile_isz_path && cfg->noise_profile_isz_path[0] != '\0') {
-        if (sm8650::load_hp3_profile_json(cfg->noise_profile_isz_path, h->profile_isz, &err)) {
-            h->has_profile_isz = true;
+        if (sm8650::load_hp3_profile_json(cfg->noise_profile_isz_path, h->profiles[1], &err)) {
+            h->has_profile[1] = true;
             OPENISP_LOGI("Loaded 2.0x ISZ noise profile: %s (k_slope=%.3e k_int=%.4f pre=%.3f post=%.3f)",
                          cfg->noise_profile_isz_path,
-                         h->profile_isz.k_slope,
-                         h->profile_isz.k_int,
-                         h->profile_isz.sigma_pre_e,
-                         h->profile_isz.sigma_post_dn);
+                         h->profiles[1].k_slope,
+                         h->profiles[1].k_int,
+                         h->profiles[1].sigma_pre_e,
+                         h->profiles[1].sigma_post_dn);
         } else {
             OPENISP_LOGW("Failed loading 2.0x ISZ noise profile (%s); falling back to 1.0x", err.c_str());
+            err.clear();
+        }
+    }
+
+    if (cfg->noise_profile_uw_path && cfg->noise_profile_uw_path[0] != '\0') {
+        if (sm8650::load_hp3_profile_json(cfg->noise_profile_uw_path, h->profiles[2], &err)) {
+            h->has_profile[2] = true;
+            OPENISP_LOGI("Loaded 0.7x UW noise profile: %s (k_slope=%.3e k_int=%.4f pre=%.3f post=%.3f)",
+                         cfg->noise_profile_uw_path,
+                         h->profiles[2].k_slope,
+                         h->profiles[2].k_int,
+                         h->profiles[2].sigma_pre_e,
+                         h->profiles[2].sigma_post_dn);
+        } else {
+            OPENISP_LOGW("Failed loading 0.7x UW noise profile (%s); falling back to 1.0x", err.c_str());
             err.clear();
         }
     }
@@ -242,19 +257,34 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     const double iso = std::max(50.0, static_cast<double>(cfg->iso));
     const bool hal_isz = (cfg->isz_mode == 2) ? true
                        : ((cfg->isz_mode == 1) ? false : (cfg->zoom_ratio >= 1.99f));
-    const bool use_isz = handle->has_profile_isz && hal_isz;
+    const bool is_front_proxy = (cfg->profile_slot == 3);
+    int active_slot = 0;
+    if (is_front_proxy) {
+        // Front Cam 1 (uncalibrated): use UW (1.12um-class) as Stage 2 K-Sigma proxy if loaded,
+        // while keeping Stage 1 on Cam 1 HAL's own non-zero SENSOR_NOISE_PROFILE.
+        active_slot = handle->has_profile[2] ? 2 : 0;
+    } else if (cfg->profile_slot == 2 && handle->has_profile[2]) {
+        active_slot = 2;
+    } else if ((cfg->profile_slot == 1 || (cfg->profile_slot == 0 && hal_isz)) && handle->has_profile[1]) {
+        active_slot = 1;
+    }
+    const bool use_isz = (!is_front_proxy && active_slot == 1);
+    const bool override_s1_noise = (!is_front_proxy && (active_slot == 1 || active_slot == 2));
     const float eff_dz = (cfg->digital_zoom > 1.01f) ? cfg->digital_zoom : 1.0f;
-    const char* profile_tag = use_isz ? "2.0x_isz" : "1.0x";
-    const sm8650::HP3NoiseProfile& src_prof = use_isz ? handle->profile_isz : handle->profile;
+    const char* profile_tag = is_front_proxy ? "front_proxy"
+                            : ((active_slot == 2) ? "0.7x_uw"
+                            : ((active_slot == 1) ? "2.0x_isz" : "1.0x"));
+    const sm8650::HP3NoiseProfile& src_prof = handle->profiles[active_slot];
+    const sm8650::HP3NoiseProfile& anchor_prof = handle->profiles[0];
 
     float s1_np_a = 0.0f;
     float s1_np_b = 0.0f;
     float a_cal = 0.0f;
     float b_cal = 0.0f;
-    if (use_isz) {
+    if (override_s1_noise) {
         double k_s = 0.0, sr_s = 0.0;
-        sm8650::hp3_get_params_dn(handle->profile_isz, iso, k_s, sr_s);
-        const double inv_scale = 1.0 / std::max(1.0, handle->profile_isz.scale_dn);
+        sm8650::hp3_get_params_dn(src_prof, iso, k_s, sr_s);
+        const double inv_scale = 1.0 / std::max(1.0, src_prof.scale_dn);
         a_cal = static_cast<float>(k_s * inv_scale);
         b_cal = static_cast<float>((sr_s * inv_scale) * (sr_s * inv_scale));
     }
@@ -269,7 +299,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         std::memcpy(descs[i].black_level, frames[i].black_level, sizeof(descs[i].black_level));
         descs[i].white_level = frames[i].white_level;
         std::memcpy(descs[i].noise_profile, frames[i].noise_profile, sizeof(descs[i].noise_profile));
-        if (use_isz) {
+        if (override_s1_noise) {
             for (int c = 0; c < 3; ++c) {
                 descs[i].noise_profile[c * 2] = std::max(descs[i].noise_profile[c * 2], a_cal);
                 descs[i].noise_profile[c * 2 + 1] = std::max(descs[i].noise_profile[c * 2 + 1], b_cal);
@@ -306,8 +336,9 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     }
 
     // Stage 2: 2-slot double-buffered ION HTP v75 overlap-tile denoise + adaptive residual blend
+    // Anchor is ALWAYS locked to slot 0 (HP3 1.0x @ ISO 1600, PMRID_HP3_ELD v1 training domain).
     const sm8650::KSigmaAffine ks = sm8650::compute_ksigma_affine(
-        src_prof, handle->profile, iso, std::max(1.0, static_cast<double>(n_eff)));
+        src_prof, anchor_prof, iso, std::max(1.0, static_cast<double>(n_eff)));
     const sm8650::KSigmaSafeRange ks_safe = sm8650::compute_ksigma_safe_range(
         ks,
         handle->npu.input_spec().scale, handle->npu.input_spec().offset,
@@ -571,9 +602,9 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                          : ((ccm_mode_used == 2) ? "DNG_CM1_CM2_BRADFORD"
                          : ((ccm_mode_used == 0) ? "IDENTITY" : "N/A"));
     (void)ccm_name;
-    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
+    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s slot=%d isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
                  "alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
-                 img_w, img_h, num_frames, profile_tag, cfg->isz_mode, cfg->zoom_ratio, eff_dz, fcs_log, out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b,
+                 img_w, img_h, num_frames, profile_tag, active_slot, cfg->isz_mode, cfg->zoom_ratio, eff_dz, fcs_log, out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b,
                  ks_safe.ramp_start, ks_safe.ramp_end, n_eff, ccm_name,
                  p3_mat_log[0], p3_mat_log[1], p3_mat_log[2],
                  p3_mat_log[0], p3_mat_log[4], p3_mat_log[8],

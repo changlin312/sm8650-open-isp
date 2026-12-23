@@ -85,13 +85,63 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 2. Test TileGrid count on 4000x3000
+    // 1d. Test 0.7x UW profile (Cam 3) anchored to 1.0x @ ISO 1600
+    {
+        sm8650::HP3NoiseProfile prof_uw;
+        const std::string uw_path = repo_root + "/manifests/uw_eld_noise_profile_0.7x.json";
+        if (!sm8650::load_hp3_profile_json(uw_path, prof_uw, &err)) {
+            std::fprintf(stderr, "[FAIL] load_hp3_profile_json(0.7x UW): %s\n", err.c_str());
+            return 30;
+        }
+        const sm8650::KSigmaAffine ks_1x_1600 = sm8650::compute_ksigma_affine(prof, prof, 1600.0, 6.5);
+        const sm8650::KSigmaAffine ks_uw_100 = sm8650::compute_ksigma_affine(prof_uw, prof, 100.0, 6.5);
+        const sm8650::KSigmaAffine ks_uw_1600 = sm8650::compute_ksigma_affine(prof_uw, prof, 1600.0, 6.5);
+        std::printf("[TEST 1d] UW 0.7x KSigma(Neff=6.5): 1x@1600 cvt_k=%.4f vs uw@1600 cvt_k=%.4f cvt_b=%.4f fwd_add=%.3f | "
+                    "uw@100 cvt_k=%.4f fwd_add=%.3f\n",
+                    ks_1x_1600.cvt_k, ks_uw_1600.cvt_k, ks_uw_1600.cvt_b, ks_uw_1600.fwd_add,
+                    ks_uw_100.cvt_k, ks_uw_100.fwd_add);
+        if (ks_uw_1600.cvt_k >= 0.25 * ks_1x_1600.cvt_k) {
+            std::fprintf(stderr, "[FAIL] UW 0.7x KSigma did not scale down cvt_k by K_UW/K_1x\n");
+            return 31;
+        }
+        float max_rt_uw = 0.0f;
+        for (int i = 0; i <= 1000; ++i) {
+            float x = i / 1000.0f;
+            float k = x * ks_uw_1600.fwd_mul + ks_uw_1600.fwd_add;
+            float y = k * ks_uw_1600.inv_mul + ks_uw_1600.inv_add;
+            max_rt_uw = std::max(max_rt_uw, std::fabs(x - y));
+        }
+        if (max_rt_uw > 1e-5f) {
+            std::fprintf(stderr, "[FAIL] UW 0.7x KSigma round-trip max_err=%.3e\n", max_rt_uw);
+            return 32;
+        }
+        if (ks_uw_1600.fwd_add < -0.92f || ks_uw_100.fwd_add < -0.92f) {
+            std::fprintf(stderr, "[FAIL] UW 0.7x KSigma floor below uFxp_16 min: 100=%.3f 1600=%.3f\n",
+                         ks_uw_100.fwd_add, ks_uw_1600.fwd_add);
+            return 33;
+        }
+    }
+
+    // 2. Test TileGrid count on 4000x3000 & 4208x3120 (Cam 3 UW)
     auto grid = sm8650::build_bayer_tile_grid(3000, 4000, 512, 32);
     std::printf("[TEST 2] TileGrid(3000x4000, 512, 32): padded=%dx%d tiles=%zu\n",
                 grid.padded_h, grid.padded_w, grid.tiles.size());
     if (grid.tiles.size() != 63) {
         std::fprintf(stderr, "[FAIL] Expected 63 tiles, got %zu\n", grid.tiles.size());
         return 3;
+    }
+    auto grid_uw = sm8650::build_bayer_tile_grid(3120, 4208, 512, 32);
+    std::printf("[TEST 2b] TileGrid(3120x4208 UW, 512, 32): padded=%dx%d tiles=%zu\n",
+                grid_uw.padded_h, grid_uw.padded_w, grid_uw.tiles.size());
+    if (grid_uw.tiles.size() != 63) {
+        std::fprintf(stderr, "[FAIL] Expected 63 UW tiles, got %zu\n", grid_uw.tiles.size());
+        return 34;
+    }
+    for (const auto& t : grid_uw.tiles) {
+        if ((t.y & 1) != 0 || (t.x & 1) != 0) {
+            std::fprintf(stderr, "[FAIL] UW tile coord not even: (%d,%d)\n", t.y, t.x);
+            return 35;
+        }
     }
 
     // 3. Test 32x32 2D FFT round-trip

@@ -39,12 +39,14 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeCreate(
     jstring j_model_bin_path,
     jstring j_noise_profile_path,
     jstring j_noise_profile_isz_path,
+    jstring j_noise_profile_uw_path,
     jboolean enable_opencl,
     jboolean enable_ion) {
     std::string lib_dir = jstr_to_std(env, j_native_lib_dir);
     std::string model_path = jstr_to_std(env, j_model_bin_path);
     std::string prof_path = jstr_to_std(env, j_noise_profile_path);
     std::string prof_isz_path = jstr_to_std(env, j_noise_profile_isz_path);
+    std::string prof_uw_path = jstr_to_std(env, j_noise_profile_uw_path);
 
     RawPipeInitConfig cfg = {};
     cfg.native_lib_dir = lib_dir.c_str();
@@ -53,6 +55,7 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeCreate(
     cfg.enable_opencl = enable_opencl ? 1 : 0;
     cfg.enable_ion = enable_ion ? 1 : 0;
     cfg.noise_profile_isz_path = prof_isz_path.empty() ? nullptr : prof_isz_path.c_str();
+    cfg.noise_profile_uw_path = prof_uw_path.empty() ? nullptr : prof_uw_path.c_str();
 
     char err[512] = {};
     RawPipeHandle* h = raw_pipe_create(&cfg, err, sizeof(err));
@@ -88,6 +91,7 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     jfloat iso,
     jfloat zoom_ratio,
     jboolean isz_active,
+    jint profile_slot,
     jfloat digital_zoom,
     jfloatArray j_as_shot_neutral,
     jfloatArray j_color_matrix1,
@@ -157,6 +161,7 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     pcfg.iso = iso;
     pcfg.zoom_ratio = zoom_ratio;
     pcfg.isz_mode = isz_active ? 2 : 1;
+    pcfg.profile_slot = profile_slot;
     pcfg.digital_zoom = digital_zoom;
     pcfg.as_shot_neutral[0] = 0.5f;
     pcfg.as_shot_neutral[1] = 1.0f;

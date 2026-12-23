@@ -76,6 +76,7 @@ public final class CaptureQueue {
                 File modelFile = AssetExtractor.extractModelAsset(appCtx, AssetExtractor.MODEL_NAME);
                 File profFile = AssetExtractor.extractModelAsset(appCtx, AssetExtractor.NOISE_PROFILE_NAME);
                 File profIszFile = AssetExtractor.extractModelAsset(appCtx, AssetExtractor.NOISE_PROFILE_ISZ_NAME);
+                File profUwFile = AssetExtractor.extractModelAsset(appCtx, AssetExtractor.NOISE_PROFILE_UW_NAME);
                 String nativeLibDir = appCtx.getApplicationInfo().nativeLibraryDir;
                 Log.i(TAG, "Initializing persistent engine: nativeLibDir=" + nativeLibDir);
                 handle = RawPipeNative.nativeCreate(
@@ -83,6 +84,7 @@ public final class CaptureQueue {
                         modelFile.getAbsolutePath(),
                         profFile.getAbsolutePath(),
                         profIszFile.getAbsolutePath(),
+                        profUwFile.getAbsolutePath(),
                         true,
                         true);
                 String report = RawPipeNative.nativeSelfTest(handle);
@@ -160,6 +162,7 @@ public final class CaptureQueue {
                     job.iso,
                     job.zoomRatio,
                     job.iszActive,
+                    job.profileSlot,
                     job.digitalCropZoom,
                     job.asShotNeutral,
                     job.colorMatrix1,
@@ -197,8 +200,10 @@ public final class CaptureQueue {
 
             String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
                     .format(new Date(job.captureTimeMs));
-            String baseName = String.format(Locale.US, "OPENISP_%s_%.1fx%s",
-                    stamp, job.zoomRatio, hasHdrGainmap ? "_HDR" : "_SDR");
+            String lensTag = "3".equals(job.cameraId) ? "UW_"
+                    : ("1".equals(job.cameraId) ? "FRONT_" : "");
+            String baseName = String.format(Locale.US, "OPENISP_%s_%s%.1fx%s",
+                    stamp, lensTag, job.displayZoom, hasHdrGainmap ? "_HDR" : "_SDR");
 
             long tJpg0 = System.nanoTime();
             reusableRgbaBuf.position(0);
@@ -245,12 +250,12 @@ public final class CaptureQueue {
 
             String logMsg = String.format(
                     Locale.US,
-                    "OPENISP_SHOT_DONE zoom=%.1fx isz=%s dz=%.2f rot=%d frames=%d iso=%.0f boost=%.2f n_eff=%.3f " +
+                    "OPENISP_SHOT_DONE cam=%s slot=%d zoom=%.1fx isz=%s dz=%.2f rot=%d frames=%d iso=%.0f boost=%.2f n_eff=%.3f " +
                             "cl_alloc=%.1f upload=%.1f align=%.1f wiener=%.1f dl=%.1f " +
                             "s2_wall=%.1f s2_npu=%.1f s3_dev=%.1f engine_total=%.1f jni_wall=%.1f " +
                             "jpg_ms=%.1f dng_ms=%.1f out=%dx%d gm=%dx%d ratioMax=%.3f headroom=%.2fEV " +
                             "verified_gm=%s verified_rmax=%.3f jpg=%s dng=%s",
-                    job.zoomRatio, job.iszActive, job.digitalCropZoom, job.orientationDeg, job.frameBuffers.length, job.iso, job.postRawBoost, outTimings[9],
+                    job.cameraId, job.profileSlot, job.displayZoom, job.iszActive, job.digitalCropZoom, job.orientationDeg, job.frameBuffers.length, job.iso, job.postRawBoost, outTimings[9],
                     outTimings[0], outTimings[1], outTimings[2], outTimings[3], outTimings[4],
                     outTimings[5], outTimings[6], outTimings[7], outTimings[8], jniWallMs,
                     jpgMs, dngMs, sdrW, sdrH, gmW, gmH, gmRatioMax, gmHeadroomStops,
