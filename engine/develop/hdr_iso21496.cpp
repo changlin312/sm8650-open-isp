@@ -473,7 +473,8 @@ bool develop_linear_display_p3_f32(const float* bayer_01,
             const int chunk_h = ly1 - ly0;
             rcd_demosaic_wb_band(src, W, H, cfa_id, wb_r, wb_g, wb_b,
                                  cy0 + ly0, cy0 + ly1, cx0, cx0 + cw,
-                                 chunk_rgb.data());
+                                 chunk_rgb.data(),
+                                 p.fcs_strength, p.fcs_sigma_uv);
             for (int r = 0; r < chunk_h; ++r) {
                 const float* srow = chunk_rgb.data() + static_cast<size_t>(r) * cw * 3;
                 float* dst = out_p3_rgb_f32 + static_cast<size_t>(ly0 + r) * cw * 3;
@@ -712,7 +713,8 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
             const int chunk_h = cy_blk_end - cy_blk;
             rcd_demosaic_wb_band(src, W, H, cfa_id, wb_r, wb_g, wb_b,
                                  cy0 + cy_blk, cy0 + cy_blk_end, cx0, cx0 + cw,
-                                 chunk_rgb.data());
+                                 chunk_rgb.data(),
+                                 p.fcs_strength, p.fcs_sigma_uv);
 
             if (rot == 90 || rot == 270) {
                 uint32_t blk[32][32];

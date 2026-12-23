@@ -32,19 +32,48 @@ inline float sample_clamped(const std::vector<float>& buf, int ww, int wh, int y
     return buf[static_cast<size_t>(clamp_i(y, 0, wh - 1)) * ww + clamp_i(x, 0, ww - 1)];
 }
 
+inline void sort2(float& a, float& b) {
+    float mn = (a < b) ? a : b;
+    float mx = (a < b) ? b : a;
+    a = mn;
+    b = mx;
+}
+
+inline float median9(float a0, float a1, float a2,
+                     float a3, float a4, float a5,
+                     float a6, float a7, float a8) {
+    // Sort 3 triples
+    sort2(a1, a2); sort2(a0, a1); sort2(a1, a2);
+    sort2(a4, a5); sort2(a3, a4); sort2(a4, a5);
+    sort2(a7, a8); sort2(a6, a7); sort2(a7, a8);
+    // Max of mins -> a6; min of maxes -> a2; median of mids -> a4
+    sort2(a0, a3); sort2(a3, a6);
+    sort2(a5, a8); sort2(a2, a5);
+    sort2(a1, a4); sort2(a4, a7); sort2(a1, a4);
+    // Median of (a6, a4, a2) -> a4
+    sort2(a6, a4); sort2(a4, a2); sort2(a6, a4);
+    return a4;
+}
+
 }  // namespace
 
 void rcd_demosaic_wb_band(const float* src_bayer,
                           int W, int H, int cfa_id,
                           float wb_r, float wb_g, float wb_b,
                           int y0, int y1, int x0, int x1,
-                          float* out_rgb_wb) {
+                          float* out_rgb_wb,
+                          float fcs_strength,
+                          float fcs_sigma_uv) {
     if (!src_bayer || !out_rgb_wb || W < 4 || H < 4 || y1 <= y0 || x1 <= x0) return;
+
+    fcs_strength = std::min(1.0f, std::max(0.0f, fcs_strength));
+    fcs_sigma_uv = std::max(0.01f, fcs_sigma_uv);
+    const bool do_fcs = (fcs_strength > 1e-4f);
 
     const int cid = cfa_id & 3;
     const float wb_tbl[4] = {wb_r, wb_g, wb_g, wb_b};
 
-    constexpr int kHalo = 8;
+    const int kHalo = do_fcs ? 12 : 8;
     constexpr float kEps = 1e-10f;
 
     const int wy0 = std::max(0, y0 - kHalo);
@@ -323,13 +352,120 @@ void rcd_demosaic_wb_band(const float* src_bayer,
         }
     }
 
-    // Pass 4: Diagonal P/Q color-difference R at B sites and B at R sites
+    // Pass 4a: Full 5x5 diagonal P_Stat / Q_Stat -> pq_raw
+    //   0.0 = NW-SE diagonal edge (P), 1.0 = NE-SW diagonal edge (Q)
+    std::vector<float> pq_raw(n_win);
+    std::vector<float> pq_disc(n_win);
+
+    auto compute_pq_at = [&](int ly, int lx, bool safe) -> float {
+        float C, NW, SE, NE, SW, NW2, SE2, NE2, SW2, NW3, SE3, NE3, SW3;
+        float g_N, g_S, g_W, g_E;
+        if (!safe) {
+            const float* wm3 = wb_buf.data() + static_cast<size_t>(ly - 3) * ww;
+            const float* wm2 = wb_buf.data() + static_cast<size_t>(ly - 2) * ww;
+            const float* wm1 = wb_buf.data() + static_cast<size_t>(ly - 1) * ww;
+            const float* w0  = wb_buf.data() + static_cast<size_t>(ly)     * ww;
+            const float* wp1 = wb_buf.data() + static_cast<size_t>(ly + 1) * ww;
+            const float* wp2 = wb_buf.data() + static_cast<size_t>(ly + 2) * ww;
+            const float* wp3 = wb_buf.data() + static_cast<size_t>(ly + 3) * ww;
+            C = w0[lx];
+            NW = wm1[lx - 1]; SE = wp1[lx + 1];
+            NE = wm1[lx + 1]; SW = wp1[lx - 1];
+            NW2 = wm2[lx - 2]; SE2 = wp2[lx + 2];
+            NE2 = wm2[lx + 2]; SW2 = wp2[lx - 2];
+            NW3 = wm3[lx - 3]; SE3 = wp3[lx + 3];
+            NE3 = wm3[lx + 3]; SW3 = wp3[lx - 3];
+            g_N = g_buf[static_cast<size_t>(ly - 1) * ww + lx];
+            g_S = g_buf[static_cast<size_t>(ly + 1) * ww + lx];
+            g_W = g_buf[static_cast<size_t>(ly)     * ww + (lx - 1)];
+            g_E = g_buf[static_cast<size_t>(ly)     * ww + (lx + 1)];
+        } else {
+            C = sample_clamped(wb_buf, ww, wh, ly, lx);
+            NW = sample_clamped(wb_buf, ww, wh, ly - 1, lx - 1);
+            SE = sample_clamped(wb_buf, ww, wh, ly + 1, lx + 1);
+            NE = sample_clamped(wb_buf, ww, wh, ly - 1, lx + 1);
+            SW = sample_clamped(wb_buf, ww, wh, ly + 1, lx - 1);
+            NW2 = sample_clamped(wb_buf, ww, wh, ly - 2, lx - 2);
+            SE2 = sample_clamped(wb_buf, ww, wh, ly + 2, lx + 2);
+            NE2 = sample_clamped(wb_buf, ww, wh, ly - 2, lx + 2);
+            SW2 = sample_clamped(wb_buf, ww, wh, ly + 2, lx - 2);
+            NW3 = sample_clamped(wb_buf, ww, wh, ly - 3, lx - 3);
+            SE3 = sample_clamped(wb_buf, ww, wh, ly + 3, lx + 3);
+            NE3 = sample_clamped(wb_buf, ww, wh, ly - 3, lx + 3);
+            SW3 = sample_clamped(wb_buf, ww, wh, ly + 3, lx - 3);
+            g_N = sample_clamped(g_buf, ww, wh, ly - 1, lx);
+            g_S = sample_clamped(g_buf, ww, wh, ly + 1, lx);
+            g_W = sample_clamped(g_buf, ww, wh, ly, lx - 1);
+            g_E = sample_clamped(g_buf, ww, wh, ly, lx + 1);
+        }
+
+        const float p1 = 2.0f * C - NW2 - SE2;
+        const float p2 = NW - SE;
+        const float p3 = 2.0f * NW - NW3 - SE;
+        const float p4 = 2.0f * SE - SE3 - NW;
+        const float p5 = g_N - g_E;
+        const float p6 = g_W - g_S;
+        const float P_Stat = kEps + p1 * p1 + p2 * p2 + 0.25f * (p3 * p3 + p4 * p4) + 0.5f * (p5 * p5 + p6 * p6);
+
+        const float q1 = 2.0f * C - NE2 - SW2;
+        const float q2 = NE - SW;
+        const float q3 = 2.0f * NE - NE3 - SW;
+        const float q4 = 2.0f * SW - SW3 - NE;
+        const float q5 = g_N - g_W;
+        const float q6 = g_S - g_E;
+        const float Q_Stat = kEps + q1 * q1 + q2 * q2 + 0.25f * (q3 * q3 + q4 * q4) + 0.5f * (q5 * q5 + q6 * q6);
+
+        return P_Stat / (P_Stat + Q_Stat);
+    };
+
+    for (int ly = 0; ly < wh; ++ly) {
+        float* prow = pq_raw.data() + static_cast<size_t>(ly) * ww;
+        if (ly >= 3 && ly < wh - 3 && ww >= 7) {
+            for (int lx = 0; lx < 3; ++lx) prow[lx] = compute_pq_at(ly, lx, true);
+            for (int lx = 3; lx < ww - 3; ++lx) prow[lx] = compute_pq_at(ly, lx, false);
+            for (int lx = ww - 3; lx < ww; ++lx) prow[lx] = compute_pq_at(ly, lx, true);
+        } else {
+            for (int lx = 0; lx < ww; ++lx) prow[lx] = compute_pq_at(ly, lx, true);
+        }
+    }
+
+    // Pass 4b: 3x3 Gaussian smooth [1,2,1; 2,4,2; 1,2,1]/16 -> pq_disc
+    for (int ly = 0; ly < wh; ++ly) {
+        float* drow = pq_disc.data() + static_cast<size_t>(ly) * ww;
+        if (ly >= 1 && ly < wh - 1 && ww >= 3) {
+            const float* rm1 = pq_raw.data() + static_cast<size_t>(ly - 1) * ww;
+            const float* r0  = pq_raw.data() + static_cast<size_t>(ly)     * ww;
+            const float* rp1 = pq_raw.data() + static_cast<size_t>(ly + 1) * ww;
+            drow[0] = r0[0];
+            for (int lx = 1; lx < ww - 1; ++lx) {
+                drow[lx] = (rm1[lx - 1] + 2.0f * rm1[lx] + rm1[lx + 1] +
+                            2.0f * r0[lx - 1] + 4.0f * r0[lx] + 2.0f * r0[lx + 1] +
+                            rp1[lx - 1] + 2.0f * rp1[lx] + rp1[lx + 1]) * 0.0625f;
+            }
+            drow[ww - 1] = r0[ww - 1];
+        } else {
+            for (int lx = 0; lx < ww; ++lx) {
+                drow[lx] = (sample_clamped(pq_raw, ww, wh, ly - 1, lx - 1) +
+                            2.0f * sample_clamped(pq_raw, ww, wh, ly - 1, lx) +
+                            sample_clamped(pq_raw, ww, wh, ly - 1, lx + 1) +
+                            2.0f * sample_clamped(pq_raw, ww, wh, ly, lx - 1) +
+                            4.0f * pq_raw[static_cast<size_t>(ly) * ww + lx] +
+                            2.0f * sample_clamped(pq_raw, ww, wh, ly, lx + 1) +
+                            sample_clamped(pq_raw, ww, wh, ly + 1, lx - 1) +
+                            2.0f * sample_clamped(pq_raw, ww, wh, ly + 1, lx) +
+                            sample_clamped(pq_raw, ww, wh, ly + 1, lx + 1)) * 0.0625f;
+            }
+        }
+    }
+
+    // Pass 4c: Diagonal P/Q color-difference R at B sites and B at R sites using pq_disc
     for (int ly = 0; ly < wh; ++ly) {
         const int gy = wy0 + ly;
         float* rr = r_buf.data() + static_cast<size_t>(ly) * ww;
         float* br = b_buf.data() + static_cast<size_t>(ly) * ww;
         const float* wr = wb_buf.data() + static_cast<size_t>(ly) * ww;
         const float* gr = g_buf.data() + static_cast<size_t>(ly) * ww;
+        const float* pd = pq_disc.data() + static_cast<size_t>(ly) * ww;
         const bool interior_y = (ly >= 1 && ly < wh - 1 && ww >= 3);
         for (int lx = 0; lx < ww; ++lx) {
             const int ph = cfa_phase(gy, wx0 + lx, cid);
@@ -339,17 +475,14 @@ void rcd_demosaic_wb_band(const float* src_bayer,
                 continue;
             }
             float c_NW, c_NE, c_SW, c_SE;
-            float g_NW, g_NE, g_SW, g_SE, g_N, g_S, g_W, g_E;
+            float g_NW, g_NE, g_SW, g_SE;
             if (interior_y && lx >= 1 && lx < ww - 1) {
                 const size_t rm1 = static_cast<size_t>(ly - 1) * ww;
-                const size_t r0  = static_cast<size_t>(ly)     * ww;
                 const size_t rp1 = static_cast<size_t>(ly + 1) * ww;
                 c_NW = wb_buf[rm1 + lx - 1]; c_NE = wb_buf[rm1 + lx + 1];
                 c_SW = wb_buf[rp1 + lx - 1]; c_SE = wb_buf[rp1 + lx + 1];
                 g_NW = g_buf[rm1 + lx - 1];  g_NE = g_buf[rm1 + lx + 1];
                 g_SW = g_buf[rp1 + lx - 1];  g_SE = g_buf[rp1 + lx + 1];
-                g_N  = g_buf[rm1 + lx];      g_S  = g_buf[rp1 + lx];
-                g_W  = g_buf[r0  + lx - 1];  g_E  = g_buf[r0  + lx + 1];
             } else {
                 c_NW = sample_clamped(wb_buf, ww, wh, ly - 1, lx - 1);
                 c_NE = sample_clamped(wb_buf, ww, wh, ly - 1, lx + 1);
@@ -359,23 +492,12 @@ void rcd_demosaic_wb_band(const float* src_bayer,
                 g_NE = sample_clamped(g_buf, ww, wh, ly - 1, lx + 1);
                 g_SW = sample_clamped(g_buf, ww, wh, ly + 1, lx - 1);
                 g_SE = sample_clamped(g_buf, ww, wh, ly + 1, lx + 1);
-                g_N  = sample_clamped(g_buf, ww, wh, ly - 1, lx);
-                g_S  = sample_clamped(g_buf, ww, wh, ly + 1, lx);
-                g_W  = sample_clamped(g_buf, ww, wh, ly, lx - 1);
-                g_E  = sample_clamped(g_buf, ww, wh, ly, lx + 1);
             }
 
-            const float P_Grad = kEps + std::fabs(c_NW - c_SE) + std::fabs(g_NW - g_SE) +
-                                 0.5f * (std::fabs(g_N - g_E) + std::fabs(g_W - g_S));
-            const float Q_Grad = kEps + std::fabs(c_NE - c_SW) + std::fabs(g_NE - g_SW) +
-                                 0.5f * (std::fabs(g_N - g_W) + std::fabs(g_S - g_E));
-            const float p2 = P_Grad * P_Grad;
-            const float q2 = Q_Grad * Q_Grad;
-            const float pq_dir = p2 / (p2 + q2);
-
+            const float pq_d = pd[lx];
             const float P_Est = 0.5f * ((c_NW - g_NW) + (c_SE - g_SE));
             const float Q_Est = 0.5f * ((c_NE - g_NE) + (c_SW - g_SW));
-            const float opp = std::max(0.0f, gr[lx] + (1.0f - pq_dir) * P_Est + pq_dir * Q_Est);
+            const float opp = std::max(0.0f, gr[lx] + (1.0f - pq_d) * P_Est + pq_d * Q_Est);
 
             if (ph == 0) {
                 rr[lx] = wr[lx];
@@ -387,59 +509,223 @@ void rcd_demosaic_wb_band(const float* src_bayer,
         }
     }
 
-    // Pass 5: Directional V/H color-difference R & B at G sites, write final output band
+    // Pass 5: Directional V/H color-difference R & B at G sites
     const int out_w = x1 - x0;
-    for (int gy = y0; gy < y1; ++gy) {
-        const int ly = gy - wy0;
+    auto resolve_rb_at_g = [&](int ly, int lx, bool interior, float G_C, float vhd, float& R_val, float& B_val) {
+        float r_N, r_S, r_W, r_E, b_N, b_S, b_W, b_E, g_N, g_S, g_W, g_E;
+        if (interior) {
+            const size_t rm1 = static_cast<size_t>(ly - 1) * ww;
+            const size_t r0  = static_cast<size_t>(ly)     * ww;
+            const size_t rp1 = static_cast<size_t>(ly + 1) * ww;
+            r_N = r_buf[rm1 + lx]; r_S = r_buf[rp1 + lx];
+            r_W = r_buf[r0 + lx - 1]; r_E = r_buf[r0 + lx + 1];
+            b_N = b_buf[rm1 + lx]; b_S = b_buf[rp1 + lx];
+            b_W = b_buf[r0 + lx - 1]; b_E = b_buf[r0 + lx + 1];
+            g_N = g_buf[rm1 + lx]; g_S = g_buf[rp1 + lx];
+            g_W = g_buf[r0 + lx - 1]; g_E = g_buf[r0 + lx + 1];
+        } else {
+            r_N = sample_clamped(r_buf, ww, wh, ly - 1, lx);
+            r_S = sample_clamped(r_buf, ww, wh, ly + 1, lx);
+            r_W = sample_clamped(r_buf, ww, wh, ly, lx - 1);
+            r_E = sample_clamped(r_buf, ww, wh, ly, lx + 1);
+            b_N = sample_clamped(b_buf, ww, wh, ly - 1, lx);
+            b_S = sample_clamped(b_buf, ww, wh, ly + 1, lx);
+            b_W = sample_clamped(b_buf, ww, wh, ly, lx - 1);
+            b_E = sample_clamped(b_buf, ww, wh, ly, lx + 1);
+            g_N = sample_clamped(g_buf, ww, wh, ly - 1, lx);
+            g_S = sample_clamped(g_buf, ww, wh, ly + 1, lx);
+            g_W = sample_clamped(g_buf, ww, wh, ly, lx - 1);
+            g_E = sample_clamped(g_buf, ww, wh, ly, lx + 1);
+        }
+        const float cdR_V = 0.5f * ((r_N - g_N) + (r_S - g_S));
+        const float cdR_H = 0.5f * ((r_W - g_W) + (r_E - g_E));
+        const float cdB_V = 0.5f * ((b_N - g_N) + (b_S - g_S));
+        const float cdB_H = 0.5f * ((b_W - g_W) + (b_E - g_E));
+        R_val = std::max(0.0f, G_C + (1.0f - vhd) * cdR_V + vhd * cdR_H);
+        B_val = std::max(0.0f, G_C + (1.0f - vhd) * cdB_V + vhd * cdB_H);
+    };
+
+    if (!do_fcs) {
+        for (int gy = y0; gy < y1; ++gy) {
+            const int ly = gy - wy0;
+            const bool interior_y = (ly >= 1 && ly < wh - 1 && ww >= 3);
+            float* dst = out_rgb_wb + static_cast<size_t>(gy - y0) * out_w * 3;
+            for (int gx = x0; gx < x1; ++gx) {
+                const int lx = gx - wx0;
+                const int ph = cfa_phase(gy, gx, cid);
+                const size_t idx = static_cast<size_t>(ly) * ww + lx;
+                const float G_C = g_buf[idx];
+                float R_val, B_val;
+                if (!is_green(ph)) {
+                    R_val = r_buf[idx];
+                    B_val = b_buf[idx];
+                } else {
+                    resolve_rb_at_g(ly, lx, interior_y && lx >= 1 && lx < ww - 1, G_C, vh_disc[idx], R_val, B_val);
+                }
+                const size_t oidx = static_cast<size_t>(gx - x0) * 3;
+                dst[oidx + 0] = R_val;
+                dst[oidx + 1] = G_C;
+                dst[oidx + 2] = B_val;
+            }
+        }
+        return;
+    }
+
+    // Pass 5 + 6a: Resolve full RGB over padded window and convert to sqrt-WB (Y, u=Cb/d, v=Cr/d)
+    std::vector<float> y_buf(n_win);
+    std::vector<float> u_buf(n_win);
+    std::vector<float> v_buf(n_win);
+    for (int ly = 0; ly < wh; ++ly) {
+        const int gy = wy0 + ly;
         const bool interior_y = (ly >= 1 && ly < wh - 1 && ww >= 3);
-        float* dst = out_rgb_wb + static_cast<size_t>(gy - y0) * out_w * 3;
-        for (int gx = x0; gx < x1; ++gx) {
-            const int lx = gx - wx0;
-            const int ph = cfa_phase(gy, gx, cid);
-            const size_t idx = static_cast<size_t>(ly) * ww + lx;
+        const size_t row = static_cast<size_t>(ly) * ww;
+        for (int lx = 0; lx < ww; ++lx) {
+            const int ph = cfa_phase(gy, wx0 + lx, cid);
+            const size_t idx = row + lx;
             const float G_C = g_buf[idx];
             float R_val, B_val;
             if (!is_green(ph)) {
                 R_val = r_buf[idx];
                 B_val = b_buf[idx];
             } else {
-                float r_N, r_S, r_W, r_E, b_N, b_S, b_W, b_E, g_N, g_S, g_W, g_E;
-                if (interior_y && lx >= 1 && lx < ww - 1) {
-                    const size_t rm1 = static_cast<size_t>(ly - 1) * ww;
-                    const size_t r0  = static_cast<size_t>(ly)     * ww;
-                    const size_t rp1 = static_cast<size_t>(ly + 1) * ww;
-                    r_N = r_buf[rm1 + lx]; r_S = r_buf[rp1 + lx];
-                    r_W = r_buf[r0 + lx - 1]; r_E = r_buf[r0 + lx + 1];
-                    b_N = b_buf[rm1 + lx]; b_S = b_buf[rp1 + lx];
-                    b_W = b_buf[r0 + lx - 1]; b_E = b_buf[r0 + lx + 1];
-                    g_N = g_buf[rm1 + lx]; g_S = g_buf[rp1 + lx];
-                    g_W = g_buf[r0 + lx - 1]; g_E = g_buf[r0 + lx + 1];
-                } else {
-                    r_N = sample_clamped(r_buf, ww, wh, ly - 1, lx);
-                    r_S = sample_clamped(r_buf, ww, wh, ly + 1, lx);
-                    r_W = sample_clamped(r_buf, ww, wh, ly, lx - 1);
-                    r_E = sample_clamped(r_buf, ww, wh, ly, lx + 1);
-                    b_N = sample_clamped(b_buf, ww, wh, ly - 1, lx);
-                    b_S = sample_clamped(b_buf, ww, wh, ly + 1, lx);
-                    b_W = sample_clamped(b_buf, ww, wh, ly, lx - 1);
-                    b_E = sample_clamped(b_buf, ww, wh, ly, lx + 1);
-                    g_N = sample_clamped(g_buf, ww, wh, ly - 1, lx);
-                    g_S = sample_clamped(g_buf, ww, wh, ly + 1, lx);
-                    g_W = sample_clamped(g_buf, ww, wh, ly, lx - 1);
-                    g_E = sample_clamped(g_buf, ww, wh, ly, lx + 1);
-                }
-                const float vhd = vh_disc[idx];
-                const float cdR_V = 0.5f * ((r_N - g_N) + (r_S - g_S));
-                const float cdR_H = 0.5f * ((r_W - g_W) + (r_E - g_E));
-                const float cdB_V = 0.5f * ((b_N - g_N) + (b_S - g_S));
-                const float cdB_H = 0.5f * ((b_W - g_W) + (b_E - g_E));
-                R_val = std::max(0.0f, G_C + (1.0f - vhd) * cdR_V + vhd * cdR_H);
-                B_val = std::max(0.0f, G_C + (1.0f - vhd) * cdB_V + vhd * cdB_H);
+                resolve_rb_at_g(ly, lx, interior_y && lx >= 1 && lx < ww - 1, G_C, vh_disc[idx], R_val, B_val);
             }
+            const float rs = std::sqrt(std::max(0.0f, R_val));
+            const float gs = std::sqrt(std::max(0.0f, G_C));
+            const float bs = std::sqrt(std::max(0.0f, B_val));
+            const float Y  =  0.299000f * rs + 0.587000f * gs + 0.114000f * bs;
+            const float Cb = -0.168736f * rs - 0.331264f * gs + 0.500000f * bs;
+            const float Cr =  0.500000f * rs - 0.418688f * gs - 0.081312f * bs;
+            const float denom = std::max(Y, 0.02f);
+            y_buf[idx] = Y;
+            u_buf[idx] = Cb / denom;
+            v_buf[idx] = Cr / denom;
+        }
+    }
+
+    // Pass 6b: 3x3 exact median filter on relative chromaticity (u, v)
+    std::vector<float> u_med(n_win);
+    std::vector<float> v_med(n_win);
+    for (int ly = 0; ly < wh; ++ly) {
+        const size_t row = static_cast<size_t>(ly) * ww;
+        if (ly >= 1 && ly < wh - 1 && ww >= 3) {
+            const float* um1 = u_buf.data() + static_cast<size_t>(ly - 1) * ww;
+            const float* u0  = u_buf.data() + row;
+            const float* up1 = u_buf.data() + static_cast<size_t>(ly + 1) * ww;
+            const float* vm1 = v_buf.data() + static_cast<size_t>(ly - 1) * ww;
+            const float* v0  = v_buf.data() + row;
+            const float* vp1 = v_buf.data() + static_cast<size_t>(ly + 1) * ww;
+            u_med[row] = u0[0];
+            v_med[row] = v0[0];
+            for (int lx = 1; lx < ww - 1; ++lx) {
+                u_med[row + lx] = median9(um1[lx - 1], um1[lx], um1[lx + 1],
+                                          u0[lx - 1],  u0[lx],  u0[lx + 1],
+                                          up1[lx - 1], up1[lx], up1[lx + 1]);
+                v_med[row + lx] = median9(vm1[lx - 1], vm1[lx], vm1[lx + 1],
+                                          v0[lx - 1],  v0[lx],  v0[lx + 1],
+                                          vp1[lx - 1], vp1[lx], vp1[lx + 1]);
+            }
+            u_med[row + ww - 1] = u0[ww - 1];
+            v_med[row + ww - 1] = v0[ww - 1];
+        } else {
+            for (int lx = 0; lx < ww; ++lx) {
+                u_med[row + lx] = median9(
+                    sample_clamped(u_buf, ww, wh, ly - 1, lx - 1),
+                    sample_clamped(u_buf, ww, wh, ly - 1, lx),
+                    sample_clamped(u_buf, ww, wh, ly - 1, lx + 1),
+                    sample_clamped(u_buf, ww, wh, ly,     lx - 1),
+                    u_buf[row + lx],
+                    sample_clamped(u_buf, ww, wh, ly,     lx + 1),
+                    sample_clamped(u_buf, ww, wh, ly + 1, lx - 1),
+                    sample_clamped(u_buf, ww, wh, ly + 1, lx),
+                    sample_clamped(u_buf, ww, wh, ly + 1, lx + 1));
+                v_med[row + lx] = median9(
+                    sample_clamped(v_buf, ww, wh, ly - 1, lx - 1),
+                    sample_clamped(v_buf, ww, wh, ly - 1, lx),
+                    sample_clamped(v_buf, ww, wh, ly - 1, lx + 1),
+                    sample_clamped(v_buf, ww, wh, ly,     lx - 1),
+                    v_buf[row + lx],
+                    sample_clamped(v_buf, ww, wh, ly,     lx + 1),
+                    sample_clamped(v_buf, ww, wh, ly + 1, lx - 1),
+                    sample_clamped(v_buf, ww, wh, ly + 1, lx),
+                    sample_clamped(v_buf, ww, wh, ly + 1, lx + 1));
+            }
+        }
+    }
+
+    // Pass 6c: Separable 5-tap rational chroma bilateral (horizontal full window, vertical output only)
+    static constexpr float kWs[5] = {0.36f, 0.77f, 1.00f, 0.77f, 0.36f};
+    const float inv_2s2 = 0.5f / (fcs_sigma_uv * fcs_sigma_uv);
+
+    std::vector<float> u_h(n_win);
+    std::vector<float> v_h(n_win);
+    for (int ly = 0; ly < wh; ++ly) {
+        const size_t row = static_cast<size_t>(ly) * ww;
+        const float* ur = u_med.data() + row;
+        const float* vr = v_med.data() + row;
+        for (int lx = 0; lx < ww; ++lx) {
+            const float uc = ur[lx];
+            const float vc = vr[lx];
+            float au = 0.0f, av = 0.0f, aw = 0.0f;
+            for (int dx = -2; dx <= 2; ++dx) {
+                const int lx2 = clamp_i(lx + dx, 0, ww - 1);
+                const float nu = ur[lx2];
+                const float nv = vr[lx2];
+                const float du = nu - uc;
+                const float dv = nv - vc;
+                const float d2 = du * du + dv * dv;
+                const float t = 1.0f / (1.0f + 0.5f * d2 * inv_2s2);
+                const float w = kWs[dx + 2] * t * t;
+                au += w * nu;
+                av += w * nv;
+                aw += w;
+            }
+            const float iaw = 1.0f / std::max(aw, 1e-8f);
+            u_h[row + lx] = au * iaw;
+            v_h[row + lx] = av * iaw;
+        }
+    }
+
+    for (int gy = y0; gy < y1; ++gy) {
+        const int ly = gy - wy0;
+        const size_t row = static_cast<size_t>(ly) * ww;
+        float* dst = out_rgb_wb + static_cast<size_t>(gy - y0) * out_w * 3;
+        for (int gx = x0; gx < x1; ++gx) {
+            const int lx = gx - wx0;
+            const size_t idx = row + lx;
+            const float uc = u_h[idx];
+            const float vc = v_h[idx];
+            float au = 0.0f, av = 0.0f, aw = 0.0f;
+            for (int dy = -2; dy <= 2; ++dy) {
+                const int ly2 = clamp_i(ly + dy, 0, wh - 1);
+                const size_t nidx = static_cast<size_t>(ly2) * ww + lx;
+                const float nu = u_h[nidx];
+                const float nv = v_h[nidx];
+                const float du = nu - uc;
+                const float dv = nv - vc;
+                const float d2 = du * du + dv * dv;
+                const float t = 1.0f / (1.0f + 0.5f * d2 * inv_2s2);
+                const float w = kWs[dy + 2] * t * t;
+                au += w * nu;
+                av += w * nv;
+                aw += w;
+            }
+            const float iaw = 1.0f / std::max(aw, 1e-8f);
+            const float uf = au * iaw;
+            const float vf = av * iaw;
+            const float u_out = u_buf[idx] + fcs_strength * (uf - u_buf[idx]);
+            const float v_out = v_buf[idx] + fcs_strength * (vf - v_buf[idx]);
+            const float Y = y_buf[idx];
+            const float denom = std::max(Y, 0.02f);
+            const float Cb2 = u_out * denom;
+            const float Cr2 = v_out * denom;
+            const float R_s = std::max(0.0f, Y + 1.402000f * Cr2);
+            const float G_s = std::max(0.0f, Y - 0.344136f * Cb2 - 0.714136f * Cr2);
+            const float B_s = std::max(0.0f, Y + 1.772000f * Cb2);
             const size_t oidx = static_cast<size_t>(gx - x0) * 3;
-            dst[oidx + 0] = R_val;
-            dst[oidx + 1] = G_C;
-            dst[oidx + 2] = B_val;
+            dst[oidx + 0] = R_s * R_s;
+            dst[oidx + 1] = G_s * G_s;
+            dst[oidx + 2] = B_s * B_s;
         }
     }
 }

@@ -532,6 +532,110 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 12. Test RCD 5x5 P/Q + luma-invariant exposure-invariant chroma FCS
+    {
+        const int W = 128, H = 128;
+        const float asn[3] = {0.5f, 1.0f, 0.6f};
+        const float wb_r = 1.0f / asn[0], wb_g = 1.0f / asn[1], wb_b = 1.0f / asn[2];
+        const float wb_min = std::min(wb_r, std::min(wb_g, wb_b));
+        const float gr = wb_r / wb_min, gg = wb_g / wb_min, gb = wb_b / wb_min;
+        constexpr double kTwoPi = 6.28318530717958647692;
+
+        // 12a. 45-deg diagonal 3px-period neutral weave (strong Bayer aliasing)
+        std::vector<float> weave(W * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                int p = ((y & 1) << 1) | (x & 1);
+                float lvl = 0.25f + 0.18f * static_cast<float>(std::sin(kTwoPi * (x + y) / 3.0));
+                weave[y * W + x] = (p == 2) ? (lvl * asn[0]) : ((p == 1) ? (lvl * asn[2]) : (lvl * asn[1]));
+            }
+        }
+        std::vector<float> out_nofcs(W * H * 3, 0.0f);
+        std::vector<float> out_fcs(W * H * 3, 0.0f);
+        sm8650::rcd_demosaic_wb_band(weave.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, out_nofcs.data(), 0.0f, 0.08f);
+        sm8650::rcd_demosaic_wb_band(weave.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, out_fcs.data(), 1.0f, 0.08f);
+
+        auto measure_weave = [&](const std::vector<float>& img, double& out_fc, double& out_yhf) {
+            double fc_sum = 0.0;
+            size_t fc_cnt = 0;
+            std::vector<double> lap;
+            lap.reserve((H - 24) * (W - 24));
+            auto luma = [&](int y, int x) {
+                const float* q = &img[(y * W + x) * 3];
+                return 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2];
+            };
+            for (int y = 12; y < H - 12; ++y) {
+                for (int x = 12; x < W - 12; ++x) {
+                    const float* q = &img[(y * W + x) * 3];
+                    fc_sum += std::fabs(q[0] - q[1]) + std::fabs(q[2] - q[1]);
+                    ++fc_cnt;
+                    double l = 4.0 * luma(y, x) - luma(y - 1, x) - luma(y + 1, x) - luma(y, x - 1) - luma(y, x + 1);
+                    lap.push_back(l);
+                }
+            }
+            out_fc = fc_sum / std::max<size_t>(1, fc_cnt);
+            double mean = 0.0;
+            for (double v : lap) mean += v;
+            mean /= std::max<size_t>(1, lap.size());
+            double var = 0.0;
+            for (double v : lap) var += (v - mean) * (v - mean);
+            out_yhf = std::sqrt(var / std::max<size_t>(1, lap.size()));
+        };
+        double fc0 = 0.0, yhf0 = 0.0, fc1 = 0.0, yhf1 = 0.0;
+        measure_weave(out_nofcs, fc0, yhf0);
+        measure_weave(out_fcs, fc1, yhf1);
+        double fc_drop = (fc0 > 1e-8) ? (1.0 - fc1 / fc0) : 0.0;
+        double yhf_ratio = (yhf0 > 1e-8) ? (yhf1 / yhf0) : 0.0;
+
+        // 12b. Saturated red-on-white edge preservation + 64-row strip seam parity
+        std::vector<float> rw(W * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                int p = ((y & 1) << 1) | (x & 1);
+                float r_c = (x < 64) ? 0.40f : 0.60f;
+                float g_c = (x < 64) ? 0.40f : 0.15f;
+                float b_c = (x < 64) ? 0.40f : 0.15f;
+                rw[y * W + x] = (p == 2) ? (r_c * asn[0]) : ((p == 1) ? (b_c * asn[2]) : (g_c * asn[1]));
+            }
+        }
+        std::vector<float> rw_nofcs(W * H * 3, 0.0f);
+        std::vector<float> rw_fcs(W * H * 3, 0.0f);
+        std::vector<float> rw_top(64 * W * 3, 0.0f);
+        std::vector<float> rw_bot(64 * W * 3, 0.0f);
+        sm8650::rcd_demosaic_wb_band(rw.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, rw_nofcs.data(), 0.0f, 0.08f);
+        sm8650::rcd_demosaic_wb_band(rw.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, rw_fcs.data(), 1.0f, 0.08f);
+        sm8650::rcd_demosaic_wb_band(rw.data(), W, H, 0, gr, gg, gb, 0, 64, 0, W, rw_top.data(), 1.0f, 0.08f);
+        sm8650::rcd_demosaic_wb_band(rw.data(), W, H, 0, gr, gg, gb, 64, 128, 0, W, rw_bot.data(), 1.0f, 0.08f);
+
+        double red0 = 0.0, red1 = 0.0;
+        size_t rcnt = 0;
+        for (int y = 16; y < H - 16; ++y) {
+            for (int x = 80; x < W - 16; ++x) {
+                const float* q0 = &rw_nofcs[(y * W + x) * 3];
+                const float* q1 = &rw_fcs[(y * W + x) * 3];
+                red0 += q0[0] - q0[1];
+                red1 += q1[0] - q1[1];
+                ++rcnt;
+            }
+        }
+        double red_keep = (red0 > 1e-8) ? (red1 / red0) : 0.0;
+
+        float max_seam_err = 0.0f;
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < W * 3; ++x) {
+                max_seam_err = std::max(max_seam_err, std::fabs(rw_top[y * W * 3 + x] - rw_fcs[y * W * 3 + x]));
+                max_seam_err = std::max(max_seam_err, std::fabs(rw_bot[y * W * 3 + x] - rw_fcs[(y + 64) * W * 3 + x]));
+            }
+        }
+
+        std::printf("[TEST 12] RCD+FCS: fc=%.4f->%.4f (-%.1f%%) y_hf=%.4f->%.4f (ratio=%.3f) red_keep=%.2f%% seam_err=%.2e\n",
+                    fc0, fc1, fc_drop * 100.0, yhf0, yhf1, yhf_ratio, red_keep * 100.0, max_seam_err);
+        if (fc_drop < 0.50 || yhf_ratio < 0.95 || yhf_ratio > 1.05 || red_keep < 0.98 || max_seam_err >= 1e-5f) {
+            std::fprintf(stderr, "[FAIL] TEST 12 RCD+FCS check failed\n");
+            return 34;
+        }
+    }
+
     std::printf("\n[ALL HOST CORE TESTS PASSED]\n");
     return 0;
 }
