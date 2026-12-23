@@ -130,13 +130,40 @@ def _fit_tukey_lambda_ppcc(inliers: np.ndarray) -> float:
     return float(np.clip(best_lam, -0.35, 0.50))
 
 
+def _resolve_actual_iso(meta: dict[str, Any]) -> int:
+    """Resolve actual sensor ISO from per-frame results (handles HAL clamping e.g. 12800 -> 6400)."""
+    frame_isos = [int(f["iso"]) for f in meta.get("frames", []) if f.get("iso") is not None]
+    raw_iso = int(round(float(np.mean(frame_isos)))) if frame_isos else int(meta["lockedIso"])
+    std_steps = (100, 200, 400, 800, 1600, 3200, 6400, 12800)
+    for step in std_steps:
+        if abs(raw_iso - step) <= 0.02 * step:
+            return step
+    return raw_iso
+
+
+def _central_autocorr_xy(dc: np.ndarray) -> tuple[float, float]:
+    """Compute spatial lag-1 autocorrelation (rho_x1, rho_y1) on a central patch."""
+    h, w = dc.shape
+    y0, y1 = h // 4, 3 * h // 4
+    x0, x1 = w // 4, 3 * w // 4
+    patch = dc[y0:y1, x0:x1].astype(np.float64, copy=False)
+    patch = patch - float(patch.mean())
+    var0 = float(np.var(patch))
+    if var0 < 1e-12:
+        return 0.0, 0.0
+    rho_x = float(np.mean(patch[:, :-1] * patch[:, 1:]) / var0)
+    rho_y = float(np.mean(patch[:-1, :] * patch[1:, :]) / var0)
+    return rho_x, rho_y
+
+
 def analyze_dark_burst(burst_dir: Path) -> dict[str, Any]:
     """Extract black level, FPN, row noise sigma_row, read noise sigma_r, and Tukey-Lambda."""
     dngs = sorted(burst_dir.glob("frame_*.dng"))
     if len(dngs) < 2:
         raise ValueError(f"Need >=2 dark frames in {burst_dir}")
     meta = json.loads((burst_dir / "burst_meta.json").read_text(encoding="utf-8"))
-    iso = int(meta["lockedIso"])
+    iso = _resolve_actual_iso(meta)
+    req_iso = int(meta.get("lockedIso", iso))
 
     frames_4ch = []
     bl_nom = 64.0
@@ -192,6 +219,7 @@ def analyze_dark_burst(burst_dir: Path) -> dict[str, Any]:
     scale = max(1.0, wl_nom - bl_nom)
     return {
         "iso": iso,
+        "requested_iso": req_iso,
         "cfa": cfa,
         "n_frames": n,
         "black_level_dn": bl_meas,
@@ -207,18 +235,48 @@ def analyze_dark_burst(burst_dir: Path) -> dict[str, Any]:
     }
 
 
+def _fit_channel_theil_sen(mu_arr: np.ndarray, var_arr: np.ndarray, n_bins: int = 30) -> tuple[float, float, int]:
+    """Quantile-binned robust Theil-Sen slope/intercept for a single CFA channel."""
+    edges = np.unique(np.quantile(mu_arr, np.linspace(0.0, 1.0, n_bins + 1)))
+    bin_mu = []
+    bin_var = []
+    for b_idx in range(len(edges) - 1):
+        lo, hi = edges[b_idx], edges[b_idx + 1]
+        if b_idx == len(edges) - 2:
+            mask = (mu_arr >= lo) & (mu_arr <= hi)
+        else:
+            mask = (mu_arr >= lo) & (mu_arr < hi)
+        if int(mask.sum()) >= 5:
+            bin_mu.append(float(np.median(mu_arr[mask])))
+            bin_var.append(float(np.median(var_arr[mask])))
+    if len(bin_mu) >= 2:
+        res = stats.theilslopes(np.array(bin_var), np.array(bin_mu))
+    else:
+        res = stats.theilslopes(var_arr[:2000], mu_arr[:2000])
+    return max(1e-4, float(res.slope)), float(res.intercept), int(len(bin_mu))
+
+
 def analyze_ptc_burst(burst_dir: Path, bl_override: list[float] | None = None) -> dict[str, Any]:
-    """Fit system gain K [DN/e-] from flat-field pairwise difference blocks."""
+    """Fit per-channel system gain K [DN/e-] (pixel & 4x4 low-freq PSD) from flat-field pairs."""
     dngs = sorted(burst_dir.glob("frame_*.dng"))
     if len(dngs) < 2:
         raise ValueError(f"Need >=2 PTC frames in {burst_dir}")
     meta = json.loads((burst_dir / "burst_meta.json").read_text(encoding="utf-8"))
-    iso = int(meta["lockedIso"])
+    iso = _resolve_actual_iso(meta)
+    req_iso = int(meta.get("lockedIso", iso))
 
     np_tag = _read_dng_noise_profile(dngs[0])
     blk = 32
-    mus = []
-    vars_ = []
+    sub_blk = 4
+    n_sub = blk // sub_blk
+    sub_area = float(sub_blk * sub_blk)
+
+    mus_ch: list[list[float]] = [[], [], [], []]
+    vpx_ch: list[list[float]] = [[], [], [], []]
+    vlf_ch: list[list[float]] = [[], [], [], []]
+    rho_x_acc: list[list[float]] = [[], [], [], []]
+    rho_y_acc: list[list[float]] = [[], [], [], []]
+
     wl = 1023.0
     bl_use = bl_override if bl_override is not None else [64.0] * 4
     n_pairs = 0
@@ -234,6 +292,9 @@ def analyze_ptc_burst(burst_dir: Path, bl_override: list[float] | None = None) -
         for c in range(4):
             c0 = f0[..., c] - bl_use[c]
             c1 = f1[..., c] - bl_use[c]
+            rx, ry = _central_autocorr_xy((c0 - c1) / np.sqrt(2.0))
+            rho_x_acc[c].append(rx)
+            rho_y_acc[c].append(ry)
             for y in range(0, h2 - blk + 1, blk):
                 for x in range(0, w2 - blk + 1, blk):
                     b0 = c0[y : y + blk, x : x + blk]
@@ -243,52 +304,86 @@ def analyze_ptc_burst(burst_dir: Path, bl_override: list[float] | None = None) -
                     mu = 0.5 * (m0 + m1)
                     # Pairwise diff eliminates vignetting/LSC and FPN; guard against flicker/motion
                     if 20.0 < mu < 0.85 * (wl - bl_use[c]) and abs(m0 - m1) < (0.03 * mu + 4.0):
-                        v = float(0.5 * np.var(b0 - b1))
-                        mus.append(mu)
-                        vars_.append(v)
+                        diff = b0 - b1
+                        mus_ch[c].append(mu)
+                        vpx_ch[c].append(float(0.5 * np.var(diff)))
+                        sub = diff.reshape(n_sub, sub_blk, n_sub, sub_blk).mean(axis=(1, 3))
+                        vlf_ch[c].append(float(0.5 * np.var(sub, ddof=1) * sub_area))
 
-    if len(mus) < 10:
-        raise RuntimeError(f"Too few valid unsaturated flat-field blocks in {burst_dir} ({len(mus)})")
+    k_px_ch: list[float] = []
+    k_lf_ch: list[float] = []
+    int_px_ch: list[float] = []
+    int_lf_ch: list[float] = []
+    rho_x1_ch: list[float] = []
+    rho_y1_ch: list[float] = []
+    total_blocks = 0
+    total_bins = 0
+    mu_min_all = float("inf")
+    mu_max_all = float("-inf")
+    mu_samp_all: list[float] = []
+    vpx_samp_all: list[float] = []
+    vlf_samp_all: list[float] = []
+    ch_samp_all: list[int] = []
 
-    mu_arr = np.array(mus, dtype=np.float64)
-    var_arr = np.array(vars_, dtype=np.float64)
-    # Quantile-bin into 40 signal bins, then robust Theil-Sen regression on bin medians
-    edges = np.unique(np.quantile(mu_arr, np.linspace(0.0, 1.0, 41)))
-    bin_mu = []
-    bin_var = []
-    for b_idx in range(len(edges) - 1):
-        lo, hi = edges[b_idx], edges[b_idx + 1]
-        if b_idx == len(edges) - 2:
-            mask = (mu_arr >= lo) & (mu_arr <= hi)
-        else:
-            mask = (mu_arr >= lo) & (mu_arr < hi)
-        if int(mask.sum()) >= 10:
-            bin_mu.append(float(np.median(mu_arr[mask])))
-            bin_var.append(float(np.median(var_arr[mask])))
+    for c in range(4):
+        if len(mus_ch[c]) < 10:
+            raise RuntimeError(f"Too few valid unsaturated flat-field blocks in {burst_dir} ch={c} ({len(mus_ch[c])})")
+        mu_a = np.array(mus_ch[c], dtype=np.float64)
+        vpx_a = np.array(vpx_ch[c], dtype=np.float64)
+        vlf_a = np.array(vlf_ch[c], dtype=np.float64)
+        kp, ip, nb = _fit_channel_theil_sen(mu_a, vpx_a, n_bins=30)
+        kl, il, _ = _fit_channel_theil_sen(mu_a, vlf_a, n_bins=30)
+        k_px_ch.append(kp)
+        k_lf_ch.append(kl)
+        int_px_ch.append(ip)
+        int_lf_ch.append(il)
+        rho_x1_ch.append(float(np.mean(rho_x_acc[c])))
+        rho_y1_ch.append(float(np.mean(rho_y_acc[c])))
+        total_blocks += int(mu_a.size)
+        total_bins += nb
+        mu_min_all = min(mu_min_all, float(mu_a.min()))
+        mu_max_all = max(mu_max_all, float(mu_a.max()))
+        step = max(1, mu_a.size // 60)
+        mu_samp_all.extend(mu_a[::step].tolist())
+        vpx_samp_all.extend(vpx_a[::step].tolist())
+        vlf_samp_all.extend(vlf_a[::step].tolist())
+        ch_samp_all.extend([c] * len(mu_a[::step]))
 
-    if len(bin_mu) >= 2:
-        res = stats.theilslopes(np.array(bin_var), np.array(bin_mu))
-    else:
-        res = stats.theilslopes(var_arr[:2000], mu_arr[:2000])
-    k_dn = max(1e-4, float(res.slope))
-    intercept = float(res.intercept)
+    k_px_dn = float(np.mean(k_px_ch))
+    k_lf_dn = float(np.mean(k_lf_ch))
+    int_px_dn = float(np.mean(int_px_ch))
+    int_lf_dn = float(np.mean(int_lf_ch))
+    rho_mean = float(np.mean(rho_x1_ch + rho_y1_ch))
     scale = max(1.0, wl - float(np.mean(bl_use)))
     dng_k_dn = float(np_tag[0] * scale) if len(np_tag) >= 1 and np_tag[0] > 0 else None
     return {
         "iso": iso,
-        "k_dn": k_dn,
-        "k_norm": k_dn / scale,
+        "requested_iso": req_iso,
+        "k_px_dn": k_px_dn,
+        "k_lf_dn": k_lf_dn,
+        "k_px_per_ch": k_px_ch,
+        "k_lf_per_ch": k_lf_ch,
+        "int_px_per_ch": int_px_ch,
+        "int_lf_per_ch": int_lf_ch,
+        "rho_x1_per_ch": rho_x1_ch,
+        "rho_y1_per_ch": rho_y1_ch,
+        "rho_mean": rho_mean,
+        "k_dn": k_px_dn,
+        "k_norm": k_px_dn / scale,
         "dng_k_dn": dng_k_dn,
-        "intercept_dn2": intercept,
-        "mu_min": float(mu_arr.min()),
-        "mu_max": float(mu_arr.max()),
-        "n_blocks": int(len(mus)),
+        "intercept_dn2": int_px_dn,
+        "intercept_lf_dn2": int_lf_dn,
+        "mu_min": mu_min_all,
+        "mu_max": mu_max_all,
+        "n_blocks": int(total_blocks),
         "n_pairs": int(n_pairs),
-        "n_bins": int(len(bin_mu)),
+        "n_bins": int(total_bins),
         "folder": burst_dir.name,
         "folders": [burst_dir.name],
-        "mu_sample": mu_arr[:: max(1, len(mu_arr) // 200)].tolist(),
-        "var_sample": var_arr[:: max(1, len(var_arr) // 200)].tolist(),
+        "mu_sample": mu_samp_all,
+        "var_sample": vpx_samp_all,
+        "var_lf_sample": vlf_samp_all,
+        "ch_sample": ch_samp_all,
     }
 
 
@@ -298,26 +393,41 @@ def fit_eld_profile(
     zoom_label: str,
     out_json: Path,
     out_plot: Path,
+    ptc_mode: str = "auto",
+    exclude_ptc_isos: list[int] | None = None,
     dark_folders_used: list[str] | None = None,
     ptc_folders_used: list[str] | None = None,
 ) -> dict[str, Any]:
     dark_sorted = sorted(dark_results, key=lambda d: d["iso"])
     ptc_sorted = sorted(ptc_results, key=lambda d: d["iso"])
-
-    ptc_isos = np.array([d["iso"] for d in ptc_sorted], dtype=np.float64)
-    ptc_k = np.array([d["k_dn"] for d in ptc_sorted], dtype=np.float64)
+    excl_set = set(exclude_ptc_isos or [])
     scale_dn = float(dark_sorted[0]["scale_dn"])
 
-    # Fit K(ISO) = k1 * ISO + k0 (linear in analog gain)
-    if len(ptc_isos) >= 2:
-        k_slope, k_int = np.polyfit(ptc_isos, ptc_k, 1)
-        k_pred_ptc = k_slope * ptc_isos + k_int
-        ss_res = float(np.sum((ptc_k - k_pred_ptc) ** 2))
-        ss_tot = float(np.sum((ptc_k - ptc_k.mean()) ** 2))
-        k_r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 1e-12 else 1.0
+    rho_mean_global = float(np.mean([p["rho_mean"] for p in ptc_sorted]))
+    if ptc_mode == "auto":
+        ptc_mode_used = "lowfreq" if rho_mean_global > 0.08 else "pixel"
     else:
-        k_slope, k_int = float(ptc_k[0] / ptc_isos[0]), 0.0
-        k_r2 = 1.0
+        ptc_mode_used = ptc_mode
+
+    for p in ptc_sorted:
+        k_active = float(p["k_lf_dn"] if ptc_mode_used == "lowfreq" else p["k_px_dn"])
+        p["k_dn"] = k_active
+        p["k_norm"] = k_active / scale_dn
+        p["excluded_from_fit"] = int(p["iso"]) in excl_set
+
+    ptc_fit = [p for p in ptc_sorted if not p["excluded_from_fit"]]
+    if len(ptc_fit) < 2:
+        raise ValueError(f"Need >=2 non-excluded PTC ISOs for K(ISO) fit (got {len(ptc_fit)})")
+
+    ptc_isos = np.array([d["iso"] for d in ptc_fit], dtype=np.float64)
+    ptc_k = np.array([d["k_dn"] for d in ptc_fit], dtype=np.float64)
+
+    # Fit K(ISO) = k1 * ISO + k0 (linear in analog gain)
+    k_slope, k_int = np.polyfit(ptc_isos, ptc_k, 1)
+    k_pred_ptc = k_slope * ptc_isos + k_int
+    ss_res = float(np.sum((ptc_k - k_pred_ptc) ** 2))
+    ss_tot = float(np.sum((ptc_k - ptc_k.mean()) ** 2))
+    k_r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 1e-12 else 1.0
 
     def pred_k(iso: float) -> float:
         return max(1e-4, float(k_slope * iso + k_int))
@@ -352,6 +462,7 @@ def fit_eld_profile(
     hi_lams = [float(d["tukey_lambda"]) for d in dark_sorted if float(d["sigma_read_dn"]) >= 0.9]
     lam_med = float(np.median(hi_lams)) if hi_lams else float(np.median([d["tukey_lambda"] for d in dark_sorted]))
 
+    drop_plot_keys = ("mu_sample", "var_sample", "var_lf_sample", "ch_sample", "folders")
     profile = {
         "sensor": "Samsung HP3 (Meizu 21 Cam 0)",
         "zoom_mode": zoom_label,
@@ -359,6 +470,9 @@ def fit_eld_profile(
         "white_level_dn": float(dark_sorted[0]["white_level_dn"]),
         "black_level_dn_mean": float(np.mean([np.mean(d["black_level_dn"]) for d in dark_sorted])),
         "scale_dn": scale_dn,
+        "ptc_mode_used": ptc_mode_used,
+        "spatial_autocorr_mean": rho_mean_global,
+        "ptc_excluded_isos": sorted(excl_set),
         "k_linear_dn": {"slope": float(k_slope), "intercept": float(k_int), "r2": k_r2},
         "sigma_read_quad_dn": {"sigma_pre_e": sigma_pre_e, "sigma_post_dn": sigma_post_dn},
         "sigma_read_log_k_dn": {"a": float(sr_a), "b": float(sr_b)},
@@ -368,36 +482,55 @@ def fit_eld_profile(
         "ptc_folders_used": ptc_folders_used if ptc_folders_used is not None else [f for p in ptc_sorted for f in p.get("folders", [p["folder"]])],
         "dark_measurements": dark_sorted,
         "ptc_measurements": [
-            {k: v for k, v in p.items() if k not in ("mu_sample", "var_sample", "folders")} for p in ptc_sorted
+            {k: v for k, v in p.items() if k not in drop_plot_keys} for p in ptc_sorted
         ],
     }
 
     out_json.parent.mkdir(parents=True, exist_ok=True)
-    out_json.write_text(json.dumps(profile, indent=2), encoding="utf-8")
+    with out_json.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(profile, indent=2) + "\n")
 
     # Diagnostic figure
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4.4))
+    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.6))
     ax = axes[0]
+    y_key = "var_lf_sample" if ptc_mode_used == "lowfreq" else "var_sample"
+    y_label = "4x4 Low-Freq PSD Var (DN^2)" if ptc_mode_used == "lowfreq" else "Temporal Pixel Var (DN^2)"
     for p in ptc_sorted:
-        ax.scatter(p["mu_sample"], p["var_sample"], s=8, alpha=0.5, label=f"ISO {p['iso']} (K={p['k_dn']:.3f})")
-    ax.set_title(f"PTC Flat-Field ({zoom_label})")
+        xs = np.array(p["mu_sample"], dtype=np.float64)
+        ys = np.array(p[y_key], dtype=np.float64)
+        chs = np.array(p["ch_sample"], dtype=np.int32)
+        rb_mask = (chs == 0) | (chs == 3)
+        tag = f"ISO {p['iso']} (K={p['k_dn']:.3f}{'*' if p['excluded_from_fit'] else ''})"
+        sc_pt = ax.scatter(xs[rb_mask], ys[rb_mask], s=9, alpha=0.55, marker="o", label=f"{tag} R/B")
+        ax.scatter(xs[~rb_mask], ys[~rb_mask], s=9, alpha=0.45, marker="^", color=sc_pt.get_facecolor()[0])
+    ax.set_title(f"PTC Flat-Field ({zoom_label}, mode={ptc_mode_used}, o=R/B ^=G)")
     ax.set_xlabel("Signal mu (DN)")
-    ax.set_ylabel("Temporal Var (DN^2)")
-    ax.legend(fontsize=7)
+    ax.set_ylabel(y_label)
+    ax.legend(fontsize=6.5)
     ax.grid(alpha=0.3)
 
     ax = axes[1]
-    ax.plot(ptc_isos, ptc_k, "o-", label="Measured K (PTC)")
-    iso_grid = np.linspace(ptc_isos.min(), ptc_isos.max(), 100)
-    ax.plot(iso_grid, k_slope * iso_grid + k_int, "--", label=f"Fit (R^2={k_r2:.4f}): {k_slope:.2e}*ISO+{k_int:.3f}")
+    ax.plot(ptc_isos, ptc_k, "o-", label=f"Active K ({ptc_mode_used})")
+    iso_min_plot = min(p["iso"] for p in ptc_sorted)
+    iso_max_plot = max(p["iso"] for p in ptc_sorted)
+    iso_grid = np.linspace(iso_min_plot, iso_max_plot, 100)
+    ax.plot(iso_grid, k_slope * iso_grid + k_int, "--", label=f"Fit (R^2={k_r2:.5f}): {k_slope:.2e}*ISO+{k_int:+.3f}")
+    excl_pts = [(p["iso"], p["k_dn"]) for p in ptc_sorted if p["excluded_from_fit"]]
+    if excl_pts:
+        ex, ey = zip(*excl_pts)
+        ax.plot(ex, ey, "o", markersize=9, markerfacecolor="none", markeredgewidth=2, color="tab:orange", label="Excluded ISO")
+    if ptc_mode_used == "lowfreq":
+        all_isos = [p["iso"] for p in ptc_sorted]
+        all_kpx = [p["k_px_dn"] for p in ptc_sorted]
+        ax.plot(all_isos, all_kpx, "s:", color="gray", alpha=0.8, label="Ref K_px (pixel)")
     dng_pts = [(p["iso"], p["dng_k_dn"]) for p in ptc_sorted if p.get("dng_k_dn") is not None]
     if dng_pts:
         dx, dy = zip(*dng_pts)
         ax.plot(dx, dy, "x", markersize=8, markeredgewidth=2, color="tab:red", label="DNG NoiseProfile K")
-    ax.set_title("System Gain K(ISO)")
+    ax.set_title(f"System Gain K(ISO) [rho={rho_mean_global:.3f}]")
     ax.set_xlabel("ISO")
     ax.set_ylabel("K (DN / e-)")
-    ax.legend(fontsize=7.5)
+    ax.legend(fontsize=7)
     ax.grid(alpha=0.3)
 
     ax = axes[2]
@@ -430,7 +563,9 @@ def fit_eld_profile(
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--raw-dir", type=Path, default=Path("local_data/raw_datasets"))
-    parser.add_argument("--zoom", type=str, default="1.0", help="Zoom label e.g. 1.0 or 2.1")
+    parser.add_argument("--zoom", type=str, default="1.0", help="Zoom label e.g. 1.0 or 2.0")
+    parser.add_argument("--ptc-mode", choices=("auto", "pixel", "lowfreq"), default="auto", help="PTC gain estimator mode")
+    parser.add_argument("--exclude-ptc-iso", action="append", type=int, default=[], help="Exclude ISO from linear K(ISO) fit")
     parser.add_argument("--exclude-pattern", action="append", default=[], help="Substring to exclude matching burst folders")
     parser.add_argument("--out-json", type=Path, default=None)
     parser.add_argument("--out-plot", type=Path, default=None)
@@ -491,20 +626,42 @@ def main() -> int:
         else:
             # Weighted average by block count for robustness
             total_blk = sum(x["n_blocks"] for x in items)
-            k_w = sum(x["k_dn"] * x["n_blocks"] for x in items) / total_blk
-            int_w = sum(x["intercept_dn2"] * x["n_blocks"] for x in items) / total_blk
+            k_px_w = sum(x["k_px_dn"] * x["n_blocks"] for x in items) / total_blk
+            k_lf_w = sum(x["k_lf_dn"] * x["n_blocks"] for x in items) / total_blk
+            int_px_w = sum(x["intercept_dn2"] * x["n_blocks"] for x in items) / total_blk
+            int_lf_w = sum(x["intercept_lf_dn2"] * x["n_blocks"] for x in items) / total_blk
+            k_px_ch_w = [sum(x["k_px_per_ch"][c] * x["n_blocks"] for x in items) / total_blk for c in range(4)]
+            k_lf_ch_w = [sum(x["k_lf_per_ch"][c] * x["n_blocks"] for x in items) / total_blk for c in range(4)]
+            int_px_ch_w = [sum(x["int_px_per_ch"][c] * x["n_blocks"] for x in items) / total_blk for c in range(4)]
+            int_lf_ch_w = [sum(x["int_lf_per_ch"][c] * x["n_blocks"] for x in items) / total_blk for c in range(4)]
+            rho_x1_ch_w = [float(np.mean([x["rho_x1_per_ch"][c] for x in items])) for c in range(4)]
+            rho_y1_ch_w = [float(np.mean([x["rho_y1_per_ch"][c] for x in items])) for c in range(4)]
+            rho_mean_w = float(np.mean(rho_x1_ch_w + rho_y1_ch_w))
             dng_vals = [x["dng_k_dn"] for x in items if x.get("dng_k_dn") is not None]
             dng_k_avg = float(np.mean(dng_vals)) if dng_vals else None
             scale_dn = float(dark_results[0]["scale_dn"])
             mu_all = [v for x in items for v in x["mu_sample"]]
-            var_all = [v for x in items for v in x["var_sample"]]
-            step = max(1, len(mu_all) // 200)
+            vpx_all = [v for x in items for v in x["var_sample"]]
+            vlf_all = [v for x in items for v in x["var_lf_sample"]]
+            ch_all = [v for x in items for v in x["ch_sample"]]
+            step = max(1, len(mu_all) // 240)
             ptc_results.append({
                 "iso": iso,
-                "k_dn": float(k_w),
-                "k_norm": float(k_w / scale_dn),
+                "requested_iso": int(items[0].get("requested_iso", iso)),
+                "k_px_dn": float(k_px_w),
+                "k_lf_dn": float(k_lf_w),
+                "k_px_per_ch": k_px_ch_w,
+                "k_lf_per_ch": k_lf_ch_w,
+                "int_px_per_ch": int_px_ch_w,
+                "int_lf_per_ch": int_lf_ch_w,
+                "rho_x1_per_ch": rho_x1_ch_w,
+                "rho_y1_per_ch": rho_y1_ch_w,
+                "rho_mean": rho_mean_w,
+                "k_dn": float(k_px_w),
+                "k_norm": float(k_px_w / scale_dn),
                 "dng_k_dn": dng_k_avg,
-                "intercept_dn2": float(int_w),
+                "intercept_dn2": float(int_px_w),
+                "intercept_lf_dn2": float(int_lf_w),
                 "mu_min": min(x["mu_min"] for x in items),
                 "mu_max": max(x["mu_max"] for x in items),
                 "n_blocks": int(total_blk),
@@ -512,9 +669,12 @@ def main() -> int:
                 "folder": f"{len(items)} sweeps pooled",
                 "folders": [f for x in items for f in x.get("folders", [x["folder"]])],
                 "mu_sample": mu_all[::step],
-                "var_sample": var_all[::step],
+                "var_sample": vpx_all[::step],
+                "var_lf_sample": vlf_all[::step],
+                "ch_sample": ch_all[::step],
             })
-            print(f"  [PTC ISO {iso}] pooled {len(items)} sweeps ({total_blk} blocks) -> K={k_w:.4f} DN/e- (DNG={dng_k_avg:.4f})" if dng_k_avg else f"  [PTC ISO {iso}] pooled {len(items)} sweeps ({total_blk} blocks) -> K={k_w:.4f} DN/e-")
+            dng_msg = f" (DNG={dng_k_avg:.4f})" if dng_k_avg else ""
+            print(f"  [PTC ISO {iso}] pooled {len(items)} sweeps ({total_blk} blocks) -> K_px={k_px_w:.4f} K_lf={k_lf_w:.4f} rho={rho_mean_w:.3f}{dng_msg}")
 
     if not ptc_results:
         print("[ERROR] No valid unsaturated PTC bursts found!")
@@ -526,12 +686,15 @@ def main() -> int:
         f"{args.zoom}x",
         out_json,
         out_plot,
+        ptc_mode=args.ptc_mode,
+        exclude_ptc_isos=args.exclude_ptc_iso,
         dark_folders_used=[d["folder"] for d in dark_results],
         ptc_folders_used=ptc_folders_used,
     )
     print(f"[OK] Saved ELD profile: {out_json}")
     print(f"[OK] Saved diagnostic plot: {out_plot}")
-    print(f"     K(ISO) = {profile['k_linear_dn']['slope']:.3e} * ISO + {profile['k_linear_dn']['intercept']:.4f} DN/e- (R^2={profile['k_linear_dn']['r2']:.5f})")
+    print(f"     ptc_mode_used = {profile['ptc_mode_used']} (rho_mean={profile['spatial_autocorr_mean']:.3f}, excluded={profile['ptc_excluded_isos']})")
+    print(f"     K(ISO) = {profile['k_linear_dn']['slope']:.3e} * ISO + {profile['k_linear_dn']['intercept']:+.4f} DN/e- (R^2={profile['k_linear_dn']['r2']:.5f})")
     print(f"     sigma_read_quad: pre={profile['sigma_read_quad_dn']['sigma_pre_e']:.3f} e-, post={profile['sigma_read_quad_dn']['sigma_post_dn']:.3f} DN")
     print(f"     tukey_lambda = {profile['tukey_lambda_median']:.3f}")
     return 0

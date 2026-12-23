@@ -74,6 +74,8 @@ std::string read_proc_attr_current() {
 struct RawPipeHandle {
     std::mutex exec_mutex;
     sm8650::HP3NoiseProfile profile;
+    sm8650::HP3NoiseProfile profile_isz;
+    bool has_profile_isz = false;
     sm8650::HdrPlusMerger merger;
     sm8650::QnnHtpRunner npu;
     std::string opencl_device = "DISABLED";
@@ -107,6 +109,21 @@ RawPipeHandle* raw_pipe_create(const RawPipeInitConfig* cfg, char* err_buf, int 
     if (cfg->noise_profile_path && cfg->noise_profile_path[0] != '\0') {
         if (!sm8650::load_hp3_profile_json(cfg->noise_profile_path, h->profile, &err)) {
             OPENISP_LOGW("Failed loading noise profile (%s); using built-in HP3 defaults", err.c_str());
+            err.clear();
+        }
+    }
+
+    if (cfg->noise_profile_isz_path && cfg->noise_profile_isz_path[0] != '\0') {
+        if (sm8650::load_hp3_profile_json(cfg->noise_profile_isz_path, h->profile_isz, &err)) {
+            h->has_profile_isz = true;
+            OPENISP_LOGI("Loaded 2.0x ISZ noise profile: %s (k_slope=%.3e k_int=%.4f pre=%.3f post=%.3f)",
+                         cfg->noise_profile_isz_path,
+                         h->profile_isz.k_slope,
+                         h->profile_isz.k_int,
+                         h->profile_isz.sigma_pre_e,
+                         h->profile_isz.sigma_post_dn);
+        } else {
+            OPENISP_LOGW("Failed loading 2.0x ISZ noise profile (%s); falling back to 1.0x", err.c_str());
             err.clear();
         }
     }
@@ -222,6 +239,23 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     const int img_h = frames[0].height;
     const std::string cfa = cfa_id_to_str(cfg->cfa_id);
 
+    const double iso = std::max(50.0, static_cast<double>(cfg->iso));
+    const bool use_isz = handle->has_profile_isz && (cfg->zoom_ratio >= 1.99f);
+    const char* profile_tag = use_isz ? "2.0x_isz" : "1.0x";
+    const sm8650::HP3NoiseProfile& src_prof = use_isz ? handle->profile_isz : handle->profile;
+
+    float s1_np_a = 0.0f;
+    float s1_np_b = 0.0f;
+    float a_cal = 0.0f;
+    float b_cal = 0.0f;
+    if (use_isz) {
+        double k_s = 0.0, sr_s = 0.0;
+        sm8650::hp3_get_params_dn(handle->profile_isz, iso, k_s, sr_s);
+        const double inv_scale = 1.0 / std::max(1.0, handle->profile_isz.scale_dn);
+        a_cal = static_cast<float>(k_s * inv_scale);
+        b_cal = static_cast<float>((sr_s * inv_scale) * (sr_s * inv_scale));
+    }
+
     // Stage 1: HDR+ multi-frame merge directly from uint16 RAW_SENSOR memory
     std::vector<sm8650::RawU16FrameDesc> descs(static_cast<size_t>(num_frames));
     for (int i = 0; i < num_frames; ++i) {
@@ -232,8 +266,16 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         std::memcpy(descs[i].black_level, frames[i].black_level, sizeof(descs[i].black_level));
         descs[i].white_level = frames[i].white_level;
         std::memcpy(descs[i].noise_profile, frames[i].noise_profile, sizeof(descs[i].noise_profile));
+        if (use_isz) {
+            for (int c = 0; c < 3; ++c) {
+                descs[i].noise_profile[c * 2] = std::max(descs[i].noise_profile[c * 2], a_cal);
+                descs[i].noise_profile[c * 2 + 1] = std::max(descs[i].noise_profile[c * 2 + 1], b_cal);
+            }
+        }
         descs[i].cfa_id = cfg->cfa_id & 3;
     }
+    s1_np_a = (descs[0].noise_profile[0] + descs[0].noise_profile[2] + descs[0].noise_profile[4]) / 3.0f;
+    s1_np_b = (descs[0].noise_profile[1] + descs[0].noise_profile[3] + descs[0].noise_profile[5]) / 3.0f;
 
     sm8650::HdrPlusConfig hcfg;
     sm8650::MergeTimings mt;
@@ -261,8 +303,8 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     }
 
     // Stage 2: 2-slot double-buffered ION HTP v75 overlap-tile denoise + adaptive residual blend
-    const double iso = std::max(50.0, static_cast<double>(cfg->iso));
-    const sm8650::KSigmaAffine ks = sm8650::compute_ksigma_affine(handle->profile, iso, std::max(1.0, static_cast<double>(n_eff)));
+    const sm8650::KSigmaAffine ks = sm8650::compute_ksigma_affine(
+        src_prof, handle->profile, iso, std::max(1.0, static_cast<double>(n_eff)));
 
     auto t_s2_0 = Clock::now();
     const sm8650::TileGrid grid = sm8650::build_bayer_tile_grid(img_h, img_w, 512, 32);
@@ -503,9 +545,9 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                          : ((ccm_mode_used == 2) ? "DNG_CM1_CM2_BRADFORD"
                          : ((ccm_mode_used == 0) ? "IDENTITY" : "N/A"));
     (void)ccm_name;
-    OPENISP_LOGI("BURST_DONE %dx%d(%df) n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
+    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s zoom=%.2f s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
                  "alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
-                 img_w, img_h, num_frames, n_eff, ccm_name,
+                 img_w, img_h, num_frames, profile_tag, cfg->zoom_ratio, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b, n_eff, ccm_name,
                  p3_mat_log[0], p3_mat_log[1], p3_mat_log[2],
                  p3_mat_log[0], p3_mat_log[4], p3_mat_log[8],
                  mt.alloc_ms, mt.upload_ms, mt.align_ms, mt.wiener_ms, mt.download_ms,

@@ -75,12 +75,14 @@ public final class CaptureQueue {
             try {
                 File modelFile = AssetExtractor.extractModelAsset(appCtx, AssetExtractor.MODEL_NAME);
                 File profFile = AssetExtractor.extractModelAsset(appCtx, AssetExtractor.NOISE_PROFILE_NAME);
+                File profIszFile = AssetExtractor.extractModelAsset(appCtx, AssetExtractor.NOISE_PROFILE_ISZ_NAME);
                 String nativeLibDir = appCtx.getApplicationInfo().nativeLibraryDir;
                 Log.i(TAG, "Initializing persistent engine: nativeLibDir=" + nativeLibDir);
                 handle = RawPipeNative.nativeCreate(
                         nativeLibDir,
                         modelFile.getAbsolutePath(),
                         profFile.getAbsolutePath(),
+                        profIszFile.getAbsolutePath(),
                         true,
                         true);
                 String report = RawPipeNative.nativeSelfTest(handle);
@@ -156,6 +158,7 @@ public final class CaptureQueue {
                     job.noiseProfiles,
                     job.cfaId,
                     job.iso,
+                    job.zoomRatio,
                     job.asShotNeutral,
                     job.colorMatrix1,
                     job.colorMatrix2,

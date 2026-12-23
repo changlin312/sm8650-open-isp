@@ -37,6 +37,7 @@ import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 
@@ -172,11 +173,33 @@ public final class Camera2Controller {
     private final Map<Long, Image> pendingImages = new ConcurrentHashMap<>();
     private final Map<Long, TotalCaptureResult> pendingResults = new ConcurrentHashMap<>();
 
+    private final View.OnLayoutChangeListener parentLayoutListener =
+            (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+                if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
+                    applySurfaceViewLayout();
+                }
+            };
+
+    private View attachedParent = null;
+
     public Camera2Controller(Context context, SurfaceView surfaceView, Listener listener) {
         this.cameraManager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
         this.surfaceView = surfaceView;
         this.listener = listener;
         this.surfaceView.getHolder().addCallback(surfaceCallback);
+        attachParentLayoutListener();
+    }
+
+    private void attachParentLayoutListener() {
+        ViewGroup parent = (ViewGroup) surfaceView.getParent();
+        if (parent == attachedParent) return;
+        if (attachedParent != null) {
+            attachedParent.removeOnLayoutChangeListener(parentLayoutListener);
+        }
+        attachedParent = parent;
+        if (attachedParent != null) {
+            attachedParent.addOnLayoutChangeListener(parentLayoutListener);
+        }
     }
 
     public void setZoom(float zoom) {
@@ -327,6 +350,7 @@ public final class Camera2Controller {
             }
             rawSize = pickLargest(rawSizes);
             previewSize = pickBestPreview(map.getOutputSizes(SurfaceHolder.class), 1440, 1080);
+            applySurfaceViewLayout();
 
             if (rawReader != null) {
                 try { rawReader.close(); } catch (Exception ignored) {}
@@ -483,6 +507,7 @@ public final class Camera2Controller {
 
     private void applySurfaceViewLayout() {
         surfaceView.post(() -> {
+            attachParentLayoutListener();
             ViewGroup parent = (ViewGroup) surfaceView.getParent();
             if (parent == null || previewSize == null) return;
             int pw = parent.getWidth();
@@ -495,19 +520,22 @@ public final class Camera2Controller {
             float targetAspect = (sensorOrientationDeg == 90 || sensorOrientationDeg == 270)
                     ? ((float) previewSize.getHeight() / (float) previewSize.getWidth())
                     : ((float) previewSize.getWidth() / (float) previewSize.getHeight());
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    Gravity.CENTER);
+            int targetW;
+            int targetH;
             float viewAspect = (float) pw / (float) ph;
             if (viewAspect > targetAspect) {
-                lp.height = ph;
-                lp.width = Math.round(ph * targetAspect);
+                targetH = ph;
+                targetW = Math.round(ph * targetAspect);
             } else {
-                lp.width = pw;
-                lp.height = Math.round(pw / targetAspect);
+                targetW = pw;
+                targetH = Math.round(pw / targetAspect);
             }
-            surfaceView.setLayoutParams(lp);
+            ViewGroup.LayoutParams cur = surfaceView.getLayoutParams();
+            if (cur == null || cur.width != targetW || cur.height != targetH) {
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                        targetW, targetH, Gravity.CENTER);
+                surfaceView.setLayoutParams(lp);
+            }
         });
     }
 

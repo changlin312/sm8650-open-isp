@@ -38,6 +38,52 @@ int main(int argc, char** argv) {
     std::printf("[TEST 1b] KSigma float32 round-trip max_err=%.3e\n", max_rt);
     if (max_rt > 1e-5f) return 2;
 
+    // 1c. Test dual-table K-Sigma (src=2.0x ISZ, anchor=1.0x @ ISO 1600)
+    {
+        const sm8650::KSigmaAffine ks_same = sm8650::compute_ksigma_affine(prof, prof, 1497.0, 6.51);
+        if (std::fabs(ks_same.cvt_k - ks.cvt_k) > 1e-12 || std::fabs(ks_same.cvt_b - ks.cvt_b) > 1e-12) {
+            std::fprintf(stderr, "[FAIL] Dual-table same-profile mismatch vs single-profile overload\n");
+            return 25;
+        }
+        sm8650::HP3NoiseProfile prof_isz;
+        const std::string isz_path = repo_root + "/manifests/hp3_eld_noise_profile_2.0x.json";
+        if (!sm8650::load_hp3_profile_json(isz_path, prof_isz, &err)) {
+            std::fprintf(stderr, "[FAIL] load_hp3_profile_json(2.0x): %s\n", err.c_str());
+            return 26;
+        }
+        const sm8650::KSigmaAffine ks_1x_3200 = sm8650::compute_ksigma_affine(prof, prof, 3200.0, 6.5);
+        const sm8650::KSigmaAffine ks_isz_3200 = sm8650::compute_ksigma_affine(prof_isz, prof, 3200.0, 6.5);
+        const sm8650::KSigmaAffine ks_isz_6400 = sm8650::compute_ksigma_affine(prof_isz, prof, 6400.0, 6.5);
+        std::printf("[TEST 1c] Dual KSigma(ISO=3200, Neff=6.5): 1x_cvt_k=%.4f vs isz_cvt_k=%.4f isz_cvt_b=%.4f | "
+                    "ISO=6400 isz_cvt_k=%.4f isz_cvt_b=%.4f\n",
+                    ks_1x_3200.cvt_k, ks_isz_3200.cvt_k, ks_isz_3200.cvt_b,
+                    ks_isz_6400.cvt_k, ks_isz_6400.cvt_b);
+        if (ks_isz_3200.cvt_k >= 0.5 * ks_1x_3200.cvt_k) {
+            std::fprintf(stderr, "[FAIL] Dual-table KSigma did not scale down cvt_k by K_ISZ/K_1x\n");
+            return 27;
+        }
+        float max_rt_isz = 0.0f;
+        for (int i = 0; i <= 1000; ++i) {
+            float x = i / 1000.0f;
+            float k = x * ks_isz_3200.fwd_mul + ks_isz_3200.fwd_add;
+            float y = k * ks_isz_3200.inv_mul + ks_isz_3200.inv_add;
+            max_rt_isz = std::max(max_rt_isz, std::fabs(x - y));
+        }
+        if (max_rt_isz > 1e-5f) {
+            std::fprintf(stderr, "[FAIL] Dual-table KSigma round-trip max_err=%.3e\n", max_rt_isz);
+            return 28;
+        }
+        const float xk0_3200 = ks_isz_3200.fwd_add;
+        const float xk1_3200 = ks_isz_3200.fwd_mul + ks_isz_3200.fwd_add;
+        const float xk0_6400 = ks_isz_6400.fwd_add;
+        const float xk1_6400 = ks_isz_6400.fwd_mul + ks_isz_6400.fwd_add;
+        if (xk0_3200 < -0.90f || xk1_3200 > 3790.0f || xk0_6400 < -0.90f || xk1_6400 > 3790.0f) {
+            std::fprintf(stderr, "[FAIL] Dual-table KSigma x_k out of uFxp_16 bounds: 3200=[%.3f,%.1f] 6400=[%.3f,%.1f]\n",
+                         xk0_3200, xk1_3200, xk0_6400, xk1_6400);
+            return 29;
+        }
+    }
+
     // 2. Test TileGrid count on 4000x3000
     auto grid = sm8650::build_bayer_tile_grid(3000, 4000, 512, 32);
     std::printf("[TEST 2] TileGrid(3000x4000, 512, 32): padded=%dx%d tiles=%zu\n",
