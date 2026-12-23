@@ -7,6 +7,7 @@
 param(
   [string]$SdkRoot = "C:\QualcomnSDK\qairt\2.53.0.261127",
   [string]$PythonExe = "C:\Users\17996\anaconda3\envs\sm8650-qairt\python.exe",
+  [string]$ModelName = "pmrid_hp3_eld_v1",
   [string]$OnnxPath = "",
   [string]$CalibList = "",
   [string]$OutDir = "",
@@ -21,7 +22,7 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Resolve-Path (Join-Path $ScriptDir "..\..")
 
 if (-not $OnnxPath) {
-  $OnnxPath = Join-Path $RepoRoot "local_data\checkpoints\pmrid_hp3_eld\pmrid_hp3_eld_v1_256.onnx"
+  $OnnxPath = Join-Path $RepoRoot "local_data\checkpoints\pmrid_hp3_eld\${ModelName}_256.onnx"
 }
 if (-not $CalibList) {
   $CalibList = Join-Path $RepoRoot "local_data\qnn_calib\pmrid_eld_v1\calib_list.txt"
@@ -34,11 +35,11 @@ $InfoOutDir = Join-Path $RepoRoot "local_data\outputs"
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 New-Item -ItemType Directory -Path $InfoOutDir -Force | Out-Null
 
-$Fp32Dlc = Join-Path $OutDir "pmrid_hp3_eld_v1_fp32.dlc"
-$W8a16Dlc = Join-Path $OutDir "pmrid_hp3_eld_v1_w8a16.dlc"
-$BinName = "pmrid_hp3_eld_v1_w8a16_v75"
+$Fp32Dlc = Join-Path $OutDir "${ModelName}_fp32.dlc"
+$W8a16Dlc = Join-Path $OutDir "${ModelName}_w8a16.dlc"
+$BinName = "${ModelName}_w8a16_v75"
 $BinPath = Join-Path $OutDir "$BinName.bin"
-$InfoJson = Join-Path $InfoOutDir "pmrid_eld_v1_v75_info.json"
+$InfoJson = Join-Path $InfoOutDir "${ModelName}_v75_info.json"
 
 $env:QNN_SDK_ROOT = $SdkRoot
 $env:QAIRT_SDK_ROOT = $SdkRoot

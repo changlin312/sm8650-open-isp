@@ -173,6 +173,21 @@ RawPipeHandle* raw_pipe_create(const RawPipeInitConfig* cfg, char* err_buf, int 
                          h->npu.mem_mode().c_str(),
                          h->npu.init_ms(),
                          h->npu.input_spec().byte_size);
+            if (cfg->model_bin_isz_path && cfg->model_bin_isz_path[0] != '\0') {
+                std::string isz_err;
+                if (h->npu.load_extra_model(cfg->model_bin_isz_path, &isz_err)) {
+                    h->npu.set_active_model(1);
+                    OPENISP_LOGI("Loaded 2.0x ISZ NPU model: graph=%s init_ms=%.2f in_scale=%.6f in_off=%d",
+                                 h->npu.graph_name().c_str(),
+                                 h->npu.init_ms(),
+                                 h->npu.input_spec().scale,
+                                 h->npu.input_spec().offset);
+                    h->npu.set_active_model(0);
+                } else {
+                    OPENISP_LOGW("Failed loading 2.0x ISZ NPU model (%s); falling back to primary model",
+                                 isz_err.c_str());
+                }
+            }
         } else {
             h->npu_ok = false;
             OPENISP_LOGE("QNN HTP init FAILED: %s", err.c_str());
@@ -202,22 +217,35 @@ int raw_pipe_self_test(RawPipeHandle* handle, char* report_buf, int report_len) 
     std::string npu_err;
     bool npu_exec_ok = false;
 
+    double isz_tile_ms = 0.0;
+    bool isz_exec_ok = !handle->npu.has_model(1);
     if (handle->npu_ok) {
+        handle->npu.set_active_model(0);
         std::memset(handle->npu.input_buffer(0), 0x08, handle->npu.input_spec().byte_size);
         npu_exec_ok = handle->npu.execute_slot(0, &warm_ms, &npu_err);
         if (npu_exec_ok) {
             npu_exec_ok = handle->npu.execute_slot(0, &tile_ms, &npu_err);
         }
+        if (npu_exec_ok && handle->npu.has_model(1)) {
+            handle->npu.set_active_model(1);
+            std::memset(handle->npu.input_buffer(0), 0x08, handle->npu.input_spec().byte_size);
+            double isz_warm = 0.0;
+            isz_exec_ok = handle->npu.execute_slot(0, &isz_warm, &npu_err);
+            if (isz_exec_ok) {
+                isz_exec_ok = handle->npu.execute_slot(0, &isz_tile_ms, &npu_err);
+            }
+            handle->npu.set_active_model(0);
+        }
     }
 
-    const bool all_pass = handle->opencl_ok && handle->npu_ok && npu_exec_ok &&
+    const bool all_pass = handle->opencl_ok && handle->npu_ok && npu_exec_ok && isz_exec_ok &&
                           (handle->npu.mem_mode() == "ION_ZERO_COPY");
 
     std::string report;
     char line[512];
     std::snprintf(line, sizeof(line),
                   "SELF_TEST=%s | selinux=%s | opencl_ok=%d dev=%s | npu_ok=%d mem=%s exec_ok=%d "
-                  "init_ms=%.2f warmup_ms=%.3f tile_ms=%.3f err=%s",
+                  "init_ms=%.2f warmup_ms=%.3f tile_ms=%.3f isz_model=%d isz_tile_ms=%.3f err=%s",
                   all_pass ? "PASS" : "FAIL",
                   selinux.c_str(),
                   handle->opencl_ok ? 1 : 0,
@@ -228,6 +256,8 @@ int raw_pipe_self_test(RawPipeHandle* handle, char* report_buf, int report_len) 
                   handle->npu.init_ms(),
                   warm_ms,
                   tile_ms,
+                  handle->npu.has_model(1) ? (isz_exec_ok ? 1 : -1) : 0,
+                  isz_tile_ms,
                   npu_err.empty() ? "none" : npu_err.c_str());
     report = line;
     write_str_buf(report_buf, report_len, report);
@@ -274,8 +304,14 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     const char* profile_tag = is_front_proxy ? "front_proxy"
                             : ((active_slot == 2) ? "0.7x_uw"
                             : ((active_slot == 1) ? "2.0x_isz" : "1.0x"));
+    const bool use_isz_model = (use_isz && handle->npu.has_model(1));
+    handle->npu.set_active_model(use_isz_model ? 1 : 0);
+    const char* npu_model_tag = use_isz_model ? "isz_v1" : "eld_v1";
     const sm8650::HP3NoiseProfile& src_prof = handle->profiles[active_slot];
-    const sm8650::HP3NoiseProfile& anchor_prof = handle->profiles[0];
+    // Anchor matches the active NPU model's training domain:
+    // - isz_v1 -> 2.0x ISZ @ ISO 1600 (src_prof)
+    // - eld_v1 -> 1.0x Main @ ISO 1600 (profiles[0])
+    const sm8650::HP3NoiseProfile& anchor_prof = use_isz_model ? src_prof : handle->profiles[0];
 
     float s1_np_a = 0.0f;
     float s1_np_b = 0.0f;
@@ -602,9 +638,9 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                          : ((ccm_mode_used == 2) ? "DNG_CM1_CM2_BRADFORD"
                          : ((ccm_mode_used == 0) ? "IDENTITY" : "N/A"));
     (void)ccm_name;
-    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s slot=%d isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
+    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s npu_model=%s slot=%d isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
                  "alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
-                 img_w, img_h, num_frames, profile_tag, active_slot, cfg->isz_mode, cfg->zoom_ratio, eff_dz, fcs_log, out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b,
+                 img_w, img_h, num_frames, profile_tag, npu_model_tag, active_slot, cfg->isz_mode, cfg->zoom_ratio, eff_dz, fcs_log, out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b,
                  ks_safe.ramp_start, ks_safe.ramp_end, n_eff, ccm_name,
                  p3_mat_log[0], p3_mat_log[1], p3_mat_log[2],
                  p3_mat_log[0], p3_mat_log[4], p3_mat_log[8],

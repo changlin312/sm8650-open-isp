@@ -23,6 +23,7 @@ typedef struct {
     int32_t enable_ion;                 // 1 = rpcmem/ION zero-copy (2-slot)
     const char* noise_profile_isz_path; // optional: filesDir/hp3_eld_noise_profile_2.0x.json
     const char* noise_profile_uw_path;  // optional: filesDir/uw_eld_noise_profile_0.7x.json
+    const char* model_bin_isz_path;     // optional: filesDir/pmrid_hp3_isz_v1_w8a16_v75.bin
 } RawPipeInitConfig;
 
 typedef struct {

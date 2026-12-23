@@ -225,20 +225,21 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
     Qnn_Tensor_t* g_ins = nullptr;
     Qnn_Tensor_t* g_outs = nullptr;
     uint32_t n_ins = 0, n_outs = 0;
+    auto& m0 = models_[0];
     if (g0.version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3) {
-        graph_name_ = g0.graphInfoV3.graphName ? g0.graphInfoV3.graphName : "";
+        m0.graph_name = g0.graphInfoV3.graphName ? g0.graphInfoV3.graphName : "";
         n_ins = g0.graphInfoV3.numGraphInputs;
         g_ins = g0.graphInfoV3.graphInputs;
         n_outs = g0.graphInfoV3.numGraphOutputs;
         g_outs = g0.graphInfoV3.graphOutputs;
     } else if (g0.version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2) {
-        graph_name_ = g0.graphInfoV2.graphName ? g0.graphInfoV2.graphName : "";
+        m0.graph_name = g0.graphInfoV2.graphName ? g0.graphInfoV2.graphName : "";
         n_ins = g0.graphInfoV2.numGraphInputs;
         g_ins = g0.graphInfoV2.graphInputs;
         n_outs = g0.graphInfoV2.numGraphOutputs;
         g_outs = g0.graphInfoV2.graphOutputs;
     } else {
-        graph_name_ = g0.graphInfoV1.graphName ? g0.graphInfoV1.graphName : "";
+        m0.graph_name = g0.graphInfoV1.graphName ? g0.graphInfoV1.graphName : "";
         n_ins = g0.graphInfoV1.numGraphInputs;
         g_ins = g0.graphInfoV1.graphInputs;
         n_outs = g0.graphInfoV1.numGraphOutputs;
@@ -250,8 +251,8 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
         shutdown();
         return false;
     }
-    extract_tensor_spec(g_ins[0], in_spec_);
-    extract_tensor_spec(g_outs[0], out_spec_);
+    extract_tensor_spec(g_ins[0], m0.in_spec);
+    extract_tensor_spec(g_outs[0], m0.out_spec);
     sys_api.systemContextFree(sys_ctx);
 
     // 3. Load QNN HTP backend
@@ -345,7 +346,7 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
         }
     }
 
-    // 6. Create context from binary & retrieve persistent graph
+    // 6. Create context from binary & retrieve persistent graph (model slot 0)
     Qnn_ContextHandle_t ctx_h = nullptr;
     qrc = iface->contextCreateFromBinary(
         be_h, static_cast<Qnn_DeviceHandle_t>(device_handle_), nullptr,
@@ -355,16 +356,16 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
         shutdown();
         return false;
     }
-    ctx_handle_ = ctx_h;
+    m0.ctx_handle = ctx_h;
 
     Qnn_GraphHandle_t g_h = nullptr;
-    qrc = iface->graphRetrieve(ctx_h, graph_name_.c_str(), &g_h);
+    qrc = iface->graphRetrieve(ctx_h, m0.graph_name.c_str(), &g_h);
     if (qrc != QNN_SUCCESS || !g_h) {
-        if (err) *err = "QnnGraph_retrieve(" + graph_name_ + ") failed (rc=" + std::to_string(qrc) + ")";
+        if (err) *err = "QnnGraph_retrieve(" + m0.graph_name + ") failed (rc=" + std::to_string(qrc) + ")";
         shutdown();
         return false;
     }
-    graph_handle_ = g_h;
+    m0.graph_handle = g_h;
 
     // 7. Allocate 2-slot double-buffered persistent IO buffers: prefer rpcmem/ION zero-copy, fallback to RAW
     bool ion_ok = false;
@@ -386,8 +387,8 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
                 bool alloc_ok = true;
                 for (int s = 0; s < kNumSlots; ++s) {
                     ib[s] = fn_alloc(25 /* RPCMEM_HEAP_ID_SYSTEM */, 1 /* RPCMEM_DEFAULT_FLAGS */,
-                                     static_cast<int>(in_spec_.byte_size));
-                    ob[s] = fn_alloc(25, 1, static_cast<int>(out_spec_.byte_size));
+                                     static_cast<int>(m0.in_spec.byte_size));
+                    ob[s] = fn_alloc(25, 1, static_cast<int>(m0.out_spec.byte_size));
                     if (!ib[s] || !ob[s]) { alloc_ok = false; break; }
                     ifd[s] = fn_to_fd(ib[s]);
                     ofd[s] = fn_to_fd(ob[s]);
@@ -398,16 +399,16 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
                     Qnn_MemHandle_t handles[kNumSlots * 2];
                     for (int s = 0; s < kNumSlots; ++s) {
                         descs[s * 2] = QNN_MEM_DESCRIPTOR_INIT;
-                        descs[s * 2].memShape.numDim = in_spec_.rank;
-                        descs[s * 2].memShape.dimSize = in_spec_.dims.data();
-                        descs[s * 2].dataType = static_cast<Qnn_DataType_t>(in_spec_.data_type);
+                        descs[s * 2].memShape.numDim = m0.in_spec.rank;
+                        descs[s * 2].memShape.dimSize = m0.in_spec.dims.data();
+                        descs[s * 2].dataType = static_cast<Qnn_DataType_t>(m0.in_spec.data_type);
                         descs[s * 2].memType = QNN_MEM_TYPE_ION;
                         descs[s * 2].ionInfo.fd = ifd[s];
 
                         descs[s * 2 + 1] = QNN_MEM_DESCRIPTOR_INIT;
-                        descs[s * 2 + 1].memShape.numDim = out_spec_.rank;
-                        descs[s * 2 + 1].memShape.dimSize = out_spec_.dims.data();
-                        descs[s * 2 + 1].dataType = static_cast<Qnn_DataType_t>(out_spec_.data_type);
+                        descs[s * 2 + 1].memShape.numDim = m0.out_spec.rank;
+                        descs[s * 2 + 1].memShape.dimSize = m0.out_spec.dims.data();
+                        descs[s * 2 + 1].dataType = static_cast<Qnn_DataType_t>(m0.out_spec.data_type);
                         descs[s * 2 + 1].memType = QNN_MEM_TYPE_ION;
                         descs[s * 2 + 1].ionInfo.fd = ofd[s];
 
@@ -425,8 +426,8 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
                                 out_buf_[s] = ob[s];
                                 in_fd_[s] = ifd[s];
                                 out_fd_[s] = ofd[s];
-                                in_mem_handle_[s] = handles[s * 2];
-                                out_mem_handle_[s] = handles[s * 2 + 1];
+                                m0.in_mem_handle[s] = handles[s * 2];
+                                m0.out_mem_handle[s] = handles[s * 2 + 1];
                             }
                             buf_is_rpcmem_ = true;
                             ion_ok = true;
@@ -446,8 +447,8 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
 
     if (!ion_ok) {
         for (int s = 0; s < kNumSlots; ++s) {
-            if (posix_memalign(&in_buf_[s], 64, in_spec_.byte_size) != 0 ||
-                posix_memalign(&out_buf_[s], 64, out_spec_.byte_size) != 0) {
+            if (posix_memalign(&in_buf_[s], 64, m0.in_spec.byte_size) != 0 ||
+                posix_memalign(&out_buf_[s], 64, m0.out_spec.byte_size) != 0) {
                 if (err) *err = "Failed to allocate aligned RAW IO buffers";
                 shutdown();
                 return false;
@@ -458,31 +459,192 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
     }
 
     for (int s = 0; s < kNumSlots; ++s) {
-        std::memset(in_buf_[s], 0, in_spec_.byte_size);
-        std::memset(out_buf_[s], 0, out_spec_.byte_size);
+        std::memset(in_buf_[s], 0, m0.in_spec.byte_size);
+        std::memset(out_buf_[s], 0, m0.out_spec.byte_size);
     }
 
-    init_ms_ = ms_since(t0);
+    m0.init_ms = ms_since(t0);
+    m0.loaded = true;
+    active_model_ = 0;
     ready_ = true;
     return true;
 }
 
+bool QnnHtpRunner::load_extra_model(const std::string& context_bin_path, std::string* err) {
+    if (!ready_ || !qnn_iface_ || !lib_sys_ || !backend_handle_) {
+        if (err) *err = "QnnHtpRunner::load_extra_model: primary model not initialized";
+        return false;
+    }
+    auto& m0 = models_[0];
+    auto& m1 = models_[1];
+    if (m1.loaded) {
+        if (err) *err = "QnnHtpRunner::load_extra_model: slot 1 already loaded";
+        return false;
+    }
+
+    auto t0 = Clock::now();
+    std::vector<uint8_t> bin_bytes;
+    if (!read_file_bytes(context_bin_path, bin_bytes, err)) return false;
+
+    using GetSysProvidersFn = Qnn_ErrorHandle_t (*)(const QnnSystemInterface_t***, uint32_t*);
+    auto get_sys_providers = reinterpret_cast<GetSysProvidersFn>(dlsym(lib_sys_, "QnnSystemInterface_getProviders"));
+    if (!get_sys_providers) {
+        if (err) *err = "QnnSystemInterface_getProviders not found";
+        return false;
+    }
+    const QnnSystemInterface_t** sys_provs = nullptr;
+    uint32_t num_sys_provs = 0;
+    if (get_sys_providers(&sys_provs, &num_sys_provs) != QNN_SUCCESS || num_sys_provs == 0) {
+        if (err) *err = "QnnSystemInterface_getProviders returned no providers";
+        return false;
+    }
+    const auto& sys_api = sys_provs[0]->QNN_SYSTEM_INTERFACE_VER_NAME;
+
+    QnnSystemContext_Handle_t sys_ctx = nullptr;
+    if (sys_api.systemContextCreate(&sys_ctx) != QNN_SUCCESS) {
+        if (err) *err = "systemContextCreate failed (extra model)";
+        return false;
+    }
+    const QnnSystemContext_BinaryInfo_t* bin_info = nullptr;
+    Qnn_ContextBinarySize_t bin_info_sz = 0;
+    if (sys_api.systemContextGetBinaryInfo(sys_ctx, bin_bytes.data(), bin_bytes.size(),
+                                           &bin_info, &bin_info_sz) != QNN_SUCCESS || !bin_info) {
+        sys_api.systemContextFree(sys_ctx);
+        if (err) *err = "systemContextGetBinaryInfo failed (extra model)";
+        return false;
+    }
+    uint32_t num_graphs = 0;
+    QnnSystemContext_GraphInfo_t* graphs = nullptr;
+    if (bin_info->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_3) {
+        num_graphs = bin_info->contextBinaryInfoV3.numGraphs;
+        graphs = bin_info->contextBinaryInfoV3.graphs;
+    } else if (bin_info->version == QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2) {
+        num_graphs = bin_info->contextBinaryInfoV2.numGraphs;
+        graphs = bin_info->contextBinaryInfoV2.graphs;
+    } else {
+        num_graphs = bin_info->contextBinaryInfoV1.numGraphs;
+        graphs = bin_info->contextBinaryInfoV1.graphs;
+    }
+    if (num_graphs == 0 || !graphs) {
+        sys_api.systemContextFree(sys_ctx);
+        if (err) *err = "No graphs found in extra context binary";
+        return false;
+    }
+    const QnnSystemContext_GraphInfo_t& g0 = graphs[0];
+    Qnn_Tensor_t* g_ins = nullptr;
+    Qnn_Tensor_t* g_outs = nullptr;
+    uint32_t n_ins = 0, n_outs = 0;
+    if (g0.version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3) {
+        m1.graph_name = g0.graphInfoV3.graphName ? g0.graphInfoV3.graphName : "";
+        n_ins = g0.graphInfoV3.numGraphInputs;
+        g_ins = g0.graphInfoV3.graphInputs;
+        n_outs = g0.graphInfoV3.numGraphOutputs;
+        g_outs = g0.graphInfoV3.graphOutputs;
+    } else if (g0.version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2) {
+        m1.graph_name = g0.graphInfoV2.graphName ? g0.graphInfoV2.graphName : "";
+        n_ins = g0.graphInfoV2.numGraphInputs;
+        g_ins = g0.graphInfoV2.graphInputs;
+        n_outs = g0.graphInfoV2.numGraphOutputs;
+        g_outs = g0.graphInfoV2.graphOutputs;
+    } else {
+        m1.graph_name = g0.graphInfoV1.graphName ? g0.graphInfoV1.graphName : "";
+        n_ins = g0.graphInfoV1.numGraphInputs;
+        g_ins = g0.graphInfoV1.graphInputs;
+        n_outs = g0.graphInfoV1.numGraphOutputs;
+        g_outs = g0.graphInfoV1.graphOutputs;
+    }
+    if (n_ins < 1 || n_outs < 1) {
+        sys_api.systemContextFree(sys_ctx);
+        if (err) *err = "Extra graph must have at least 1 input and 1 output";
+        return false;
+    }
+    extract_tensor_spec(g_ins[0], m1.in_spec);
+    extract_tensor_spec(g_outs[0], m1.out_spec);
+    sys_api.systemContextFree(sys_ctx);
+
+    if (m1.in_spec.byte_size != m0.in_spec.byte_size || m1.out_spec.byte_size != m0.out_spec.byte_size) {
+        if (err) *err = "Extra model IO byte_size mismatch vs primary model";
+        return false;
+    }
+
+    const auto* iface = static_cast<const QNN_INTERFACE_VER_TYPE*>(qnn_iface_);
+    Qnn_ContextHandle_t ctx_h = nullptr;
+    Qnn_ErrorHandle_t qrc = iface->contextCreateFromBinary(
+        static_cast<Qnn_BackendHandle_t>(backend_handle_),
+        static_cast<Qnn_DeviceHandle_t>(device_handle_),
+        nullptr, bin_bytes.data(), bin_bytes.size(), &ctx_h, nullptr);
+    if (qrc != QNN_SUCCESS || !ctx_h) {
+        if (err) *err = "Extra QnnContext_createFromBinary failed (rc=" + std::to_string(qrc) + ")";
+        return false;
+    }
+
+    Qnn_GraphHandle_t g_h = nullptr;
+    qrc = iface->graphRetrieve(ctx_h, m1.graph_name.c_str(), &g_h);
+    if (qrc != QNN_SUCCESS || !g_h) {
+        if (iface->contextFree) iface->contextFree(ctx_h, nullptr);
+        if (err) *err = "Extra QnnGraph_retrieve(" + m1.graph_name + ") failed (rc=" + std::to_string(qrc) + ")";
+        return false;
+    }
+
+    if (buf_is_rpcmem_ && iface->memRegister) {
+        Qnn_MemDescriptor_t descs[kNumSlots * 2];
+        Qnn_MemHandle_t handles[kNumSlots * 2];
+        for (int s = 0; s < kNumSlots; ++s) {
+            descs[s * 2] = QNN_MEM_DESCRIPTOR_INIT;
+            descs[s * 2].memShape.numDim = m1.in_spec.rank;
+            descs[s * 2].memShape.dimSize = m1.in_spec.dims.data();
+            descs[s * 2].dataType = static_cast<Qnn_DataType_t>(m1.in_spec.data_type);
+            descs[s * 2].memType = QNN_MEM_TYPE_ION;
+            descs[s * 2].ionInfo.fd = in_fd_[s];
+
+            descs[s * 2 + 1] = QNN_MEM_DESCRIPTOR_INIT;
+            descs[s * 2 + 1].memShape.numDim = m1.out_spec.rank;
+            descs[s * 2 + 1].memShape.dimSize = m1.out_spec.dims.data();
+            descs[s * 2 + 1].dataType = static_cast<Qnn_DataType_t>(m1.out_spec.data_type);
+            descs[s * 2 + 1].memType = QNN_MEM_TYPE_ION;
+            descs[s * 2 + 1].ionInfo.fd = out_fd_[s];
+
+            handles[s * 2] = nullptr;
+            handles[s * 2 + 1] = nullptr;
+        }
+        if (iface->memRegister(ctx_h, descs, kNumSlots * 2, handles) == QNN_SUCCESS) {
+            bool all_valid = true;
+            for (int i = 0; i < kNumSlots * 2; ++i) {
+                if (!handles[i]) all_valid = false;
+            }
+            if (all_valid) {
+                for (int s = 0; s < kNumSlots; ++s) {
+                    m1.in_mem_handle[s] = handles[s * 2];
+                    m1.out_mem_handle[s] = handles[s * 2 + 1];
+                }
+            }
+        }
+    }
+
+    m1.ctx_handle = ctx_h;
+    m1.graph_handle = g_h;
+    m1.init_ms = ms_since(t0);
+    m1.loaded = true;
+    return true;
+}
+
 bool QnnHtpRunner::execute_slot(int slot, double* exec_ms, std::string* err) {
-    if (!ready_) {
+    if (!ready_ || !models_[active_model_].loaded) {
         if (err) *err = "QnnHtpRunner not initialized";
         return false;
     }
     const int s = slot & 1;
+    const auto& m = models_[active_model_];
     const auto* iface = static_cast<const QNN_INTERFACE_VER_TYPE*>(qnn_iface_);
     Qnn_Tensor_t in_t, out_t;
-    fill_qnn_tensor(in_t, in_spec_, QNN_TENSOR_TYPE_APP_WRITE,
-                    in_buf_[s], static_cast<Qnn_MemHandle_t>(in_mem_handle_[s]));
-    fill_qnn_tensor(out_t, out_spec_, QNN_TENSOR_TYPE_APP_READ,
-                    out_buf_[s], static_cast<Qnn_MemHandle_t>(out_mem_handle_[s]));
+    fill_qnn_tensor(in_t, m.in_spec, QNN_TENSOR_TYPE_APP_WRITE,
+                    in_buf_[s], static_cast<Qnn_MemHandle_t>(m.in_mem_handle[s]));
+    fill_qnn_tensor(out_t, m.out_spec, QNN_TENSOR_TYPE_APP_READ,
+                    out_buf_[s], static_cast<Qnn_MemHandle_t>(m.out_mem_handle[s]));
 
     auto t0 = Clock::now();
     Qnn_ErrorHandle_t qrc = iface->graphExecute(
-        static_cast<Qnn_GraphHandle_t>(graph_handle_), &in_t, 1, &out_t, 1, nullptr, nullptr);
+        static_cast<Qnn_GraphHandle_t>(m.graph_handle), &in_t, 1, &out_t, 1, nullptr, nullptr);
     double dt = ms_since(t0);
     if (exec_ms) *exec_ms = dt;
     if (qrc != QNN_SUCCESS) {
@@ -495,18 +657,23 @@ bool QnnHtpRunner::execute_slot(int slot, double* exec_ms, std::string* err) {
 void QnnHtpRunner::shutdown() {
     if (qnn_iface_) {
         const auto* iface = static_cast<const QNN_INTERFACE_VER_TYPE*>(qnn_iface_);
-        Qnn_MemHandle_t handles[kNumSlots * 2];
-        uint32_t cnt = 0;
-        for (int s = 0; s < kNumSlots; ++s) {
-            if (in_mem_handle_[s]) handles[cnt++] = static_cast<Qnn_MemHandle_t>(in_mem_handle_[s]);
-            if (out_mem_handle_[s]) handles[cnt++] = static_cast<Qnn_MemHandle_t>(out_mem_handle_[s]);
-            in_mem_handle_[s] = nullptr;
-            out_mem_handle_[s] = nullptr;
-        }
-        if (cnt > 0 && iface->memDeRegister) iface->memDeRegister(handles, cnt);
-        if (ctx_handle_ && iface->contextFree) {
-            iface->contextFree(static_cast<Qnn_ContextHandle_t>(ctx_handle_), nullptr);
-            ctx_handle_ = nullptr;
+        for (int mi = kMaxModels - 1; mi >= 0; --mi) {
+            auto& m = models_[mi];
+            Qnn_MemHandle_t handles[kNumSlots * 2];
+            uint32_t cnt = 0;
+            for (int s = 0; s < kNumSlots; ++s) {
+                if (m.in_mem_handle[s]) handles[cnt++] = static_cast<Qnn_MemHandle_t>(m.in_mem_handle[s]);
+                if (m.out_mem_handle[s]) handles[cnt++] = static_cast<Qnn_MemHandle_t>(m.out_mem_handle[s]);
+                m.in_mem_handle[s] = nullptr;
+                m.out_mem_handle[s] = nullptr;
+            }
+            if (cnt > 0 && iface->memDeRegister) iface->memDeRegister(handles, cnt);
+            if (m.ctx_handle && iface->contextFree) {
+                iface->contextFree(static_cast<Qnn_ContextHandle_t>(m.ctx_handle), nullptr);
+                m.ctx_handle = nullptr;
+            }
+            m.graph_handle = nullptr;
+            m.loaded = false;
         }
         if (has_power_cfg_ && iface->deviceGetInfrastructure) {
             QnnDevice_Infrastructure_t infra = nullptr;
@@ -553,7 +720,7 @@ void QnnHtpRunner::shutdown() {
         in_fd_[s] = out_fd_[s] = -1;
     }
     buf_is_rpcmem_ = false;
-    graph_handle_ = nullptr;
+    active_model_ = 0;
 
     if (lib_rpc_) { dlclose(lib_rpc_); lib_rpc_ = nullptr; }
     if (lib_htp_) { dlclose(lib_htp_); lib_htp_ = nullptr; }
@@ -566,6 +733,10 @@ void QnnHtpRunner::shutdown() {
 // Host / non-QNN stub so core & CPU pipeline code compiles cleanly on Windows/Linux host.
 QnnHtpRunner::~QnnHtpRunner() = default;
 bool QnnHtpRunner::init(const QnnHtpConfig&, std::string* err) {
+    if (err) *err = "QNN HTP backend is disabled in this build (ENABLE_QNN=OFF)";
+    return false;
+}
+bool QnnHtpRunner::load_extra_model(const std::string&, std::string* err) {
     if (err) *err = "QNN HTP backend is disabled in this build (ENABLE_QNN=OFF)";
     return false;
 }

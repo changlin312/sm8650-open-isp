@@ -15,3 +15,7 @@ ca4d7dc5f28c9c6d4b8e6599a3aa983064e93dc8a03ff82ee402c3a5e70705f5  pmrid_hp3_eld_
 e6353e18841e15c9acecbbae0a0f8bb7df58050632e2dca5f423b795d0e3f384  pmrid_hp3_eld_v1_256.onnx
 97e603f9b26144618ba45a1e663d108c90bc3787f0df6194e6467476f5f3db07  pmrid_hp3_eld_v1_w8a16.dlc
 d345c430d5b3737a6f96b7c4eb52f44f09a372a4ff9a0791f68a4ec8f356c596  pmrid_hp3_eld_v1_w8a16_v75.bin
+# IQ Q1 Fine-tuned 2.0x ISZ model: PMRID_HP3_ISZ_v1 (Samsung HP3 2.0x ISZ spatial-correlated ELD, E45 best, val_psnr=58.29 dB, QAIRT 2.53.0.261127 W8A16 HTP v75)
+cc815bf7065a65f0ee744193d9e3fc891ce9623302c0f73297ed46a2b206327b  pmrid_hp3_isz_v1_best.pth
+07ba973146c883a160503dfd6c3973528657596f66d296a1ab50667f718641e0  pmrid_hp3_isz_v1_256.onnx
+fb826b925e639e97728d8035183a975a121b3781e446d46006370acbabf2fc21  pmrid_hp3_isz_v1_w8a16_v75.bin
