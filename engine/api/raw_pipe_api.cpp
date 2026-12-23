@@ -436,6 +436,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     // Stage 3: HNCS-inspired Display P3 + optional ISO 21496-1 Gain Map (Phase 3B)
     double stage3_ms = 0.0;
     int ccm_mode_used = -1;
+    float fcs_log = 0.0f;
     float p3_mat_log[9] = {};
     if (cfg->mode == RAW_PIPE_MODE_STANDARD_HDR) {
         auto t_s3 = Clock::now();
@@ -474,6 +475,14 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         const float boost = (cfg->post_raw_boost > 0.0f) ? cfg->post_raw_boost : 1.0f;
         hp.exposure_scale = std::min(2.5f, std::max(1.0f, boost * 1.18f));
         hp.digital_zoom = eff_dz;
+        if (use_isz || eff_dz >= 1.5f) {
+            hp.fcs_strength = 1.0f;
+            hp.fcs_sigma_uv = 0.08f;
+        } else {
+            hp.fcs_strength = 0.45f;
+            hp.fcs_sigma_uv = 0.06f;
+        }
+        fcs_log = hp.fcs_strength;
 
         int ow = 0, oh = 0;
         sm8650::HdrGainMapMeta gm_meta;
@@ -549,9 +558,9 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                          : ((ccm_mode_used == 2) ? "DNG_CM1_CM2_BRADFORD"
                          : ((ccm_mode_used == 0) ? "IDENTITY" : "N/A"));
     (void)ccm_name;
-    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s isz_mode=%d zoom=%.2f dz=%.2f out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
+    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
                  "alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
-                 img_w, img_h, num_frames, profile_tag, cfg->isz_mode, cfg->zoom_ratio, eff_dz, out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b, n_eff, ccm_name,
+                 img_w, img_h, num_frames, profile_tag, cfg->isz_mode, cfg->zoom_ratio, eff_dz, fcs_log, out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b, n_eff, ccm_name,
                  p3_mat_log[0], p3_mat_log[1], p3_mat_log[2],
                  p3_mat_log[0], p3_mat_log[4], p3_mat_log[8],
                  mt.alloc_ms, mt.upload_ms, mt.align_ms, mt.wiener_ms, mt.download_ms,

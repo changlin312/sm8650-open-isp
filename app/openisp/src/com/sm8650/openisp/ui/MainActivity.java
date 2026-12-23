@@ -15,6 +15,7 @@ import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Outline;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.SensorManager;
 import android.hardware.camera2.TotalCaptureResult;
 import android.net.Uri;
 import android.os.Build;
@@ -24,6 +25,7 @@ import android.util.Log;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.OrientationEventListener;
 import android.view.ScaleGestureDetector;
 import android.view.SurfaceView;
 import android.view.View;
@@ -101,6 +103,8 @@ public class MainActivity extends Activity {
     // Components
     private Camera2Controller camera;
     private CaptureQueue captureQueue;
+    private OrientationEventListener orientationListener;
+    private int snappedDeviceOrientationDeg = 0;
 
     // UI views
     private SurfaceView surfaceView;
@@ -150,6 +154,22 @@ public class MainActivity extends Activity {
         camera = new Camera2Controller(this, surfaceView, cameraListener);
         camera.setZoom(currentZoom);
         camera.applyExposureState(exposureState);
+        orientationListener = new OrientationEventListener(this, SensorManager.SENSOR_DELAY_NORMAL) {
+            @Override
+            public void onOrientationChanged(int orientation) {
+                if (orientation == OrientationEventListener.ORIENTATION_UNKNOWN) return;
+                int diff = Math.abs(orientation - snappedDeviceOrientationDeg);
+                diff = Math.min(diff, 360 - diff);
+                if (diff >= 55) {
+                    int next = ((orientation + 45) / 90 * 90) % 360;
+                    if (next != snappedDeviceOrientationDeg) {
+                        snappedDeviceOrientationDeg = next;
+                        if (camera != null) camera.setDeviceOrientationDeg(next);
+                        Log.i(TAG, "OPENISP_ORIENTATION deviceDeg=" + next);
+                    }
+                }
+            }
+        };
         captureQueue.initAsync(pendingSelfTest);
         loadLatestThumbnailAsync();
     }
@@ -1024,6 +1044,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (orientationListener != null && orientationListener.canDetectOrientation()) {
+            orientationListener.enable();
+        }
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
             return;
@@ -1033,6 +1056,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        if (orientationListener != null) orientationListener.disable();
         if (camera != null) camera.stop();
         super.onPause();
     }

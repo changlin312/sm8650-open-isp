@@ -499,36 +499,156 @@ int main(int argc, char** argv) {
               5.f/128.f, -18.f/128.f,  93.f/128.f
         };
         for (int i = 0; i < 9; ++i) hp.color_matrix1[i] = cm1[i];
-        hp.orientation_deg = 90;
         hp.hdr_headroom_stops = 1.8f;
         hp.exposure_scale = 1.18f;
         hp.digital_zoom = 2.0f;
 
-        std::vector<uint8_t> rgba(48 * 64 * 4, 0);
-        std::vector<uint8_t> gm(24 * 32, 0);
-        int ow = 0, oh = 0;
-        sm8650::HdrGainMapMeta gm_meta;
-        if (!sm8650::develop_stage3_hncs_hdr(bayer.data(), hp, rgba.data(), ow, oh, gm.data(), gm_meta)) {
-            std::fprintf(stderr, "[FAIL] TEST 11 develop_stage3_hncs_hdr(dz=2.0) failed\n");
-            return 31;
+        const struct {
+            int rot;
+            int exp_w, exp_h;
+            int exp_gmw, exp_gmh;
+            int mid_x, mid_y;
+            int gm_mid_x, gm_mid_y;
+            int gm_spec_x, gm_spec_y;
+        } kCases[4] = {
+            {  0, 64, 48, 32, 24, 16, 24,  8, 12, 24, 12},
+            { 90, 48, 64, 24, 32, 24, 12, 12,  6, 12, 26},
+            {180, 64, 48, 32, 24, 48, 24, 24, 12,  8, 12},
+            {270, 48, 64, 24, 32, 24, 52, 12, 26, 12,  6},
+        };
+        for (const auto& tc : kCases) {
+            hp.orientation_deg = tc.rot;
+            std::vector<uint8_t> rgba(static_cast<size_t>(tc.exp_w) * tc.exp_h * 4, 0);
+            std::vector<uint8_t> gm(static_cast<size_t>(tc.exp_gmw) * tc.exp_gmh, 0);
+            int ow = 0, oh = 0;
+            sm8650::HdrGainMapMeta gm_meta;
+            if (!sm8650::develop_stage3_hncs_hdr(bayer.data(), hp, rgba.data(), ow, oh, gm.data(), gm_meta)) {
+                std::fprintf(stderr, "[FAIL] TEST 11 develop_stage3_hncs_hdr(dz=2.0, rot=%d) failed\n", tc.rot);
+                return 31;
+            }
+            if (ow != tc.exp_w || oh != tc.exp_h ||
+                gm_meta.gainmap_w != tc.exp_gmw || gm_meta.gainmap_h != tc.exp_gmh) {
+                std::fprintf(stderr, "[FAIL] TEST 11 rot=%d dims %dx%d gm=%dx%d != expected %dx%d / %dx%d\n",
+                             tc.rot, ow, oh, gm_meta.gainmap_w, gm_meta.gainmap_h,
+                             tc.exp_w, tc.exp_h, tc.exp_gmw, tc.exp_gmh);
+                return 32;
+            }
+            const uint8_t* mid_px = &rgba[(tc.mid_y * ow + tc.mid_x) * 4];
+            int mid_chroma = std::max(std::abs((int)mid_px[0] - (int)mid_px[1]),
+                                      std::abs((int)mid_px[2] - (int)mid_px[1]));
+            uint8_t gm_mid = gm[tc.gm_mid_y * gm_meta.gainmap_w + tc.gm_mid_x];
+            uint8_t gm_spec = gm[tc.gm_spec_y * gm_meta.gainmap_w + tc.gm_spec_x];
+            std::printf("[TEST 11] Crop(dz=2.0)+%ddeg: out=%dx%d gm=%dx%d midRGB=(%u,%u,%u) midChroma=%d gmMid=%u gmSpec=%u\n",
+                        tc.rot, ow, oh, gm_meta.gainmap_w, gm_meta.gainmap_h,
+                        mid_px[0], mid_px[1], mid_px[2], mid_chroma, gm_mid, gm_spec);
+            if (mid_chroma > 1 || gm_mid != 0 || gm_spec <= 120) {
+                std::fprintf(stderr, "[FAIL] TEST 11 rot=%d crop/gainmap invariant check failed\n", tc.rot);
+                return 33;
+            }
         }
-        if (ow != 48 || oh != 64 || gm_meta.gainmap_w != 24 || gm_meta.gainmap_h != 32) {
-            std::fprintf(stderr, "[FAIL] TEST 11 dims %dx%d gm=%dx%d != expected 48x64 / 24x32\n",
-                         ow, oh, gm_meta.gainmap_w, gm_meta.gainmap_h);
-            return 32;
+    }
+
+    // 12. Test RCD 5x5 P/Q + luma-invariant exposure-invariant chroma FCS
+    {
+        const int W = 128, H = 128;
+        const float asn[3] = {0.5f, 1.0f, 0.6f};
+        const float wb_r = 1.0f / asn[0], wb_g = 1.0f / asn[1], wb_b = 1.0f / asn[2];
+        const float wb_min = std::min(wb_r, std::min(wb_g, wb_b));
+        const float gr = wb_r / wb_min, gg = wb_g / wb_min, gb = wb_b / wb_min;
+        constexpr double kTwoPi = 6.28318530717958647692;
+
+        // 12a. 45-deg diagonal 3px-period neutral weave (strong Bayer aliasing)
+        std::vector<float> weave(W * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                int p = ((y & 1) << 1) | (x & 1);
+                float lvl = 0.25f + 0.18f * static_cast<float>(std::sin(kTwoPi * (x + y) / 3.0));
+                weave[y * W + x] = (p == 2) ? (lvl * asn[0]) : ((p == 1) ? (lvl * asn[2]) : (lvl * asn[1]));
+            }
         }
-        // Rotated 90 deg CW: x < 64 maps to upper half (dy < 32), x >= 64 maps to lower half (dy >= 32)
-        const uint8_t* mid_px = &rgba[(12 * ow + 24) * 4];
-        int mid_chroma = std::max(std::abs((int)mid_px[0] - (int)mid_px[1]),
-                                  std::abs((int)mid_px[2] - (int)mid_px[1]));
-        uint8_t gm_mid = gm[6 * gm_meta.gainmap_w + 12];
-        uint8_t gm_spec = gm[26 * gm_meta.gainmap_w + 12];
-        std::printf("[TEST 11] Crop(dz=2.0)+90deg: out=%dx%d gm=%dx%d midRGB=(%u,%u,%u) midChroma=%d gmMid=%u gmSpec=%u\n",
-                    ow, oh, gm_meta.gainmap_w, gm_meta.gainmap_h,
-                    mid_px[0], mid_px[1], mid_px[2], mid_chroma, gm_mid, gm_spec);
-        if (mid_chroma > 1 || gm_mid != 0 || gm_spec <= 120) {
-            std::fprintf(stderr, "[FAIL] TEST 11 crop/gainmap invariant check failed\n");
-            return 33;
+        std::vector<float> out_nofcs(W * H * 3, 0.0f);
+        std::vector<float> out_fcs(W * H * 3, 0.0f);
+        sm8650::rcd_demosaic_wb_band(weave.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, out_nofcs.data(), 0.0f, 0.08f);
+        sm8650::rcd_demosaic_wb_band(weave.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, out_fcs.data(), 1.0f, 0.08f);
+
+        auto measure_weave = [&](const std::vector<float>& img, double& out_fc, double& out_yhf) {
+            double fc_sum = 0.0;
+            size_t fc_cnt = 0;
+            std::vector<double> lap;
+            lap.reserve((H - 24) * (W - 24));
+            auto luma = [&](int y, int x) {
+                const float* q = &img[(y * W + x) * 3];
+                return 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2];
+            };
+            for (int y = 12; y < H - 12; ++y) {
+                for (int x = 12; x < W - 12; ++x) {
+                    const float* q = &img[(y * W + x) * 3];
+                    fc_sum += std::fabs(q[0] - q[1]) + std::fabs(q[2] - q[1]);
+                    ++fc_cnt;
+                    double l = 4.0 * luma(y, x) - luma(y - 1, x) - luma(y + 1, x) - luma(y, x - 1) - luma(y, x + 1);
+                    lap.push_back(l);
+                }
+            }
+            out_fc = fc_sum / std::max<size_t>(1, fc_cnt);
+            double mean = 0.0;
+            for (double v : lap) mean += v;
+            mean /= std::max<size_t>(1, lap.size());
+            double var = 0.0;
+            for (double v : lap) var += (v - mean) * (v - mean);
+            out_yhf = std::sqrt(var / std::max<size_t>(1, lap.size()));
+        };
+        double fc0 = 0.0, yhf0 = 0.0, fc1 = 0.0, yhf1 = 0.0;
+        measure_weave(out_nofcs, fc0, yhf0);
+        measure_weave(out_fcs, fc1, yhf1);
+        double fc_drop = (fc0 > 1e-8) ? (1.0 - fc1 / fc0) : 0.0;
+        double yhf_ratio = (yhf0 > 1e-8) ? (yhf1 / yhf0) : 0.0;
+
+        // 12b. Saturated red-on-white edge preservation + 64-row strip seam parity
+        std::vector<float> rw(W * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                int p = ((y & 1) << 1) | (x & 1);
+                float r_c = (x < 64) ? 0.40f : 0.60f;
+                float g_c = (x < 64) ? 0.40f : 0.15f;
+                float b_c = (x < 64) ? 0.40f : 0.15f;
+                rw[y * W + x] = (p == 2) ? (r_c * asn[0]) : ((p == 1) ? (b_c * asn[2]) : (g_c * asn[1]));
+            }
+        }
+        std::vector<float> rw_nofcs(W * H * 3, 0.0f);
+        std::vector<float> rw_fcs(W * H * 3, 0.0f);
+        std::vector<float> rw_top(64 * W * 3, 0.0f);
+        std::vector<float> rw_bot(64 * W * 3, 0.0f);
+        sm8650::rcd_demosaic_wb_band(rw.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, rw_nofcs.data(), 0.0f, 0.08f);
+        sm8650::rcd_demosaic_wb_band(rw.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, rw_fcs.data(), 1.0f, 0.08f);
+        sm8650::rcd_demosaic_wb_band(rw.data(), W, H, 0, gr, gg, gb, 0, 64, 0, W, rw_top.data(), 1.0f, 0.08f);
+        sm8650::rcd_demosaic_wb_band(rw.data(), W, H, 0, gr, gg, gb, 64, 128, 0, W, rw_bot.data(), 1.0f, 0.08f);
+
+        double red0 = 0.0, red1 = 0.0;
+        size_t rcnt = 0;
+        for (int y = 16; y < H - 16; ++y) {
+            for (int x = 80; x < W - 16; ++x) {
+                const float* q0 = &rw_nofcs[(y * W + x) * 3];
+                const float* q1 = &rw_fcs[(y * W + x) * 3];
+                red0 += q0[0] - q0[1];
+                red1 += q1[0] - q1[1];
+                ++rcnt;
+            }
+        }
+        double red_keep = (red0 > 1e-8) ? (red1 / red0) : 0.0;
+
+        float max_seam_err = 0.0f;
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < W * 3; ++x) {
+                max_seam_err = std::max(max_seam_err, std::fabs(rw_top[y * W * 3 + x] - rw_fcs[y * W * 3 + x]));
+                max_seam_err = std::max(max_seam_err, std::fabs(rw_bot[y * W * 3 + x] - rw_fcs[(y + 64) * W * 3 + x]));
+            }
+        }
+
+        std::printf("[TEST 12] RCD+FCS: fc=%.4f->%.4f (-%.1f%%) y_hf=%.4f->%.4f (ratio=%.3f) red_keep=%.2f%% seam_err=%.2e\n",
+                    fc0, fc1, fc_drop * 100.0, yhf0, yhf1, yhf_ratio, red_keep * 100.0, max_seam_err);
+        if (fc_drop < 0.50 || yhf_ratio < 0.95 || yhf_ratio > 1.05 || red_keep < 0.98 || max_seam_err >= 1e-5f) {
+            std::fprintf(stderr, "[FAIL] TEST 12 RCD+FCS check failed\n");
+            return 34;
         }
     }
 
