@@ -742,13 +742,6 @@ public class MainActivity extends Activity {
                 currentHdrHeadroom > 0.01f ? Color.parseColor("#E65100") : Color.parseColor("#212121"),
                 currentHdrHeadroom > 0.01f ? Color.parseColor("#FFB74D") : Color.parseColor("#37474F"), 8));
 
-        if (mfsrBtn != null) {
-            mfsrBtn.setText(mfsr15xEnabled ? "27M" : "12M");
-            mfsrBtn.setBackground(pillBg(
-                    mfsr15xEnabled ? Color.parseColor("#00838F") : Color.parseColor("#212121"),
-                    mfsr15xEnabled ? Color.parseColor("#4DD0E1") : Color.parseColor("#37474F"), 8));
-        }
-
         frameBtn.setText(currentFrames == 0 ? ("A:" + resolveBurstFrames() + "f") : (currentFrames + "f"));
         frameBtn.setBackground(pillBg(Color.parseColor("#1565C0"), Color.parseColor("#64B5F6"), 8));
 
@@ -766,7 +759,22 @@ public class MainActivity extends Activity {
         updateHudLine();
     }
 
+    private boolean isMfsr15xEffective() {
+        return mfsr15xEnabled
+                && Camera2Controller.CAM_MAIN.equals(activeCameraId)
+                && currentZoom < 1.99f;
+    }
+
     private void refreshZoomUi(boolean syncSeek) {
+        if (mfsrBtn != null) {
+            boolean eff27m = isMfsr15xEffective();
+            mfsrBtn.setText(eff27m ? "27M" : "12M");
+            mfsrBtn.setBackground(pillBg(
+                    eff27m ? Color.parseColor("#00838F") : Color.parseColor("#212121"),
+                    eff27m ? Color.parseColor("#4DD0E1")
+                           : (mfsr15xEnabled ? Color.parseColor("#26A69A") : Color.parseColor("#37474F")),
+                    8));
+        }
         for (int i = 0; i < LENS_IDS.length && i < lensButtons.size(); i++) {
             boolean sel = LENS_IDS[i].equals(activeCameraId);
             lensButtons.get(i).setBackground(pillBg(
@@ -926,7 +934,7 @@ public class MainActivity extends Activity {
         float aSh = fullAiAlpha ? 1.0f : 0.85f;
         float aHi = fullAiAlpha ? 1.0f : 0.15f;
         int framesToShoot = resolveBurstFrames();
-        if (camera.triggerBurstCapture(framesToShoot, aSh, aHi, currentHdrHeadroom, saveDng, mfsr15xEnabled)) {
+        if (camera.triggerBurstCapture(framesToShoot, aSh, aHi, currentHdrHeadroom, saveDng, isMfsr15xEffective())) {
             updateShutterState();
         }
     }
