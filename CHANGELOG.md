@@ -5,11 +5,48 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
 ## [Unreleased]
 
 ### Planned
-- Phase 3 (`docs/01-phase3-handover.md`):
-  - **3A**: `engine/api/raw_pipe_api.h` C ABI, in-memory `uint16` OpenCL upload, standalone `com.sm8650.openisp` MVP app (Day-0 `untrusted_app` linker namespace gate + persistent `Engine` + `CaptureQueue` + minimal sRGB JPG & optional 16-bit DNG).
-  - **3B**: Natural linear-feel **ISO 21496-1** HDR JPEG inspired by **Hasselblad Natural Colour Solution (HNCS)** tonal/color principles (`LSC` + Android `Gainmap`).
-  - **3C**: Film simulation mode reusing **SpectraLab** (Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette, unified GLES preview & final pass).
-  - **3D (last)**: Minimal Camera2 + `MediaRecorder` `VIDEO` slot.
+- **Phase 3C (`SpectraLab` Film Simulation)** & **Phase 3D (`VIDEO` slot)**:
+  - Film simulation mode reusing **SpectraLab** (Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette, unified GLES preview & final pass).
+  - Minimal Camera2 + `MediaRecorder` `VIDEO` slot.
+
+## [1.0.0] - 2026-12-24
+
+### Added
+- **1.5× (27MP, `6000×4500`) Handheld Sub-Pixel MFSR Default Mode** (`eff372f`, `ab02b4a`, `reports/mfsr_1_5x_27mp.md`):
+  - Adreno 750 OpenCL `mfsr_splat_1_5x` (Wronski structure-tensor anisotropic kernel + noise-calibrated zero-ghosting robustness) and `mfsr_detail_gate_1_5x` (5×5 Gaussian detail extraction + multi-frame SNR gate, returning `54 MB` `int16` detail + `27 MB` `uint8` gate).
+  - Stage 3 5-thread strip-tiled Catmull-Rom upsampling + SNR-gated Laplacian detail replacement in `engine/develop/hdr_iso21496.cpp` (`[TEST 17]`: `flat_seam=0`, `tex_grad=728.0`, `flat_grad=0.0`), yielding `+10.8%–12.4%` `lap_hf` on 1.0× bursts with `0.0%–0.1%` `chroma_hf` change.
+  - Seamless zoom-adaptive switching in `MainActivity.java`: auto-enables `27M` on `CAM_MAIN` at `1.0×–1.99×` (`4500×6000` at `1.0×`, `3996×3000` at `1.5×`), silently falls back to `12M` on `≥ 2.0× ISZ` / `0.7× UW` / Front while preserving user toggle preference (`27M / 12M` chip).
+- **Q1–Q4 Image Quality Optimization Suite** (`b967ec4`..`f506e85`):
+  - **Q1 (`reports/iq_q1_isz_npu_v1.md`)**: Extended `noise_synth.py` with 3×3 spatial-correlated noise & channel asymmetry, fine-tuned `PMRID_HP3_ISZ_v1` (`57.25 → 58.29 dB` val PSNR, `-6.2 to -12.4 dB` real 2.0× dark blotches), compiled `W8A16` HTP v75 binary (`1,794,048 B`, `70.46 dB` W8A16 PC verify), and added dual-context `ION_ZERO_COPY` switching in `QnnHtpRunner` (`0 ms` switch).
+  - **Q2 (`reports/iq_q2_hlrec_defringe.md`)**: Added chroma-aware `reconstruct_highlight_wb()` in Stage 3A/3B and luma-preserving highlight-edge purple/CA defringe in `rcd_demosaic.cpp` (`[TEST 14a/14b]`: `fringe_drop=77.5%`, `flower_keep=100.00%`, `seam=0.00e+00`).
+  - **Q3 (`reports/iq_q3_hdrplus_ettr.md`)**: Implemented Google HDR+ **Auto-ETTR** uniform underexposure (up to `-1.25 EV` at `ISO <= 200`) in `Camera2Controller.java`, linear exposure recovery (`exposure_scale` up to `4.0f`), and halo-free local shadow lift.
+  - **Q4 (`reports/iq_q4_handheld_mfsr.md`)**: Validated PC GPU Handheld MFSR on 4 real 8-frame bursts and ported parabolic sub-pixel alignment + 2D FFT Fourier phase-shift fusion (`HdrPlusConfig::enable_subpixel_mfsr`, `~8 ms` on Adreno 750, `[TEST 16]`).
+- **Stage 3 Tone & Physical Ultra HDR v2** (`570e177`, `e748932`):
+  - Upgraded Stage 3 analysis to anti-aliased `2×2` sub-grid sampling + 2-pass separable 5-tap log2 bilateral filter (`sigma_r = 1.6 EV`), C1-smooth monotonic shadow-lift rolloff (`[TEST 15b] max_drop=0`), subtle Base-Detail shadow micro-contrast, physical soft-knee HDR highlight curve, `99.5%` percentile `ratio_max`, and **`2.3 EV`** default HDR headroom.
+- **Engine & App Performance (`47c579c`)**:
+  - Foreground QoS / IO decoupling, 2-channel real-FFT Wiener merge, NEON Stage 2/3 paths, and dynamic HTP power management.
+- **50MP (`8000×6000`) RAW Probe Gate (`reports/50mp_m0_probe.md`)**:
+  - Documented `docs/plan-50mp-mode.md` and verified on Meizu 21 across 4 Camera2 configurations (`RAW_SENSOR` & `RAW10`, mixed & RAW-only sessions): HAL outputs `12MP` payload (`24 MB` / `15.12 MB`) in the top quarter of `8000×6000` buffers (**NO-GO**, probe hooks cleanly reverted).
+
+## [0.9.0-multi-lens] - 2026-12-23
+
+### Added
+- **Multi-Lens Support & `0.7×` Ultra-Wide ELD Calibration** (`50643d2`):
+  - Calibrated Cam 3 (`0.7× UW`) ELD noise profile (`manifests/uw_eld_noise_profile_0.7x.json`) and enabled independent `0.7× UW / 1.0× Main / Front` switching in `Camera2Controller` & `raw_pipe_api`.
+
+## [0.8.0 - 0.8.3] - 2026-12-22 ~ 2026-12-23
+
+### Added & Fixed
+- **`v0.8.0-isz-calib`** (`adbad40`): `2.0× ISZ` ELD noise calibration (`manifests/hp3_eld_noise_profile_2.0x.json`), dual-table `K-Sigma`, and preview layout aspect fix.
+- **`v0.8.1-rcd-isz-crop`** (`4c24d78`): RCD (Ratio Corrected Demosaicing) in WB domain, real HAL `iszActive` detection, and even-aligned digital zoom crop.
+- **`v0.8.2-isz-fcs-orient`** (`11f7ebe`): RCD 5×5 diagonal interpolation, luma-invariant chroma FCS, and auto sensor/device orientation rotation.
+- **`v0.8.3-highlight-magenta-fix`** (`eb0bbf6`): Stage 2 `uFxp_16` highlight ceiling fallback (`ks_safe`) and Stage 3 pre-LSC highlight magenta guard (`[TEST 13a–13c]`).
+
+## [0.6.0-phase3a - 0.7.1-phase3b-ux] - 2026-12-22
+
+### Added
+- **`v0.6.0-phase3a`** (`01c93d3`): `engine/api/raw_pipe_api.{h,cpp}` C ABI, in-memory `uint16` OpenCL upload, `DngCreator` memory patching, and standalone `com.sm8650.openisp` MVP app (`reports/phase3a-app-mvp-verification.md`).
+- **`v0.7.0-phase3b` & `v0.7.1-phase3b-ux`** (`093e3d1`..`bdb796d`): HNCS-inspired Linear Display P3 + **ISO 21496-1** Gain Map Ultra HDR JPEG (`reports/phase3b-hncs-hdr-verification.md`), Pro manual exposure/AF-AE tap UX, and Dynamic `COLOR_CORRECTION_TRANSFORM`.
 
 ## [0.5.0] - 2026-12-22
 
