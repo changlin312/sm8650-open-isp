@@ -177,6 +177,7 @@ public final class Camera2Controller {
     private float burstEttrGain = 1.0f;
     private double burstMeteredProduct = 0.0;
     private boolean burstSaveDng = false;
+    private boolean burstMfsr15x = true;
 
     private ByteBuffer[] burstBuffers;
     private int[] burstRowStrides;
@@ -1033,6 +1034,16 @@ public final class Camera2Controller {
             float alphaHighlight,
             float hdrHeadroomStops,
             boolean saveDng) {
+        return triggerBurstCapture(frameCount, alphaShadow, alphaHighlight, hdrHeadroomStops, saveDng, true);
+    }
+
+    public boolean triggerBurstCapture(
+            int frameCount,
+            float alphaShadow,
+            float alphaHighlight,
+            float hdrHeadroomStops,
+            boolean saveDng,
+            boolean mfsr15x) {
         if (isCapturingBurst || cameraDevice == null || captureSession == null || characteristics == null) {
             return false;
         }
@@ -1146,6 +1157,7 @@ public final class Camera2Controller {
             burstEttrGain = plannedEttrGain;
             burstMeteredProduct = meteredProduct;
             burstSaveDng = saveDng;
+            burstMfsr15x = mfsr15x;
 
             burstBuffers = new ByteBuffer[frameCount];
             burstRowStrides = new int[frameCount];
@@ -1473,6 +1485,7 @@ public final class Camera2Controller {
                         burstHdrHeadroomStops,
                         burstPostRawBoost,
                         burstSaveDng && burstDngTemplate != null,
+                        burstMfsr15x,
                         burstDngTemplate,
                         burstStartMs,
                         () -> releaseRawBuffers(bufs));

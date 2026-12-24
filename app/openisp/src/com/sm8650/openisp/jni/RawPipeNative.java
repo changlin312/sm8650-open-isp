@@ -54,6 +54,7 @@ public final class RawPipeNative {
             float hdrHeadroomStops,
             float postRawBoost,
             boolean saveDng,
+            boolean mfsr15x,
             byte[] dngTemplateBytes,
             ByteBuffer outRgbaBuf,
             ByteBuffer outGainmapBuf,

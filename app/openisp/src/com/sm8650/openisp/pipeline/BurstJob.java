@@ -32,6 +32,7 @@ public final class BurstJob {
     public final float hdrHeadroomStops;
     public final float postRawBoost;
     public final boolean saveDng;
+    public final boolean mfsr15x;
     public final byte[] dngTemplateBytes;
     public final long captureTimeMs;
     public final Runnable onReleaseFrameBuffers;
@@ -72,7 +73,7 @@ public final class BurstJob {
                 cfaId, iso, exposureNs, zoomRatio, displayZoom, iszActive, profileSlot, cameraId,
                 digitalCropZoom, asShotNeutral, colorMatrix1, colorMatrix2, colorCorrectionTransform,
                 lscMapBuf, lscW, lscH, orientationDeg, alphaShadow, alphaHighlight, hdrHeadroomStops,
-                postRawBoost, saveDng, dngTemplateBytes, captureTimeMs, null);
+                postRawBoost, saveDng, true, dngTemplateBytes, captureTimeMs, null);
     }
 
     public BurstJob(
@@ -105,6 +106,7 @@ public final class BurstJob {
             float hdrHeadroomStops,
             float postRawBoost,
             boolean saveDng,
+            boolean mfsr15x,
             byte[] dngTemplateBytes,
             long captureTimeMs,
             Runnable onReleaseFrameBuffers) {
@@ -137,6 +139,7 @@ public final class BurstJob {
         this.hdrHeadroomStops = hdrHeadroomStops;
         this.postRawBoost = postRawBoost;
         this.saveDng = saveDng;
+        this.mfsr15x = mfsr15x;
         this.dngTemplateBytes = dngTemplateBytes;
         this.captureTimeMs = captureTimeMs;
         this.onReleaseFrameBuffers = onReleaseFrameBuffers;

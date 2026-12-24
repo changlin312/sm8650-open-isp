@@ -16,6 +16,16 @@ struct HdrPlusConfig {
     float wiener_c = 8.0f;
     int max_shift = 64;
     bool enable_subpixel_mfsr = true;  // Q4: parabolic sub-pixel align + Fourier phase-shift fusion
+    bool enable_mfsr_1_5x = false;     // 1.5x (27MP, 6000x4500) SNR-gated MFSR detail output
+    float mfsr_asn[3] = {0.5f, 1.0f, 0.6f};
+};
+
+struct Mfsr15xDetailOutput {
+    int out_w = 0;
+    int out_h = 0;
+    std::vector<int16_t> detail_y_q14; // signed fixed-point (scale 1/16384)
+    std::vector<uint8_t> gate_u8;      // SNR + robustness gate [0..255]
+    double mfsr_ms = 0.0;
 };
 
 struct RawU16FrameDesc {
@@ -68,7 +78,8 @@ public:
                           std::vector<float>& merged_bayer,
                           float& out_n_eff,
                           MergeTimings& timings,
-                          std::string* err = nullptr);
+                          std::string* err = nullptr,
+                          Mfsr15xDetailOutput* out_mfsr = nullptr);
 
     // Exact CPU reference implementation (used for host unit tests & fallback).
     static bool merge_cpu(const std::vector<RawImage>& frames,
@@ -108,6 +119,8 @@ private:
     cl_kernel k_npow_ = nullptr;
     cl_kernel k_wiener_ = nullptr;
     cl_kernel k_unpack_ = nullptr;
+    cl_kernel k_mfsr_splat_ = nullptr;
+    cl_kernel k_mfsr_detail_ = nullptr;
     bool cl_ready_ = false;
     std::string device_name_;
 
@@ -127,6 +140,11 @@ private:
     cl_mem d_shifts_dx_ = nullptr;
     cl_mem d_shifts_sub_dy_ = nullptr;
     cl_mem d_shifts_sub_dx_ = nullptr;
+    int buf_mfsr_h_ = 0, buf_mfsr_w_ = 0;
+    cl_mem d_mfsr_y_ = nullptr;
+    cl_mem d_mfsr_gw_ = nullptr;
+    cl_mem d_mfsr_detail_i16_ = nullptr;
+    cl_mem d_mfsr_gate_u8_ = nullptr;
     std::vector<cl_mem> ref_pyr_;
     std::vector<cl_mem> alt_pyr_;
     std::vector<int> pyr_h_;

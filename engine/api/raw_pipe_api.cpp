@@ -366,6 +366,11 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     s1_np_b = (descs[0].noise_profile[1] + descs[0].noise_profile[3] + descs[0].noise_profile[5]) / 3.0f;
 
     sm8650::HdrPlusConfig hcfg;
+    const bool want_mfsr_1_5x = (cfg->mfsr_1_5x != 0 && cfg->mode == RAW_PIPE_MODE_STANDARD_HDR &&
+                                 num_frames >= 2 && handle->opencl_ok);
+    hcfg.enable_mfsr_1_5x = want_mfsr_1_5x;
+    std::memcpy(hcfg.mfsr_asn, cfg->as_shot_neutral, sizeof(hcfg.mfsr_asn));
+    sm8650::Mfsr15xDetailOutput mfsr_out;
     sm8650::MergeTimings mt;
     std::vector<float>& merged_bayer = handle->scratch_merged_bayer;
     float n_eff = 1.0f;
@@ -374,7 +379,8 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     bool ok_merge = false;
     if (handle->opencl_ok) {
         ok_merge = handle->merger.merge_opencl_u16(descs.data(), num_frames, hcfg,
-                                                   merged_bayer, n_eff, mt, &err);
+                                                   merged_bayer, n_eff, mt, &err,
+                                                   want_mfsr_1_5x ? &mfsr_out : nullptr);
         if (!ok_merge) {
             OPENISP_LOGW("OpenCL u16 merge failed (%s); falling back to CPU", err.c_str());
             err.clear();
@@ -572,7 +578,14 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     float p3_mat_log[9] = {};
     if (cfg->mode == RAW_PIPE_MODE_STANDARD_HDR) {
         auto t_s3 = Clock::now();
-        const size_t rgba_bytes = n_px * 4;
+        const bool mfsr_active = (want_mfsr_1_5x &&
+                                  !mfsr_out.detail_y_q14.empty() &&
+                                  !mfsr_out.gate_u8.empty() &&
+                                  mfsr_out.out_w == (((img_w * 3) / 2) & ~1) &&
+                                  mfsr_out.out_h == (((img_h * 3) / 2) & ~1));
+        const int max_dev_w = mfsr_active ? mfsr_out.out_w : img_w;
+        const int max_dev_h = mfsr_active ? mfsr_out.out_h : img_h;
+        const size_t rgba_bytes = static_cast<size_t>(max_dev_w) * static_cast<size_t>(max_dev_h) * 4;
         const bool use_ext_rgba = (cfg->ext_rgba8_out != nullptr && cfg->ext_rgba8_cap >= rgba_bytes);
         uint8_t* rgba_out = use_ext_rgba ? cfg->ext_rgba8_out : static_cast<uint8_t*>(std::malloc(rgba_bytes));
         if (!rgba_out) {
@@ -584,7 +597,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         uint8_t* gm_out = nullptr;
         bool use_ext_gm = false;
         if (want_gm) {
-            const size_t gm_bytes = static_cast<size_t>(img_w / 2) * static_cast<size_t>(img_h / 2);
+            const size_t gm_bytes = static_cast<size_t>(max_dev_w / 2) * static_cast<size_t>(max_dev_h / 2);
             use_ext_gm = (cfg->ext_gainmap_out != nullptr && cfg->ext_gainmap_cap >= gm_bytes);
             gm_out = use_ext_gm ? cfg->ext_gainmap_out : static_cast<uint8_t*>(std::malloc(gm_bytes));
             if (!gm_out) {
@@ -622,6 +635,12 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
             hp.defringe_strength = (active_slot == 2) ? 0.85f : 0.75f;
         }
         fcs_log = hp.fcs_strength;
+        if (mfsr_active) {
+            hp.mfsr_detail_y_q14 = mfsr_out.detail_y_q14.data();
+            hp.mfsr_gate_u8 = mfsr_out.gate_u8.data();
+            hp.mfsr_w = mfsr_out.out_w;
+            hp.mfsr_h = mfsr_out.out_h;
+        }
 
         int ow = 0, oh = 0;
         sm8650::HdrGainMapMeta gm_meta;
@@ -699,9 +718,11 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                          : ((ccm_mode_used == 2) ? "DNG_CM1_CM2_BRADFORD"
                          : ((ccm_mode_used == 0) ? "IDENTITY" : "N/A"));
     (void)ccm_name;
-    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s npu_model=%s slot=%d isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] s2_tiles=%zu/%zu n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
+    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s npu_model=%s slot=%d isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f mfsr15=%d(%.1fms) out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] s2_tiles=%zu/%zu n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
                  "alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
-                 img_w, img_h, num_frames, profile_tag, npu_model_tag, active_slot, cfg->isz_mode, cfg->zoom_ratio, eff_dz, fcs_log, out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b,
+                 img_w, img_h, num_frames, profile_tag, npu_model_tag, active_slot, cfg->isz_mode, cfg->zoom_ratio, eff_dz, fcs_log,
+                 (!mfsr_out.detail_y_q14.empty()) ? 1 : 0, mfsr_out.mfsr_ms,
+                 out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b,
                  ks_safe.ramp_start, ks_safe.ramp_end, s2_active_tiles, s2_total_tiles, n_eff, ccm_name,
                  p3_mat_log[0], p3_mat_log[1], p3_mat_log[2],
                  p3_mat_log[0], p3_mat_log[4], p3_mat_log[8],

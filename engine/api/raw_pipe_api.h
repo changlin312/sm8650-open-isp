@@ -62,7 +62,8 @@ typedef struct {
     int32_t isz_mode;               // 0 = auto (zoom_ratio >= 1.99f), 1 = force 1.0x, 2 = force 2.0x ISZ
     float digital_zoom;             // remaining digital crop zoom (>= 1.0f); Stage 3 JPEG/GainMap only
     int32_t profile_slot;           // 0 = 1.0x main (default), 1 = 2.0x ISZ, 2 = 0.7x UW (Cam 3)
-    uint8_t* ext_rgba8_out;         // optional caller-owned output buffer (eliminates 48 MB malloc+memcpy)
+    int32_t mfsr_1_5x;              // 1 = enable 1.5x (27MP) OpenCL MFSR detail + Stage 3 upsample
+    uint8_t* ext_rgba8_out;         // optional caller-owned output buffer (eliminates malloc+memcpy)
     size_t ext_rgba8_cap;
     uint8_t* ext_gainmap_out;       // optional caller-owned gainmap buffer (eliminates 3 MB malloc+memcpy)
     size_t ext_gainmap_cap;

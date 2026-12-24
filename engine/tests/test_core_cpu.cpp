@@ -1224,6 +1224,80 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 17. Stage 3 1.5x MFSR strip-tiled upsampling + detail injection + GainMap & zero-seam check
+    {
+        const int W = 320, H = 240;
+        const int MW = (W * 3) / 2, MH = (H * 3) / 2; // 480x360
+        std::vector<float> bayer(static_cast<size_t>(W) * H, 0.25f);
+        // Smooth flat region on left half (x < 160), vertical edge + texture on right half (x >= 160)
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                if (x >= 160) {
+                    bayer[y * W + x] = 0.25f + 0.12f * std::sin(0.5 * x) * std::cos(0.35 * y);
+                }
+            }
+        }
+        std::vector<int16_t> det_q14(static_cast<size_t>(MW) * MH, 0);
+        std::vector<uint8_t> gate_u8(static_cast<size_t>(MW) * MH, 0);
+        for (int y = 0; y < MH; ++y) {
+            for (int x = 0; x < MW; ++x) {
+                if (x >= 240) {
+                    float d = 0.06f * std::sin(1.2f * x) * std::cos(0.9f * y);
+                    det_q14[y * MW + x] = static_cast<int16_t>(std::lround(d * 16384.0f));
+                    gate_u8[y * MW + x] = 240;
+                }
+            }
+        }
+        sm8650::HdrDevelopParams hp;
+        hp.width = W;
+        hp.height = H;
+        hp.cfa_id = 0;
+        hp.orientation_deg = 90;
+        hp.hdr_headroom_stops = 2.3f;
+        hp.as_shot_neutral[0] = 0.6f; hp.as_shot_neutral[1] = 1.0f; hp.as_shot_neutral[2] = 0.6f;
+        hp.mfsr_w = MW;
+        hp.mfsr_h = MH;
+        hp.mfsr_detail_y_q14 = det_q14.data();
+        hp.mfsr_gate_u8 = gate_u8.data();
+
+        std::vector<uint8_t> rgba(static_cast<size_t>(MW) * MH * 4, 0);
+        std::vector<uint8_t> gm(static_cast<size_t>(MW / 2) * (MH / 2), 0);
+        int ow = 0, oh = 0;
+        sm8650::HdrGainMapMeta gm_meta;
+        if (!sm8650::develop_stage3_hncs_hdr(bayer.data(), hp, rgba.data(), ow, oh, gm.data(), gm_meta)) {
+            std::fprintf(stderr, "[FAIL] TEST 17 develop_stage3_hncs_hdr 1.5x failed\n");
+            return 51;
+        }
+        if (ow != MH || oh != MW || gm_meta.gainmap_w != MH / 2 || gm_meta.gainmap_h != MW / 2) {
+            std::fprintf(stderr, "[FAIL] TEST 17 unexpected 1.5x output dims %dx%d gm=%dx%d\n",
+                         ow, oh, gm_meta.gainmap_w, gm_meta.gainmap_h);
+            return 52;
+        }
+        // Check strip boundary continuity at oy=96 (x-coord = MH - 1 - 96 in rot=90) on flat region
+        int seam_diff = 0;
+        for (int ox = 20; ox < 180; ++ox) {
+            int p0 = rgba[(static_cast<size_t>(ox) * ow + (MH - 1 - 95)) * 4 + 1];
+            int p1 = rgba[(static_cast<size_t>(ox) * ow + (MH - 1 - 96)) * 4 + 1];
+            seam_diff = std::max(seam_diff, std::abs(p0 - p1));
+        }
+        // Check textured region has higher variance than flat region
+        double var_flat = 0.0, var_tex = 0.0;
+        for (int oy = 40; oy < 120; ++oy) {
+            int p_f = rgba[(static_cast<size_t>(40) * ow + (MH - 1 - oy)) * 4 + 1];
+            int p_f2 = rgba[(static_cast<size_t>(40) * ow + (MH - 1 - oy - 1)) * 4 + 1];
+            var_flat += std::abs(p_f - p_f2);
+            int p_t = rgba[(static_cast<size_t>(300) * ow + (MH - 1 - oy)) * 4 + 1];
+            int p_t2 = rgba[(static_cast<size_t>(300) * ow + (MH - 1 - oy - 1)) * 4 + 1];
+            var_tex += std::abs(p_t - p_t2);
+        }
+        std::printf("[TEST 17] Stage 3 1.5x MFSR (rot=90): out=%dx%d gm=%dx%d flat_seam=%d tex_grad=%.1f flat_grad=%.1f\n",
+                    ow, oh, gm_meta.gainmap_w, gm_meta.gainmap_h, seam_diff, var_tex, var_flat);
+        if (seam_diff > 2 || var_tex <= var_flat * 4.0) {
+            std::fprintf(stderr, "[FAIL] TEST 17 1.5x MFSR strip seam or texture check failed\n");
+            return 53;
+        }
+    }
+
     std::printf("\n[ALL HOST CORE TESTS PASSED]\n");
     return 0;
 }
