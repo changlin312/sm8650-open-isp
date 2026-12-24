@@ -65,7 +65,7 @@ public class MainActivity extends Activity {
     private static final float[] ZOOM_PRESETS_MAIN = {1.0f, 2.0f, 5.0f};
     private static final float[] ZOOM_PRESETS_OTHER = {1.0f, 1.5f, 2.0f};
     private static final int[] FRAME_OPTIONS = {0, 8, 6, 4};  // 0 = Auto (ISO-adaptive, min 4f)
-    private static final float[] HDR_STOPS_OPTIONS = {1.8f, 2.0f, 1.5f, 0.0f};
+    private static final float[] HDR_STOPS_OPTIONS = {2.3f, 2.8f, 1.8f, 0.0f};
     private static final String[] MODES = {"STANDARD", "FILM", "VIDEO"};
 
     private static final int DRAWER_NONE = 0;
@@ -314,7 +314,7 @@ public class MainActivity extends Activity {
             prefs.edit().putBoolean(PREF_SAVE_DNG, saveDng).apply();
             refreshAllUi();
         });
-        hdrBtn = makeChip("HDR:1.8", v -> {
+        hdrBtn = makeChip("HDR:2.3", v -> {
             hdrOptionIdx = (hdrOptionIdx + 1) % HDR_STOPS_OPTIONS.length;
             currentHdrHeadroom = HDR_STOPS_OPTIONS[hdrOptionIdx];
             refreshAllUi();
