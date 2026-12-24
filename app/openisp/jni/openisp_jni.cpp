@@ -193,6 +193,22 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     pcfg.post_raw_boost = post_raw_boost;
     pcfg.save_dng = (save_dng && j_dng_template != nullptr) ? 1 : 0;
 
+    // Zero-copy direct write into caller's reusable DirectByteBuffers (eliminates 48+3 MB malloc+memcpy)
+    auto* dst_rgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(j_out_rgba_buf));
+    jlong dst_cap = env->GetDirectBufferCapacity(j_out_rgba_buf);
+    if (dst_rgba && dst_cap > 0) {
+        pcfg.ext_rgba8_out = dst_rgba;
+        pcfg.ext_rgba8_cap = static_cast<size_t>(dst_cap);
+    }
+    if (j_out_gainmap_buf) {
+        auto* dst_gm = static_cast<uint8_t*>(env->GetDirectBufferAddress(j_out_gainmap_buf));
+        jlong gm_cap = env->GetDirectBufferCapacity(j_out_gainmap_buf);
+        if (dst_gm && gm_cap > 0) {
+            pcfg.ext_gainmap_out = dst_gm;
+            pcfg.ext_gainmap_cap = static_cast<size_t>(gm_cap);
+        }
+    }
+
     RawPipeOutput out = {};
     char err[512] = {};
     int rc = raw_pipe_process_burst(h, views.data(), n_frames, &pcfg, &out, err, sizeof(err));
@@ -202,22 +218,22 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
         return nullptr;
     }
 
-    // Copy SDR RGBA8 into caller's reusable DirectByteBuffer
-    auto* dst_rgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(j_out_rgba_buf));
-    jlong dst_cap = env->GetDirectBufferCapacity(j_out_rgba_buf);
+    // Copy only if engine did not write directly into caller's DirectByteBuffer
     const size_t need_bytes = static_cast<size_t>(out.width) * static_cast<size_t>(out.height) * 4;
-    if (dst_rgba && out.sdr_rgba8_out && static_cast<jlong>(need_bytes) <= dst_cap) {
-        std::memcpy(dst_rgba, out.sdr_rgba8_out, need_bytes);
-    } else {
-        raw_pipe_free_output(&out);
-        throw_runtime_or_log(env, "nativeProcessBurst: output RGBA DirectByteBuffer too small");
-        return nullptr;
+    if (!out.ext_rgba8_used) {
+        if (dst_rgba && out.sdr_rgba8_out && static_cast<jlong>(need_bytes) <= dst_cap) {
+            std::memcpy(dst_rgba, out.sdr_rgba8_out, need_bytes);
+        } else {
+            raw_pipe_free_output(&out);
+            throw_runtime_or_log(env, "nativeProcessBurst: output RGBA DirectByteBuffer too small");
+            return nullptr;
+        }
     }
 
     jint dims[4] = {out.width, out.height, out.raw_width, out.raw_height};
     env->SetIntArrayRegion(j_out_dims, 0, 4, dims);
 
-    if (j_out_gainmap_buf && out.gainmap_r8_out && out.gainmap_w > 0 && out.gainmap_h > 0) {
+    if (!out.ext_gainmap_used && j_out_gainmap_buf && out.gainmap_r8_out && out.gainmap_w > 0 && out.gainmap_h > 0) {
         auto* dst_gm = static_cast<uint8_t*>(env->GetDirectBufferAddress(j_out_gainmap_buf));
         jlong gm_cap = env->GetDirectBufferCapacity(j_out_gainmap_buf);
         const size_t gm_bytes = static_cast<size_t>(out.gainmap_w) * static_cast<size_t>(out.gainmap_h);

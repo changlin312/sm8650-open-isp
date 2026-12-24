@@ -34,6 +34,7 @@ public final class BurstJob {
     public final boolean saveDng;
     public final byte[] dngTemplateBytes;
     public final long captureTimeMs;
+    public final Runnable onReleaseFrameBuffers;
 
     public BurstJob(
             ByteBuffer[] frameBuffers,
@@ -67,6 +68,46 @@ public final class BurstJob {
             boolean saveDng,
             byte[] dngTemplateBytes,
             long captureTimeMs) {
+        this(frameBuffers, width, height, rowStridesBytes, blackLevels, whiteLevel, noiseProfiles,
+                cfaId, iso, exposureNs, zoomRatio, displayZoom, iszActive, profileSlot, cameraId,
+                digitalCropZoom, asShotNeutral, colorMatrix1, colorMatrix2, colorCorrectionTransform,
+                lscMapBuf, lscW, lscH, orientationDeg, alphaShadow, alphaHighlight, hdrHeadroomStops,
+                postRawBoost, saveDng, dngTemplateBytes, captureTimeMs, null);
+    }
+
+    public BurstJob(
+            ByteBuffer[] frameBuffers,
+            int width,
+            int height,
+            int[] rowStridesBytes,
+            float[] blackLevels,
+            float whiteLevel,
+            float[] noiseProfiles,
+            int cfaId,
+            float iso,
+            long exposureNs,
+            float zoomRatio,
+            float displayZoom,
+            boolean iszActive,
+            int profileSlot,
+            String cameraId,
+            float digitalCropZoom,
+            float[] asShotNeutral,
+            float[] colorMatrix1,
+            float[] colorMatrix2,
+            float[] colorCorrectionTransform,
+            ByteBuffer lscMapBuf,
+            int lscW,
+            int lscH,
+            int orientationDeg,
+            float alphaShadow,
+            float alphaHighlight,
+            float hdrHeadroomStops,
+            float postRawBoost,
+            boolean saveDng,
+            byte[] dngTemplateBytes,
+            long captureTimeMs,
+            Runnable onReleaseFrameBuffers) {
         this.frameBuffers = frameBuffers;
         this.width = width;
         this.height = height;
@@ -98,5 +139,6 @@ public final class BurstJob {
         this.saveDng = saveDng;
         this.dngTemplateBytes = dngTemplateBytes;
         this.captureTimeMs = captureTimeMs;
+        this.onReleaseFrameBuffers = onReleaseFrameBuffers;
     }
 }

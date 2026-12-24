@@ -5,14 +5,18 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.ColorSpace;
 import android.graphics.Gainmap;
+import android.graphics.Paint;
+import android.graphics.Rect;
 import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.ParcelFileDescriptor;
+import android.os.Process;
 import android.provider.MediaStore;
 import android.util.Log;
 
@@ -45,21 +49,33 @@ public final class CaptureQueue {
     private final Listener listener;
     private final HandlerThread workerThread;
     private final Handler workerHandler;
+    private final HandlerThread ioThread;
+    private final Handler ioHandler;
     private final AtomicInteger inFlight = new AtomicInteger(0);
 
     private long handle = 0L;
     private volatile boolean engineReady = false;
-    private ByteBuffer reusableRgbaBuf = null;
-    private int reusableRgbaCap = 0;
-    private ByteBuffer reusableGmBuf = null;
-    private int reusableGmCap = 0;
+    private volatile boolean gainmapVerifiedOnce = false;
+
+    // 2-slot ping-pong output buffers so OpenISP-Engine overlaps with OpenISP-IO JPEG/DNG save
+    private final Object[] slotLocks = new Object[]{new Object(), new Object()};
+    private final ByteBuffer[] reusableRgbaBufs = new ByteBuffer[2];
+    private final int[] reusableRgbaCaps = new int[2];
+    private final ByteBuffer[] reusableGmBufs = new ByteBuffer[2];
+    private final int[] reusableGmCaps = new int[2];
+    private int nextSlot = 0;
 
     public CaptureQueue(Context context, Listener listener) {
         this.appCtx = context.getApplicationContext();
         this.listener = listener;
-        this.workerThread = new HandlerThread("OpenISP-Engine");
+        // LESS_FAVORABLE (+1) keeps compute on A720 perf cores while always yielding to UI (-4) & Camera2 (-1)
+        this.workerThread = new HandlerThread("OpenISP-Engine", Process.THREAD_PRIORITY_LESS_FAVORABLE);
         this.workerThread.start();
         this.workerHandler = new Handler(this.workerThread.getLooper());
+
+        this.ioThread = new HandlerThread("OpenISP-IO", Process.THREAD_PRIORITY_BACKGROUND);
+        this.ioThread.start();
+        this.ioHandler = new Handler(this.ioThread.getLooper());
     }
 
     public void initAsync(boolean runSelfTest) {
@@ -131,62 +147,106 @@ public final class CaptureQueue {
     }
 
     private void processJob(BurstJob job) {
+        final int slot = nextSlot;
+        nextSlot = (nextSlot + 1) & 1;
+        boolean handedToIo = false;
         try {
-            int needBytes = job.width * job.height * 4;
-            if (reusableRgbaBuf == null || reusableRgbaCap < needBytes) {
-                reusableRgbaBuf = ByteBuffer.allocateDirect(needBytes);
-                reusableRgbaCap = needBytes;
+            final ByteBuffer rgbaBuf;
+            final ByteBuffer gmBuf;
+            final int[] outDims = new int[4];
+            final float[] outGmParams = new float[8];
+            final double[] outTimings = new double[10];
+            final byte[] dngBytes;
+            final double jniWallMs;
+
+            synchronized (slotLocks[slot]) {
+                int needBytes = job.width * job.height * 4;
+                if (reusableRgbaBufs[slot] == null || reusableRgbaCaps[slot] < needBytes) {
+                    reusableRgbaBufs[slot] = ByteBuffer.allocateDirect(needBytes);
+                    reusableRgbaCaps[slot] = needBytes;
+                }
+                rgbaBuf = reusableRgbaBufs[slot];
+                rgbaBuf.clear();
+
+                int needGmBytes = (job.width / 2) * (job.height / 2);
+                if (job.hdrHeadroomStops > 0.01f &&
+                        (reusableGmBufs[slot] == null || reusableGmCaps[slot] < needGmBytes)) {
+                    reusableGmBufs[slot] = ByteBuffer.allocateDirect(needGmBytes);
+                    reusableGmCaps[slot] = needGmBytes;
+                }
+                gmBuf = (job.hdrHeadroomStops > 0.01f) ? reusableGmBufs[slot] : null;
+                if (gmBuf != null) gmBuf.clear();
+
+                long tJni0 = System.nanoTime();
+                try {
+                    dngBytes = RawPipeNative.nativeProcessBurst(
+                            handle,
+                            job.frameBuffers,
+                            job.width,
+                            job.height,
+                            job.rowStridesBytes,
+                            job.blackLevels,
+                            job.whiteLevel,
+                            job.noiseProfiles,
+                            job.cfaId,
+                            job.iso,
+                            job.zoomRatio,
+                            job.iszActive,
+                            job.profileSlot,
+                            job.digitalCropZoom,
+                            job.asShotNeutral,
+                            job.colorMatrix1,
+                            job.colorMatrix2,
+                            job.colorCorrectionTransform,
+                            job.lscMapBuf,
+                            job.lscW,
+                            job.lscH,
+                            job.orientationDeg,
+                            job.alphaShadow,
+                            job.alphaHighlight,
+                            job.hdrHeadroomStops,
+                            job.postRawBoost,
+                            job.saveDng,
+                            job.dngTemplateBytes,
+                            rgbaBuf,
+                            gmBuf,
+                            outDims,
+                            outGmParams,
+                            outTimings);
+                } finally {
+                    // Return RAW DirectByteBuffers to Camera2Controller pool immediately
+                    if (job.onReleaseFrameBuffers != null) {
+                        job.onReleaseFrameBuffers.run();
+                    }
+                }
+                jniWallMs = (System.nanoTime() - tJni0) / 1e6;
             }
-            reusableRgbaBuf.clear();
 
-            int needGmBytes = (job.width / 2) * (job.height / 2);
-            if (job.hdrHeadroomStops > 0.01f && (reusableGmBuf == null || reusableGmCap < needGmBytes)) {
-                reusableGmBuf = ByteBuffer.allocateDirect(needGmBytes);
-                reusableGmCap = needGmBytes;
+            handedToIo = true;
+            ioHandler.post(() -> encodeAndSaveOnIo(
+                    slot, job, rgbaBuf, gmBuf, dngBytes, outDims, outGmParams, outTimings, jniWallMs));
+        } catch (Throwable t) {
+            Log.e(TAG, "Burst processing failed", t);
+            if (listener != null) listener.onShotFailed(t.getMessage());
+        } finally {
+            if (!handedToIo) {
+                int rem = inFlight.decrementAndGet();
+                if (listener != null) listener.onQueueChanged(rem);
             }
-            if (reusableGmBuf != null) reusableGmBuf.clear();
+        }
+    }
 
-            int[] outDims = new int[4];
-            float[] outGmParams = new float[8];
-            double[] outTimings = new double[10];
-
-            long tJni0 = System.nanoTime();
-            byte[] dngBytes = RawPipeNative.nativeProcessBurst(
-                    handle,
-                    job.frameBuffers,
-                    job.width,
-                    job.height,
-                    job.rowStridesBytes,
-                    job.blackLevels,
-                    job.whiteLevel,
-                    job.noiseProfiles,
-                    job.cfaId,
-                    job.iso,
-                    job.zoomRatio,
-                    job.iszActive,
-                    job.profileSlot,
-                    job.digitalCropZoom,
-                    job.asShotNeutral,
-                    job.colorMatrix1,
-                    job.colorMatrix2,
-                    job.colorCorrectionTransform,
-                    job.lscMapBuf,
-                    job.lscW,
-                    job.lscH,
-                    job.orientationDeg,
-                    job.alphaShadow,
-                    job.alphaHighlight,
-                    job.hdrHeadroomStops,
-                    job.postRawBoost,
-                    job.saveDng,
-                    job.dngTemplateBytes,
-                    reusableRgbaBuf,
-                    job.hdrHeadroomStops > 0.01f ? reusableGmBuf : null,
-                    outDims,
-                    outGmParams,
-                    outTimings);
-            double jniWallMs = (System.nanoTime() - tJni0) / 1e6;
-
+    private void encodeAndSaveOnIo(
+            int slot,
+            BurstJob job,
+            ByteBuffer rgbaBuf,
+            ByteBuffer gmBuf,
+            byte[] dngBytes,
+            int[] outDims,
+            float[] outGmParams,
+            double[] outTimings,
+            double jniWallMs) {
+        try {
             int sdrW = outDims[0];
             int sdrH = outDims[1];
             int gmW = Math.round(outGmParams[0]);
@@ -198,7 +258,7 @@ public final class CaptureQueue {
             float gmEpsHdr = outGmParams[6];
             float gmHeadroomStops = outGmParams[7];
             boolean hasHdrGainmap = Build.VERSION.SDK_INT >= 34 && gmW > 0 && gmH > 0
-                    && reusableGmBuf != null && gmRatioMax > 1.01f;
+                    && gmBuf != null && gmRatioMax > 1.01f;
 
             String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
                     .format(new Date(job.captureTimeMs));
@@ -208,19 +268,25 @@ public final class CaptureQueue {
                     stamp, lensTag, job.displayZoom, hasHdrGainmap ? "_HDR" : "_SDR");
 
             long tJpg0 = System.nanoTime();
-            reusableRgbaBuf.position(0);
-            reusableRgbaBuf.limit(sdrW * sdrH * 4);
-            Bitmap bmp = Bitmap.createBitmap(
-                    sdrW, sdrH, Bitmap.Config.ARGB_8888, false,
-                    ColorSpace.get(ColorSpace.Named.DISPLAY_P3));
-            bmp.copyPixelsFromBuffer(reusableRgbaBuf);
-
+            Bitmap bmp;
             Bitmap gmBmp = null;
-            if (hasHdrGainmap) {
-                reusableGmBuf.position(0);
-                reusableGmBuf.limit(gmW * gmH);
-                gmBmp = Bitmap.createBitmap(gmW, gmH, Bitmap.Config.ALPHA_8);
-                gmBmp.copyPixelsFromBuffer(reusableGmBuf);
+            synchronized (slotLocks[slot]) {
+                rgbaBuf.position(0);
+                rgbaBuf.limit(sdrW * sdrH * 4);
+                bmp = Bitmap.createBitmap(
+                        sdrW, sdrH, Bitmap.Config.ARGB_8888, false,
+                        ColorSpace.get(ColorSpace.Named.DISPLAY_P3));
+                bmp.copyPixelsFromBuffer(rgbaBuf);
+
+                if (hasHdrGainmap) {
+                    gmBuf.position(0);
+                    gmBuf.limit(gmW * gmH);
+                    gmBmp = Bitmap.createBitmap(gmW, gmH, Bitmap.Config.ALPHA_8);
+                    gmBmp.copyPixelsFromBuffer(gmBuf);
+                }
+            }
+
+            if (hasHdrGainmap && gmBmp != null) {
                 Gainmap gm = new Gainmap(gmBmp);
                 gm.setRatioMin(gmRatioMin, gmRatioMin, gmRatioMin);
                 gm.setRatioMax(gmRatioMax, gmRatioMax, gmRatioMax);
@@ -271,7 +337,7 @@ public final class CaptureQueue {
                     hasHdrGainmap ? "HDR " : "SDR ", gmHeadroomStops);
             if (listener != null) listener.onShotCompleted(uiSummary, savedUriHolder[0], thumb);
         } catch (Throwable t) {
-            Log.e(TAG, "Burst processing failed", t);
+            Log.e(TAG, "Burst IO save failed", t);
             if (listener != null) listener.onShotFailed(t.getMessage());
         } finally {
             int rem = inFlight.decrementAndGet();
@@ -286,10 +352,11 @@ public final class CaptureQueue {
             int side = Math.min(w, h);
             int x = (w - side) / 2;
             int y = (h - side) / 2;
-            Bitmap cropped = Bitmap.createBitmap(src, x, y, side, side);
-            Bitmap scaled = Bitmap.createScaledBitmap(cropped, sizePx, sizePx, true);
-            if (scaled != cropped) cropped.recycle();
-            return scaled;
+            Bitmap thumb = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(thumb);
+            Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+            canvas.drawBitmap(src, new Rect(x, y, x + side, y + side), new Rect(0, 0, sizePx, sizePx), paint);
+            return thumb;
         } catch (Throwable t) {
             Log.w(TAG, "Thumbnail generation failed: " + t.getMessage());
             return null;
@@ -352,22 +419,27 @@ public final class CaptureQueue {
             cr.update(uri, pub, null, null);
 
             if (hasGainmap && Build.VERSION.SDK_INT >= 34) {
-                try (InputStream is = cr.openInputStream(uri)) {
-                    if (is != null) {
-                        BitmapFactory.Options opts = new BitmapFactory.Options();
-                        opts.inSampleSize = 4;
-                        Bitmap check = BitmapFactory.decodeStream(is, null, opts);
-                        if (check != null) {
-                            outVerifiedGm[0] = check.hasGainmap();
-                            if (check.hasGainmap() && check.getGainmap() != null) {
-                                float[] rm = check.getGainmap().getRatioMax();
-                                if (rm != null && rm.length >= 1) outVerifiedRmax[0] = rm[0];
+                if (!gainmapVerifiedOnce) {
+                    try (InputStream is = cr.openInputStream(uri)) {
+                        if (is != null) {
+                            BitmapFactory.Options opts = new BitmapFactory.Options();
+                            opts.inSampleSize = 4;
+                            Bitmap check = BitmapFactory.decodeStream(is, null, opts);
+                            if (check != null) {
+                                outVerifiedGm[0] = check.hasGainmap();
+                                if (check.hasGainmap() && check.getGainmap() != null) {
+                                    float[] rm = check.getGainmap().getRatioMax();
+                                    if (rm != null && rm.length >= 1) outVerifiedRmax[0] = rm[0];
+                                    gainmapVerifiedOnce = true;
+                                }
+                                check.recycle();
                             }
-                            check.recycle();
                         }
+                    } catch (Exception e) {
+                        Log.w(TAG, "Gainmap decode verify failed: " + e.getMessage());
                     }
-                } catch (Exception e) {
-                    Log.w(TAG, "Gainmap decode verify failed: " + e.getMessage());
+                } else {
+                    outVerifiedGm[0] = true;
                 }
             }
             if (outUri != null && outUri.length > 0) outUri[0] = uri;
@@ -411,14 +483,22 @@ public final class CaptureQueue {
                 handle = 0L;
             }
             engineReady = false;
-            reusableRgbaBuf = null;
-            reusableRgbaCap = 0;
-            reusableGmBuf = null;
-            reusableGmCap = 0;
+            for (int s = 0; s < 2; s++) {
+                synchronized (slotLocks[s]) {
+                    reusableRgbaBufs[s] = null;
+                    reusableRgbaCaps[s] = 0;
+                    reusableGmBufs[s] = null;
+                    reusableGmCaps[s] = 0;
+                }
+            }
         });
         workerThread.quitSafely();
+        ioThread.quitSafely();
         try {
             workerThread.join(2000);
+        } catch (InterruptedException ignored) {}
+        try {
+            ioThread.join(2000);
         } catch (InterruptedException ignored) {}
     }
 }

@@ -28,6 +28,7 @@ import android.media.ImageReader;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Process;
 import android.util.Log;
 import android.util.Pair;
 import android.util.Range;
@@ -46,6 +47,7 @@ import com.sm8650.openisp.pipeline.BurstJob;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -189,6 +191,39 @@ public final class Camera2Controller {
 
     private final Map<Long, Image> pendingImages = new ConcurrentHashMap<>();
     private final Map<Long, TotalCaptureResult> pendingResults = new ConcurrentHashMap<>();
+
+    // Reusable DirectByteBuffer pool for burst RAW frames (eliminates 192 MB native alloc/GC per shot)
+    private static final int MAX_POOLED_RAW_BUFS = 16;
+    private final Object rawPoolLock = new Object();
+    private final ArrayDeque<ByteBuffer> rawBufPool = new ArrayDeque<>();
+    private int rawBufPoolCap = 0;
+
+    private ByteBuffer acquireRawBuffer(int totalBytes) {
+        synchronized (rawPoolLock) {
+            if (rawBufPoolCap != totalBytes) {
+                rawBufPool.clear();
+                rawBufPoolCap = totalBytes;
+            }
+            ByteBuffer reused = rawBufPool.pollFirst();
+            if (reused != null) {
+                reused.clear();
+                return reused;
+            }
+        }
+        return ByteBuffer.allocateDirect(totalBytes);
+    }
+
+    private void releaseRawBuffers(ByteBuffer[] bufs) {
+        if (bufs == null) return;
+        synchronized (rawPoolLock) {
+            for (ByteBuffer b : bufs) {
+                if (b != null && b.capacity() == rawBufPoolCap && rawBufPool.size() < MAX_POOLED_RAW_BUFS) {
+                    b.clear();
+                    rawBufPool.offerLast(b);
+                }
+            }
+        }
+    }
 
     private final View.OnLayoutChangeListener parentLayoutListener =
             (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
@@ -337,12 +372,12 @@ public final class Camera2Controller {
 
     public void start() {
         if (camThread != null) return;
-        camThread = new HandlerThread("OpenISP-Cam");
+        camThread = new HandlerThread("OpenISP-Cam", Process.THREAD_PRIORITY_MORE_FAVORABLE);
         camThread.start();
         camHandler = new Handler(camThread.getLooper());
         camExecutor = camHandler::post;
 
-        copyThread = new HandlerThread("OpenISP-Copy");
+        copyThread = new HandlerThread("OpenISP-Copy", Process.THREAD_PRIORITY_DEFAULT);
         copyThread.start();
         copyHandler = new Handler(copyThread.getLooper());
 
@@ -380,6 +415,10 @@ public final class Camera2Controller {
             pendingResults.clear();
         }
         isCapturingBurst = false;
+        synchronized (rawPoolLock) {
+            rawBufPool.clear();
+            rawBufPoolCap = 0;
+        }
 
         if (camThread != null) {
             camThread.quitSafely();
@@ -1162,6 +1201,10 @@ public final class Camera2Controller {
         } catch (Exception e) {
             Log.e(TAG, "captureBurst failed", e);
             isCapturingBurst = false;
+        synchronized (rawPoolLock) {
+            rawBufPool.clear();
+            rawBufPoolCap = 0;
+        }
             listener.onBurstCaptureFailed("captureBurst failed: " + e.getMessage());
             return false;
         }
@@ -1231,7 +1274,7 @@ public final class Camera2Controller {
             int tightRowBytes = w * 2;
             int totalBytes = tightRowBytes * h;
 
-            ByteBuffer dst = ByteBuffer.allocateDirect(totalBytes);
+            ByteBuffer dst = acquireRawBuffer(totalBytes);
             src.rewind();
             if (rowStride == tightRowBytes && src.remaining() >= totalBytes) {
                 int oldLimit = src.limit();
@@ -1431,11 +1474,16 @@ public final class Camera2Controller {
                         burstPostRawBoost,
                         burstSaveDng && burstDngTemplate != null,
                         burstDngTemplate,
-                        burstStartMs);
+                        burstStartMs,
+                        () -> releaseRawBuffers(bufs));
             }
             burstBuffers = null;
             burstDngTemplate = null;
             isCapturingBurst = false;
+        synchronized (rawPoolLock) {
+            rawBufPool.clear();
+            rawBufPoolCap = 0;
+        }
         }
 
         if (job != null) {

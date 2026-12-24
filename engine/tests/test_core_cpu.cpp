@@ -1106,6 +1106,40 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[FAIL] TEST 15 ETTR exposure recovery / shadow lift / HDR headroom check failed\n");
             return 48;
         }
+
+        // 15b. Regression: specular highlight ramp inside dark shadow MUST be strictly monotonic
+        //      (zero contour ring / step drop around x_val = 0.24)
+        std::vector<float> ramp_bayer(W * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                // Dark bush surround (0.03) + bright sky strip at bottom (3.0) + small specular ramp across center row
+                float lvl = (y >= H - 16) ? 3.0f : 0.03f;
+                if (y >= 36 && y < 48 && x >= 16 && x < 112) {
+                    float t = static_cast<float>(x - 16) / 95.0f;
+                    lvl = 0.03f + t * 0.45f;  // crosses x_val=0.24 cleanly after exp_scale=2.81
+                }
+                lvl *= 0.420448f;
+                int p = ((y & 1) << 1) | (x & 1);
+                float raw = (p == 2) ? (lvl * asn[0]) : ((p == 1) ? (lvl * asn[2]) : (lvl * asn[1]));
+                ramp_bayer[y * W + x] = std::min(1.0f, raw);
+            }
+        }
+        std::vector<uint8_t> rgba_ramp(W * H * 4), gm_ramp((W / 2) * (H / 2));
+        sm8650::HdrGainMapMeta meta_ramp;
+        hp.exposure_scale = 1.18f * (1.0f / 0.420448f);
+        hp.local_shadow_lift = 1.0f;
+        sm8650::develop_stage3_hncs_hdr(ramp_bayer.data(), hp, rgba_ramp.data(), ow, oh, gm_ramp.data(), meta_ramp);
+        int max_drop = 0;
+        for (int x = 20; x < 108; ++x) {
+            int v0 = rgba_ramp[(42 * ow + x) * 4 + 1];
+            int v1 = rgba_ramp[(42 * ow + x + 1) * 4 + 1];
+            if (v0 - v1 > max_drop) max_drop = v0 - v1;
+        }
+        std::printf("[TEST 15b] Specular-in-shadow ramp monotonicity: max_drop=%d (expect <= 1)\n", max_drop);
+        if (max_drop > 1) {
+            std::fprintf(stderr, "[FAIL] TEST 15b contour ring / non-monotonic drop detected (%d)!\n", max_drop);
+            return 48;
+        }
     }
 
     // 16. Test IQ Q4: Sub-pixel Parabolic Alignment + Fourier Phase-Shift MFSR Fusion

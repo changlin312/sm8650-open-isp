@@ -301,7 +301,7 @@ bool HdrPlusMerger::init_opencl(std::string* device_name, std::string* err) {
         return false;
     }
 
-    rc = cl_.clBuildProgram(program_, 1, &device_, "-cl-mad-enable", nullptr, nullptr);
+    rc = cl_.clBuildProgram(program_, 1, &device_, "-cl-mad-enable -cl-no-signed-zeros -cl-denorms-are-zero", nullptr, nullptr);
     if (rc != CL_SUCCESS) {
         std::string log_str;
         if (cl_.clGetProgramBuildInfo) {
@@ -550,7 +550,7 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(float), &subpx_scale);
 
             size_t ls[3] = {16, 8, 1};
-            size_t gs[3] = {static_cast<size_t>(nx_p) * 16, static_cast<size_t>(ny_p) * 8, 4};
+            size_t gs[3] = {static_cast<size_t>(nx_p) * 16, static_cast<size_t>(ny_p) * 8, 2};
             cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_wiener_, 3, nullptr, gs, ls, 0, nullptr, nullptr);
             if (rc != CL_SUCCESS) {
                 if (err) *err = "wiener_merge_32x32_fast failed (rc=" + std::to_string(rc) + ")";
@@ -850,7 +850,7 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(float), &subpx_scale);
 
             size_t ls[3] = {16, 8, 1};
-            size_t gs[3] = {static_cast<size_t>(nx_p) * 16, static_cast<size_t>(ny_p) * 8, 4};
+            size_t gs[3] = {static_cast<size_t>(nx_p) * 16, static_cast<size_t>(ny_p) * 8, 2};
             cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_wiener_, 3, nullptr, gs, ls, 0, nullptr, nullptr);
             if (rc != CL_SUCCESS) {
                 if (err) *err = "wiener_merge_32x32_fast failed (rc=" + std::to_string(rc) + ")";
