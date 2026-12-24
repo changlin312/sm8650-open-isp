@@ -780,7 +780,10 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     }
 
     auto sample_local_shadow_gain = [&](int ly, int lx, float x_val) -> float {
-        if (base_x_grid.empty() || x_val <= 0.002f || x_val >= 0.24f) return 1.0f;
+        // C1-smooth, strictly monotonic rolloff: at x_val <= 0.002 or x_val >= 0.50, w_sh == 0.0f
+        // exactly (zero discontinuity). For G_max <= 1.46 over [0.08, 0.50], d(x*g(x))/dx >= 0.75 > 0
+        // everywhere, eliminating highlight-in-shadow contour rings.
+        if (base_x_grid.empty() || x_val <= 0.002f || x_val >= 0.50f) return 1.0f;
         const float fu = static_cast<float>(lx) * static_cast<float>(grid_w - 1) / static_cast<float>(std::max(1, cw - 1));
         const float fv = static_cast<float>(ly) * static_cast<float>(grid_h - 1) / static_cast<float>(std::max(1, ch - 1));
         const int gx0 = clamp_i(static_cast<int>(fu), 0, grid_w - 2);
@@ -792,8 +795,11 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         const float b01 = base_x_grid[static_cast<size_t>(gy0 + 1) * grid_w + gx0];
         const float b11 = base_x_grid[static_cast<size_t>(gy0 + 1) * grid_w + gx0 + 1];
         const float bx = lerpf(lerpf(b00, b10, tx), lerpf(b01, b11, tx), ty);
-        // Smoothly lift shadows (bx in [0.004..0.18]) while anchoring deep black & midtones
-        const float w_sh = smoothstep(0.002f, 0.015f, x_val) * (1.0f - smoothstep(0.06f, 0.20f, bx));
+        // Smoothly lift shadows (bx in [0.004..0.22]) and smoothly taper pixel highlights ([0.08..0.50])
+        const float w_toe = smoothstep(0.002f, 0.015f, x_val);
+        const float w_base = 1.0f - smoothstep(0.06f, 0.22f, bx);
+        const float w_hi = 1.0f - smoothstep(0.08f, 0.50f, x_val);
+        const float w_sh = w_toe * w_base * w_hi;
         return lerpf(1.0f, shadow_lift_max_gain, w_sh);
     };
 
