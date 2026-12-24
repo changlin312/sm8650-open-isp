@@ -83,6 +83,7 @@ public class MainActivity extends Activity {
     private float currentHdrHeadroom = HDR_STOPS_OPTIONS[0];
     private boolean fullAiAlpha = false;
     private boolean saveDng = false;
+    private boolean mfsr15xEnabled = true;
     private String currentMode = "STANDARD";
     private int modeIdx = 0;
     private boolean autoCapturePending = false;
@@ -122,6 +123,7 @@ public class MainActivity extends Activity {
 
     private Button rawBtn;
     private Button hdrBtn;
+    private Button mfsrBtn;
     private Button frameBtn;
     private Button alphaBtn;
     private Button modeBtn;
@@ -256,6 +258,9 @@ public class MainActivity extends Activity {
         if (intent.hasExtra("save_dng")) {
             saveDng = intent.getBooleanExtra("save_dng", saveDng);
         }
+        if (intent.hasExtra("mfsr_1_5x")) {
+            mfsr15xEnabled = intent.getBooleanExtra("mfsr_1_5x", mfsr15xEnabled);
+        }
         if (intent.hasExtra("full_ai")) fullAiAlpha = intent.getBooleanExtra("full_ai", fullAiAlpha);
         if (intent.getBooleanExtra("auto_capture", false)) autoCapturePending = true;
     }
@@ -319,6 +324,10 @@ public class MainActivity extends Activity {
             currentHdrHeadroom = HDR_STOPS_OPTIONS[hdrOptionIdx];
             refreshAllUi();
         });
+        mfsrBtn = makeChip("27M", v -> {
+            mfsr15xEnabled = !mfsr15xEnabled;
+            refreshAllUi();
+        });
         frameBtn = makeChip("8f", v -> {
             frameOptionIdx = (frameOptionIdx + 1) % FRAME_OPTIONS.length;
             currentFrames = FRAME_OPTIONS[frameOptionIdx];
@@ -343,11 +352,12 @@ public class MainActivity extends Activity {
             }
         });
 
-        utilRow.addView(rawBtn, chipLp(1.05f, 32));
+        utilRow.addView(rawBtn, chipLp(1.0f, 32));
         utilRow.addView(hdrBtn, chipLp(1.05f, 32));
+        utilRow.addView(mfsrBtn, chipLp(0.65f, 32));
         utilRow.addView(frameBtn, chipLp(0.6f, 32));
-        utilRow.addView(alphaBtn, chipLp(0.95f, 32));
-        utilRow.addView(modeBtn, chipLp(1.1f, 32));
+        utilRow.addView(alphaBtn, chipLp(0.9f, 32));
+        utilRow.addView(modeBtn, chipLp(1.05f, 32));
         root.addView(utilRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -732,6 +742,13 @@ public class MainActivity extends Activity {
                 currentHdrHeadroom > 0.01f ? Color.parseColor("#E65100") : Color.parseColor("#212121"),
                 currentHdrHeadroom > 0.01f ? Color.parseColor("#FFB74D") : Color.parseColor("#37474F"), 8));
 
+        if (mfsrBtn != null) {
+            mfsrBtn.setText(mfsr15xEnabled ? "27M" : "12M");
+            mfsrBtn.setBackground(pillBg(
+                    mfsr15xEnabled ? Color.parseColor("#00838F") : Color.parseColor("#212121"),
+                    mfsr15xEnabled ? Color.parseColor("#4DD0E1") : Color.parseColor("#37474F"), 8));
+        }
+
         frameBtn.setText(currentFrames == 0 ? ("A:" + resolveBurstFrames() + "f") : (currentFrames + "f"));
         frameBtn.setBackground(pillBg(Color.parseColor("#1565C0"), Color.parseColor("#64B5F6"), 8));
 
@@ -909,7 +926,7 @@ public class MainActivity extends Activity {
         float aSh = fullAiAlpha ? 1.0f : 0.85f;
         float aHi = fullAiAlpha ? 1.0f : 0.15f;
         int framesToShoot = resolveBurstFrames();
-        if (camera.triggerBurstCapture(framesToShoot, aSh, aHi, currentHdrHeadroom, saveDng)) {
+        if (camera.triggerBurstCapture(framesToShoot, aSh, aHi, currentHdrHeadroom, saveDng, mfsr15xEnabled)) {
             updateShutterState();
         }
     }

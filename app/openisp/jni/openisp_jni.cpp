@@ -109,6 +109,7 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     jfloat hdr_headroom_stops,
     jfloat post_raw_boost,
     jboolean save_dng,
+    jboolean mfsr_1_5x,
     jbyteArray j_dng_template,
     jobject j_out_rgba_buf,
     jobject j_out_gainmap_buf,
@@ -192,6 +193,7 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     pcfg.hdr_headroom_stops = (j_out_gainmap_buf != nullptr) ? hdr_headroom_stops : 0.0f;
     pcfg.post_raw_boost = post_raw_boost;
     pcfg.save_dng = (save_dng && j_dng_template != nullptr) ? 1 : 0;
+    pcfg.mfsr_1_5x = mfsr_1_5x ? 1 : 0;
 
     // Zero-copy direct write into caller's reusable DirectByteBuffers (eliminates 48+3 MB malloc+memcpy)
     auto* dst_rgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(j_out_rgba_buf));

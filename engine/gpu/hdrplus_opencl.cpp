@@ -131,6 +131,8 @@ void HdrPlusMerger::release_buffers() {
         rel(d_noise_pow_); rel(d_ch_neff_);
         rel(d_shifts_dy_); rel(d_shifts_dx_);
         rel(d_shifts_sub_dy_); rel(d_shifts_sub_dx_);
+        rel(d_mfsr_y_); rel(d_mfsr_gw_);
+        rel(d_mfsr_detail_i16_); rel(d_mfsr_gate_u8_);
         for (auto& m : ref_pyr_) rel(m);
         for (auto& m : alt_pyr_) rel(m);
     }
@@ -140,6 +142,7 @@ void HdrPlusMerger::release_buffers() {
     pyr_w_.clear();
     buf_max_frames_ = buf_h_ = buf_w_ = buf_hp_ = buf_wp_ = 0;
     buf_ny_ = buf_nx_ = buf_levels_ = 0;
+    buf_mfsr_h_ = buf_mfsr_w_ = 0;
     buf_bayer_in_bytes_ = 0;
 }
 
@@ -223,6 +226,8 @@ void HdrPlusMerger::shutdown_opencl() {
         if (k_npow_) cl_.clReleaseKernel(k_npow_);
         if (k_wiener_) cl_.clReleaseKernel(k_wiener_);
         if (k_unpack_) cl_.clReleaseKernel(k_unpack_);
+        if (k_mfsr_splat_) cl_.clReleaseKernel(k_mfsr_splat_);
+        if (k_mfsr_detail_) cl_.clReleaseKernel(k_mfsr_detail_);
         if (program_) cl_.clReleaseProgram(program_);
         if (queue_) cl_.clReleaseCommandQueue(queue_);
         if (ctx_) cl_.clReleaseContext(ctx_);
@@ -292,9 +297,9 @@ bool HdrPlusMerger::init_opencl(std::string* device_name, std::string* err) {
         return false;
     }
 
-    const char* src_ptr = kHdrPlusOpenCLKernels;
-    const size_t src_len = std::strlen(kHdrPlusOpenCLKernels);
-    program_ = cl_.clCreateProgramWithSource(ctx_, 1, &src_ptr, &src_len, &rc);
+    const char* src_ptrs[2] = {kHdrPlusOpenCLKernels, kHdrPlusOpenCLMfsrKernels};
+    const size_t src_lens[2] = {std::strlen(kHdrPlusOpenCLKernels), std::strlen(kHdrPlusOpenCLMfsrKernels)};
+    program_ = cl_.clCreateProgramWithSource(ctx_, 2, src_ptrs, src_lens, &rc);
     if (rc != CL_SUCCESS || !program_) {
         if (err) *err = "clCreateProgramWithSource failed (rc=" + std::to_string(rc) + ")";
         shutdown_opencl();
@@ -325,7 +330,10 @@ bool HdrPlusMerger::init_opencl(std::string* device_name, std::string* err) {
     k_npow_ = cl_.clCreateKernel(program_, "compute_tile_noise_pow", &rc);
     k_wiener_ = cl_.clCreateKernel(program_, "wiener_merge_32x32_fast", &rc);
     k_unpack_ = cl_.clCreateKernel(program_, "normalize_and_unpack_bayer", &rc);
-    if (!k_zero_ || !k_pack_ || !k_pack_u16_ || !k_down_ || !k_align_ || !k_npow_ || !k_wiener_ || !k_unpack_) {
+    k_mfsr_splat_ = cl_.clCreateKernel(program_, "mfsr_splat_1_5x", &rc);
+    k_mfsr_detail_ = cl_.clCreateKernel(program_, "mfsr_detail_gate_1_5x", &rc);
+    if (!k_zero_ || !k_pack_ || !k_pack_u16_ || !k_down_ || !k_align_ || !k_npow_ ||
+        !k_wiener_ || !k_unpack_ || !k_mfsr_splat_ || !k_mfsr_detail_) {
         if (err) *err = "clCreateKernel failed for one or more HDR+ kernels";
         shutdown_opencl();
         return false;
@@ -602,7 +610,8 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
                                      std::vector<float>& merged_bayer,
                                      float& out_n_eff,
                                      MergeTimings& timings,
-                                     std::string* err) {
+                                     std::string* err,
+                                     Mfsr15xDetailOutput* out_mfsr) {
     timings = {};
     if (!frames || n_frames <= 0) {
         if (err) *err = "merge_opencl_u16 called with empty frame list";
@@ -890,6 +899,93 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
     for (float v : ch_neff) sum_az += v;
     out_n_eff = static_cast<float>(1.0 + sum_az / std::max<size_t>(1, ch_neff.size()));
     timings.download_ms = ms_since(t_dl0);
+
+    if (cfg.enable_mfsr_1_5x && out_mfsr != nullptr && n_frames >= 2) {
+        const auto t_mfsr0 = Clock::now();
+        const int out_w = ((img_w * 3) / 2) & ~1;
+        const int out_h = ((img_h * 3) / 2) & ~1;
+        if (buf_mfsr_w_ != out_w || buf_mfsr_h_ != out_h || !d_mfsr_y_) {
+            auto rel = [&](cl_mem& m) { if (m) { cl_.clReleaseMemObject(m); m = nullptr; } };
+            rel(d_mfsr_y_); rel(d_mfsr_gw_); rel(d_mfsr_detail_i16_); rel(d_mfsr_gate_u8_);
+            const size_t n_out = static_cast<size_t>(out_w) * out_h;
+            cl_int rc_m = CL_SUCCESS;
+            d_mfsr_y_ = cl_.clCreateBuffer(ctx_, CL_MEM_READ_WRITE, n_out * sizeof(float), nullptr, &rc_m);
+            d_mfsr_gw_ = cl_.clCreateBuffer(ctx_, CL_MEM_READ_WRITE, n_out * 2 * sizeof(float), nullptr, &rc_m);
+            d_mfsr_detail_i16_ = cl_.clCreateBuffer(ctx_, CL_MEM_WRITE_ONLY, n_out * sizeof(int16_t), nullptr, &rc_m);
+            d_mfsr_gate_u8_ = cl_.clCreateBuffer(ctx_, CL_MEM_WRITE_ONLY, n_out * sizeof(uint8_t), nullptr, &rc_m);
+            if (!d_mfsr_y_ || !d_mfsr_gw_ || !d_mfsr_detail_i16_ || !d_mfsr_gate_u8_) {
+                rel(d_mfsr_y_); rel(d_mfsr_gw_); rel(d_mfsr_detail_i16_); rel(d_mfsr_gate_u8_);
+                buf_mfsr_w_ = buf_mfsr_h_ = 0;
+                if (err) *err = "Failed allocating 1.5x MFSR OpenCL buffers";
+                return false;
+            }
+            buf_mfsr_w_ = out_w;
+            buf_mfsr_h_ = out_h;
+        }
+
+        const float wb_r = 1.0f / std::max(1e-4f, cfg.mfsr_asn[0]);
+        const float wb_g = 1.0f / std::max(1e-4f, cfg.mfsr_asn[1]);
+        const float wb_b = 1.0f / std::max(1e-4f, cfg.mfsr_asn[2]);
+
+        cl_uint marg = 0;
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_ref_4ch_);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_alt_stack_);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &ref_pyr_[0]);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_shifts_dy_);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_shifts_dx_);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_shifts_sub_dy_);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_shifts_sub_dx_);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(int), &n_frames);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(int), &img_h);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(int), &img_w);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(int), &hp);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(int), &wp);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(int), &ny);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(int), &nx);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(int), &S);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(int), &out_h);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(int), &out_w);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(int), &cfa_id);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(float), &a_avg);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(float), &b_avg);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(float), &wb_r);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(float), &wb_g);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(float), &wb_b);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_mfsr_y_);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_mfsr_gw_);
+        size_t mgs[2] = {static_cast<size_t>(out_w), static_cast<size_t>(out_h)};
+        rc = cl_.clEnqueueNDRangeKernel(queue_, k_mfsr_splat_, 2, nullptr, mgs, nullptr, 0, nullptr, nullptr);
+        if (rc != CL_SUCCESS) {
+            if (err) *err = "mfsr_splat_1_5x failed (rc=" + std::to_string(rc) + ")";
+            return false;
+        }
+
+        cl_uint darg = 0;
+        cl_.clSetKernelArg(k_mfsr_detail_, darg++, sizeof(cl_mem), &d_mfsr_y_);
+        cl_.clSetKernelArg(k_mfsr_detail_, darg++, sizeof(cl_mem), &d_mfsr_gw_);
+        cl_.clSetKernelArg(k_mfsr_detail_, darg++, sizeof(int), &out_h);
+        cl_.clSetKernelArg(k_mfsr_detail_, darg++, sizeof(int), &out_w);
+        cl_.clSetKernelArg(k_mfsr_detail_, darg++, sizeof(float), &a_avg);
+        cl_.clSetKernelArg(k_mfsr_detail_, darg++, sizeof(float), &b_avg);
+        cl_.clSetKernelArg(k_mfsr_detail_, darg++, sizeof(cl_mem), &d_mfsr_detail_i16_);
+        cl_.clSetKernelArg(k_mfsr_detail_, darg++, sizeof(cl_mem), &d_mfsr_gate_u8_);
+        rc = cl_.clEnqueueNDRangeKernel(queue_, k_mfsr_detail_, 2, nullptr, mgs, nullptr, 0, nullptr, nullptr);
+        if (rc != CL_SUCCESS) {
+            if (err) *err = "mfsr_detail_gate_1_5x failed (rc=" + std::to_string(rc) + ")";
+            return false;
+        }
+
+        const size_t n_out = static_cast<size_t>(out_w) * out_h;
+        out_mfsr->out_w = out_w;
+        out_mfsr->out_h = out_h;
+        out_mfsr->detail_y_q14.resize(n_out);
+        out_mfsr->gate_u8.resize(n_out);
+        cl_.clEnqueueReadBuffer(queue_, d_mfsr_detail_i16_, CL_TRUE, 0, n_out * sizeof(int16_t),
+                                out_mfsr->detail_y_q14.data(), 0, nullptr, nullptr);
+        cl_.clEnqueueReadBuffer(queue_, d_mfsr_gate_u8_, CL_TRUE, 0, n_out * sizeof(uint8_t),
+                                out_mfsr->gate_u8.data(), 0, nullptr, nullptr);
+        out_mfsr->mfsr_ms = ms_since(t_mfsr0);
+    }
 
     timings.total_ms = ms_since(t_total0);
     return true;

@@ -160,7 +160,10 @@ public final class CaptureQueue {
             final double jniWallMs;
 
             synchronized (slotLocks[slot]) {
-                int needBytes = job.width * job.height * 4;
+                boolean useMfsr15 = job.mfsr15x && job.frameBuffers != null && job.frameBuffers.length >= 2;
+                int maxOutW = useMfsr15 ? ((job.width * 3) / 2) : job.width;
+                int maxOutH = useMfsr15 ? ((job.height * 3) / 2) : job.height;
+                int needBytes = maxOutW * maxOutH * 4;
                 if (reusableRgbaBufs[slot] == null || reusableRgbaCaps[slot] < needBytes) {
                     reusableRgbaBufs[slot] = ByteBuffer.allocateDirect(needBytes);
                     reusableRgbaCaps[slot] = needBytes;
@@ -168,7 +171,7 @@ public final class CaptureQueue {
                 rgbaBuf = reusableRgbaBufs[slot];
                 rgbaBuf.clear();
 
-                int needGmBytes = (job.width / 2) * (job.height / 2);
+                int needGmBytes = (maxOutW / 2) * (maxOutH / 2);
                 if (job.hdrHeadroomStops > 0.01f &&
                         (reusableGmBufs[slot] == null || reusableGmCaps[slot] < needGmBytes)) {
                     reusableGmBufs[slot] = ByteBuffer.allocateDirect(needGmBytes);
@@ -207,6 +210,7 @@ public final class CaptureQueue {
                             job.hdrHeadroomStops,
                             job.postRawBoost,
                             job.saveDng,
+                            job.mfsr15x,
                             job.dngTemplateBytes,
                             rgbaBuf,
                             gmBuf,

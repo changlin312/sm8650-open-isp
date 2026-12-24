@@ -645,12 +645,21 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     compute_centered_crop(W, H, p.digital_zoom, cx0, cy0, cw, ch);
 
     const int rot = ((p.orientation_deg % 360) + 360) % 360;
+    const bool use_mfsr_1_5x = (p.mfsr_detail_y_q14 != nullptr && p.mfsr_gate_u8 != nullptr &&
+                                p.mfsr_w == (((W * 3) / 2) & ~1) &&
+                                p.mfsr_h == (((H * 3) / 2) & ~1) &&
+                                cw >= 16 && ch >= 16);
+    const int dev_w = use_mfsr_1_5x ? (((cw * 3) / 2) & ~3) : cw;
+    const int dev_h = use_mfsr_1_5x ? (((ch * 3) / 2) & ~3) : ch;
+    const int mfsr_cx0 = (cx0 * 3) / 2;
+    const int mfsr_cy0 = (cy0 * 3) / 2;
+
     if (rot == 90 || rot == 270) {
-        out_w = ch;
-        out_h = cw;
+        out_w = dev_h;
+        out_h = dev_w;
     } else {
-        out_w = cw;
-        out_h = ch;
+        out_w = dev_w;
+        out_h = dev_h;
     }
 
     const bool hdr_on = (out_gainmap_r8 != nullptr && p.hdr_headroom_stops > 0.01f);
@@ -859,11 +868,11 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     }
     const float inv_log2_rmax = hdr_on ? (1.0f / std::max(1e-5f, std::log2(ratio_max))) : 0.0f;
 
-    // 3. Pass 2: 6-thread strip-tiled RCD demosaic + HNCS Display P3 + half-res ISO 21496-1 Gain Map
+    // 3. Pass 2: 5-thread strip-tiled RCD demosaic + optional 1.5x MFSR + HNCS Display P3 + Gain Map
     const uint8_t* lut = get_p3_srgb_lut();
     const int ow = out_w;
-    const int gm_raw_w = cw / 2;
-    const int gm_raw_h = ch / 2;
+    const int gm_raw_w = dev_w / 2;
+    const int gm_raw_h = dev_h / 2;
     const int gm_ow = out_w / 2;
     const int gm_oh = out_h / 2;
 
@@ -957,37 +966,37 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     auto* dst_u32 = reinterpret_cast<uint32_t*>(out_rgba8);
     // Align thread bands to even rows so 2x2 gainmap blocks never straddle threads;
     // use 5 nice(+2) threads (matches SM8650 5x A720, keeping X4 prime core free for UI/Camera2).
-    const int n_half_rows = ch / 2;
+    const int n_half_rows = dev_h / 2;
     const int n_threads = std::min<int>(5, std::max<int>(1, n_half_rows / 128));
 
     auto run_band = [&](int hy_start, int hy_end) {
         set_bg_thread_priority();
         const int y_start = hy_start * 2;
-        const int y_end = (hy_end == n_half_rows) ? ch : (hy_end * 2);
-        constexpr int kChunkRows = 64;  // even & multiple of 32
-        std::vector<float> chunk_rgb(static_cast<size_t>(kChunkRows) * cw * 3);
+        const int y_end = (hy_end == n_half_rows) ? dev_h : (hy_end * 2);
 
-        for (int cy_blk = y_start; cy_blk < y_end; cy_blk += kChunkRows) {
-            const int cy_blk_end = std::min(y_end, cy_blk + kChunkRows);
-            const int chunk_h = cy_blk_end - cy_blk;
-            rcd_demosaic_wb_band(src, W, H, cfa_id, wb_r, wb_g, wb_b,
-                                 cy0 + cy_blk, cy0 + cy_blk_end, cx0, cx0 + cw,
-                                 chunk_rgb.data(),
-                                 p.fcs_strength, p.fcs_sigma_uv, p.defringe_strength);
-
+        auto write_chunk_rotated = [&](int oy_blk, int ochunk_h,
+                                       const float* rgb_ptr, int src_w, bool map_to_1x) {
+            const float inv_s_x = map_to_1x ? (static_cast<float>(cw) / static_cast<float>(dev_w)) : 1.0f;
+            const float inv_s_y = map_to_1x ? (static_cast<float>(ch) / static_cast<float>(dev_h)) : 1.0f;
             if (rot == 90 || rot == 270) {
                 uint32_t blk[32][32];
                 float gblk[32][32];
-                for (int r0 = 0; r0 < chunk_h; r0 += 32) {
-                    const int bh = std::min(32, chunk_h - r0);
-                    const int by = cy_blk + r0;
-                    for (int bx = 0; bx < cw; bx += 32) {
-                        const int bw = std::min(32, cw - bx);
+                for (int r0 = 0; r0 < ochunk_h; r0 += 32) {
+                    const int bh = std::min(32, ochunk_h - r0);
+                    const int by = oy_blk + r0;
+                    for (int bx = 0; bx < dev_w; bx += 32) {
+                        const int bw = std::min(32, dev_w - bx);
                         for (int ly = 0; ly < bh; ++ly) {
-                            const float* srow = chunk_rgb.data() + static_cast<size_t>(r0 + ly) * cw * 3;
+                            const float* srow = rgb_ptr + static_cast<size_t>(r0 + ly) * src_w * 3;
+                            const int ly1 = map_to_1x
+                                ? clamp_i(static_cast<int>(std::floor((by + ly + 0.5f) * inv_s_y)), 0, ch - 1)
+                                : (by + ly);
                             for (int lx = 0; lx < bw; ++lx) {
+                                const int lx1 = map_to_1x
+                                    ? clamp_i(static_cast<int>(std::floor((bx + lx + 0.5f) * inv_s_x)), 0, cw - 1)
+                                    : (bx + lx);
                                 const size_t si = static_cast<size_t>(bx + lx) * 3;
-                                blk[ly][lx] = eval_wb_pixel(by + ly, bx + lx,
+                                blk[ly][lx] = eval_wb_pixel(ly1, lx1,
                                                             srow[si], srow[si + 1], srow[si + 2],
                                                             gblk[ly][lx]);
                             }
@@ -996,7 +1005,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                             for (int lx = 0; lx < bw; ++lx) {
                                 uint32_t* drow = dst_u32 + static_cast<size_t>(bx + lx) * ow;
                                 for (int ly = bh - 1; ly >= 0; --ly) {
-                                    drow[ch - 1 - (by + ly)] = blk[ly][lx];
+                                    drow[dev_h - 1 - (by + ly)] = blk[ly][lx];
                                 }
                             }
                             if (hdr_on) {
@@ -1014,7 +1023,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                             }
                         } else {
                             for (int lx = 0; lx < bw; ++lx) {
-                                uint32_t* drow = dst_u32 + static_cast<size_t>(cw - 1 - (bx + lx)) * ow;
+                                uint32_t* drow = dst_u32 + static_cast<size_t>(dev_w - 1 - (bx + lx)) * ow;
                                 for (int ly = 0; ly < bh; ++ly) {
                                     drow[by + ly] = blk[ly][lx];
                                 }
@@ -1024,7 +1033,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                                 const int gw = bw / 2;
                                 for (int lx = 0; lx < gw; ++lx) {
                                     uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(gm_raw_w - 1 - ((bx / 2) + lx)) * gm_ow;
-                                    for (int ly = 0; ly < gh; ++ly) {
+                                    for (int ly = gh - 1; ly >= 0; --ly) {
                                         float gavg = 0.25f * (gblk[ly * 2][lx * 2] + gblk[ly * 2][lx * 2 + 1] +
                                                               gblk[ly * 2 + 1][lx * 2] + gblk[ly * 2 + 1][lx * 2 + 1]);
                                         grow[(by / 2) + ly] =
@@ -1036,19 +1045,20 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                     }
                 }
             } else if (rot == 180) {
-                std::vector<float> gr0(cw), gr1(cw);
-                for (int r = 0; r + 1 < chunk_h; r += 2) {
-                    const int y = cy_blk + r;
-                    const float* s0 = chunk_rgb.data() + static_cast<size_t>(r) * cw * 3;
-                    const float* s1 = chunk_rgb.data() + static_cast<size_t>(r + 1) * cw * 3;
-                    uint32_t* d0 = dst_u32 + static_cast<size_t>(ch - 1 - y) * ow;
-                    uint32_t* d1 = dst_u32 + static_cast<size_t>(ch - 2 - y) * ow;
-                    for (int x = 0; x < cw; ++x) {
+                std::vector<float> gr0(dev_w), gr1(dev_w);
+                for (int r = 0; r + 1 < ochunk_h; r += 2) {
+                    const int y = oy_blk + r;
+                    const int y1_0 = map_to_1x ? clamp_i(static_cast<int>(std::floor((y + 0.5f) * inv_s_y)), 0, ch - 1) : y;
+                    const int y1_1 = map_to_1x ? clamp_i(static_cast<int>(std::floor((y + 1.5f) * inv_s_y)), 0, ch - 1) : (y + 1);
+                    const float* s0 = rgb_ptr + static_cast<size_t>(r) * src_w * 3;
+                    const float* s1 = rgb_ptr + static_cast<size_t>(r + 1) * src_w * 3;
+                    uint32_t* d0 = dst_u32 + static_cast<size_t>(dev_h - 1 - y) * ow;
+                    uint32_t* d1 = dst_u32 + static_cast<size_t>(dev_h - 2 - y) * ow;
+                    for (int x = 0; x < dev_w; ++x) {
+                        const int x1 = map_to_1x ? clamp_i(static_cast<int>(std::floor((x + 0.5f) * inv_s_x)), 0, cw - 1) : x;
                         const size_t si = static_cast<size_t>(x) * 3;
-                        d0[cw - 1 - x] = eval_wb_pixel(y, x,
-                                                       s0[si], s0[si + 1], s0[si + 2], gr0[x]);
-                        d1[cw - 1 - x] = eval_wb_pixel(y + 1, x,
-                                                       s1[si], s1[si + 1], s1[si + 2], gr1[x]);
+                        d0[dev_w - 1 - x] = eval_wb_pixel(y1_0, x1, s0[si], s0[si + 1], s0[si + 2], gr0[x]);
+                        d1[dev_w - 1 - x] = eval_wb_pixel(y1_1, x1, s1[si], s1[si + 1], s1[si + 2], gr1[x]);
                     }
                     if (hdr_on) {
                         uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(gm_raw_h - 1 - (y / 2)) * gm_ow;
@@ -1060,19 +1070,20 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                     }
                 }
             } else {
-                std::vector<float> gr0(cw), gr1(cw);
-                for (int r = 0; r + 1 < chunk_h; r += 2) {
-                    const int y = cy_blk + r;
-                    const float* s0 = chunk_rgb.data() + static_cast<size_t>(r) * cw * 3;
-                    const float* s1 = chunk_rgb.data() + static_cast<size_t>(r + 1) * cw * 3;
+                std::vector<float> gr0(dev_w), gr1(dev_w);
+                for (int r = 0; r + 1 < ochunk_h; r += 2) {
+                    const int y = oy_blk + r;
+                    const int y1_0 = map_to_1x ? clamp_i(static_cast<int>(std::floor((y + 0.5f) * inv_s_y)), 0, ch - 1) : y;
+                    const int y1_1 = map_to_1x ? clamp_i(static_cast<int>(std::floor((y + 1.5f) * inv_s_y)), 0, ch - 1) : (y + 1);
+                    const float* s0 = rgb_ptr + static_cast<size_t>(r) * src_w * 3;
+                    const float* s1 = rgb_ptr + static_cast<size_t>(r + 1) * src_w * 3;
                     uint32_t* d0 = dst_u32 + static_cast<size_t>(y) * ow;
                     uint32_t* d1 = dst_u32 + static_cast<size_t>(y + 1) * ow;
-                    for (int x = 0; x < cw; ++x) {
+                    for (int x = 0; x < dev_w; ++x) {
+                        const int x1 = map_to_1x ? clamp_i(static_cast<int>(std::floor((x + 0.5f) * inv_s_x)), 0, cw - 1) : x;
                         const size_t si = static_cast<size_t>(x) * 3;
-                        d0[x] = eval_wb_pixel(y, x,
-                                              s0[si], s0[si + 1], s0[si + 2], gr0[x]);
-                        d1[x] = eval_wb_pixel(y + 1, x,
-                                              s1[si], s1[si + 1], s1[si + 2], gr1[x]);
+                        d0[x] = eval_wb_pixel(y1_0, x1, s0[si], s0[si + 1], s0[si + 2], gr0[x]);
+                        d1[x] = eval_wb_pixel(y1_1, x1, s1[si], s1[si + 1], s1[si + 2], gr1[x]);
                     }
                     if (hdr_on) {
                         uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(y / 2) * gm_ow;
@@ -1084,6 +1095,142 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                     }
                 }
             }
+        };
+
+        if (!use_mfsr_1_5x) {
+            constexpr int kChunkRows = 64;  // even & multiple of 32
+            std::vector<float> chunk_rgb(static_cast<size_t>(kChunkRows) * cw * 3);
+            for (int cy_blk = y_start; cy_blk < y_end; cy_blk += kChunkRows) {
+                const int cy_blk_end = std::min(y_end, cy_blk + kChunkRows);
+                const int chunk_h = cy_blk_end - cy_blk;
+                rcd_demosaic_wb_band(src, W, H, cfa_id, wb_r, wb_g, wb_b,
+                                     cy0 + cy_blk, cy0 + cy_blk_end, cx0, cx0 + cw,
+                                     chunk_rgb.data(),
+                                     p.fcs_strength, p.fcs_sigma_uv, p.defringe_strength);
+                write_chunk_rotated(cy_blk, chunk_h, chunk_rgb.data(), cw, false);
+            }
+            return;
+        }
+
+        // 1.5x MFSR strip-tiled Catmull-Rom upsampling + SNR-gated Laplacian detail injection
+        constexpr int kOutChunk = 96; // even & multiple of 32
+        const float inv_s = static_cast<float>(cw) / static_cast<float>(dev_w);
+        const float inv_sy = static_cast<float>(ch) / static_cast<float>(dev_h);
+        auto catmull_weights = [](float t, float w[4]) {
+            const float t2 = t * t;
+            const float t3 = t2 * t;
+            w[0] = -0.5f * t + t2 - 0.5f * t3;
+            w[1] = 1.0f - 2.5f * t2 + 1.5f * t3;
+            w[2] = 0.5f * t + 2.0f * t2 - 1.5f * t3;
+            w[3] = -0.5f * t2 + 0.5f * t3;
+        };
+        std::vector<float> src_pad_rgb;
+        std::vector<float> up_pad_rgb;
+        std::vector<float> up_pad_y;
+        std::vector<float> out_chunk_rgb;
+
+        for (int oy_blk = y_start; oy_blk < y_end; oy_blk += kOutChunk) {
+            const int oy_end = std::min(y_end, oy_blk + kOutChunk);
+            const int ochunk_h = oy_end - oy_blk;
+            const int oy_pad0 = std::max(0, oy_blk - 2);
+            const int oy_pad1 = std::min(dev_h, oy_end + 2);
+            const int opad_h = oy_pad1 - oy_pad0;
+
+            const int sy_min = clamp_i(static_cast<int>(std::floor((oy_pad0 + 0.5f) * inv_sy - 0.5f)) - 1, 0, ch - 1);
+            const int sy_max = clamp_i(static_cast<int>(std::floor((oy_pad1 - 0.5f) * inv_sy - 0.5f)) + 2, 0, ch - 1);
+            const int sp_h = sy_max - sy_min + 1;
+            src_pad_rgb.resize(static_cast<size_t>(sp_h) * cw * 3);
+            rcd_demosaic_wb_band(src, W, H, cfa_id, wb_r, wb_g, wb_b,
+                                 cy0 + sy_min, cy0 + sy_max + 1, cx0, cx0 + cw,
+                                 src_pad_rgb.data(),
+                                 p.fcs_strength, p.fcs_sigma_uv, p.defringe_strength);
+
+            up_pad_rgb.resize(static_cast<size_t>(opad_h) * dev_w * 3);
+            up_pad_y.resize(static_cast<size_t>(opad_h) * dev_w);
+            for (int oy = oy_pad0; oy < oy_pad1; ++oy) {
+                const float fy = (oy + 0.5f) * inv_sy - 0.5f;
+                const int iy = static_cast<int>(std::floor(fy));
+                float wy[4];
+                catmull_weights(fy - static_cast<float>(iy), wy);
+                int r_idx[4];
+                for (int k = 0; k < 4; ++k) {
+                    r_idx[k] = clamp_i(iy - 1 + k, sy_min, sy_max) - sy_min;
+                }
+                const float* rows[4] = {
+                    src_pad_rgb.data() + static_cast<size_t>(r_idx[0]) * cw * 3,
+                    src_pad_rgb.data() + static_cast<size_t>(r_idx[1]) * cw * 3,
+                    src_pad_rgb.data() + static_cast<size_t>(r_idx[2]) * cw * 3,
+                    src_pad_rgb.data() + static_cast<size_t>(r_idx[3]) * cw * 3,
+                };
+                float* dst_row = up_pad_rgb.data() + static_cast<size_t>(oy - oy_pad0) * dev_w * 3;
+                float* y_row = up_pad_y.data() + static_cast<size_t>(oy - oy_pad0) * dev_w;
+                for (int ox = 0; ox < dev_w; ++ox) {
+                    const float fx = (ox + 0.5f) * inv_s - 0.5f;
+                    const int ix = static_cast<int>(std::floor(fx));
+                    float wx[4];
+                    catmull_weights(fx - static_cast<float>(ix), wx);
+                    float cr = 0.0f, cg = 0.0f, cb = 0.0f;
+                    for (int ky = 0; ky < 4; ++ky) {
+                        const float* srow = rows[ky];
+                        const float wky = wy[ky];
+                        for (int kx = 0; kx < 4; ++kx) {
+                            const int sx = clamp_i(ix - 1 + kx, 0, cw - 1);
+                            const float w = wky * wx[kx];
+                            cr += w * srow[sx * 3 + 0];
+                            cg += w * srow[sx * 3 + 1];
+                            cb += w * srow[sx * 3 + 2];
+                        }
+                    }
+                    cr = std::max(0.0f, cr);
+                    cg = std::max(0.0f, cg);
+                    cb = std::max(0.0f, cb);
+                    dst_row[ox * 3 + 0] = cr;
+                    dst_row[ox * 3 + 1] = cg;
+                    dst_row[ox * 3 + 2] = cb;
+                    y_row[ox] = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+                }
+            }
+
+            // 5x5 Gaussian lowpass on up_pad_y -> inject SNR-gated MFSR Laplacian detail
+            out_chunk_rgb.resize(static_cast<size_t>(ochunk_h) * dev_w * 3);
+            static constexpr float kW5[5] = {1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f, 4.0f / 16.0f, 1.0f / 16.0f};
+            for (int r = 0; r < ochunk_h; ++r) {
+                const int oy = oy_blk + r;
+                const int my = clamp_i(mfsr_cy0 + oy, 0, p.mfsr_h - 1);
+                const int16_t* det_row = p.mfsr_detail_y_q14 + static_cast<size_t>(my) * p.mfsr_w;
+                const uint8_t* gate_row = p.mfsr_gate_u8 + static_cast<size_t>(my) * p.mfsr_w;
+                const float* up_row = up_pad_rgb.data() + static_cast<size_t>(oy - oy_pad0) * dev_w * 3;
+                const float* yc_row = up_pad_y.data() + static_cast<size_t>(oy - oy_pad0) * dev_w;
+                float* out_row = out_chunk_rgb.data() + static_cast<size_t>(r) * dev_w * 3;
+
+                const float* y_nb[5];
+                for (int dy = -2; dy <= 2; ++dy) {
+                    const int py = clamp_i(oy + dy - oy_pad0, 0, opad_h - 1);
+                    y_nb[dy + 2] = up_pad_y.data() + static_cast<size_t>(py) * dev_w;
+                }
+                for (int ox = 0; ox < dev_w; ++ox) {
+                    float y_lp = 0.0f;
+                    for (int dy = 0; dy < 5; ++dy) {
+                        const float* yr = y_nb[dy];
+                        const float wy = kW5[dy];
+                        for (int dx = -2; dx <= 2; ++dx) {
+                            y_lp += (wy * kW5[dx + 2]) * yr[clamp_i(ox + dx, 0, dev_w - 1)];
+                        }
+                    }
+                    const float y_base = yc_row[ox];
+                    const float det_base = y_base - y_lp;
+                    const int mx = clamp_i(mfsr_cx0 + ox, 0, p.mfsr_w - 1);
+                    const float det_mfsr = static_cast<float>(det_row[mx]) * (1.0f / 16384.0f);
+                    const float gate = static_cast<float>(gate_row[mx]) * (1.0f / 255.0f);
+                    const float max_d = 0.35f * y_base + 0.01f;
+                    const float delta = clampf(gate * (det_mfsr - det_base), -max_d, max_d);
+                    const float ratio = (y_base > 1e-4f) ? std::max(0.0f, (y_base + delta) / y_base) : 1.0f;
+                    out_row[ox * 3 + 0] = up_row[ox * 3 + 0] * ratio;
+                    out_row[ox * 3 + 1] = up_row[ox * 3 + 1] * ratio;
+                    out_row[ox * 3 + 2] = up_row[ox * 3 + 2] * ratio;
+                }
+            }
+            write_chunk_rotated(oy_blk, ochunk_h, out_chunk_rgb.data(), dev_w, true);
         }
     };
 

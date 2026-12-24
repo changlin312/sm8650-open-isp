@@ -829,4 +829,282 @@ __kernel void normalize_and_unpack_bayer(
 
 )CL";
 
+static const char* kHdrPlusOpenCLMfsrKernels = R"CL(
+
+inline float sample_luma0(__global const float* luma0, int hp, int wp, float fy, float fx) {
+    float cy = clamp(fy, 0.0f, (float)(hp - 1));
+    float cx = clamp(fx, 0.0f, (float)(wp - 1));
+    int y0 = (int)floor(cy);
+    int x0 = (int)floor(cx);
+    int y1 = min(y0 + 1, hp - 1);
+    int x1 = min(x0 + 1, wp - 1);
+    float wy = cy - (float)y0;
+    float wx = cx - (float)x0;
+    float v00 = luma0[y0 * wp + x0];
+    float v01 = luma0[y0 * wp + x1];
+    float v10 = luma0[y1 * wp + x0];
+    float v11 = luma0[y1 * wp + x1];
+    return (v00 * (1.0f - wx) + v01 * wx) * (1.0f - wy) +
+           (v10 * (1.0f - wx) + v11 * wx) * wy;
+}
+
+inline void sample_bayer_4ch_pixel(__global const float* frame4, int plane, int wp,
+                                   int ny, int nx, int cfa_id,
+                                   float* out_val, int* out_color3) {
+    int py = ny >> 1;
+    int px = nx >> 1;
+    int p = (ny & 1) * 2 + (nx & 1); // 0:(0,0), 1:(0,1), 2:(1,0), 3:(1,1)
+    int ch4 = 1;
+    int col3 = 1;
+    if (cfa_id == 0) { // GBRG
+        if (p == 0) { ch4 = 1; col3 = 1; }
+        else if (p == 1) { ch4 = 3; col3 = 2; }
+        else if (p == 2) { ch4 = 0; col3 = 0; }
+        else { ch4 = 2; col3 = 1; }
+    } else if (cfa_id == 1) { // RGGB
+        if (p == 0) { ch4 = 0; col3 = 0; }
+        else if (p == 1) { ch4 = 1; col3 = 1; }
+        else if (p == 2) { ch4 = 2; col3 = 1; }
+        else { ch4 = 3; col3 = 2; }
+    } else if (cfa_id == 2) { // GRBG
+        if (p == 0) { ch4 = 1; col3 = 1; }
+        else if (p == 1) { ch4 = 0; col3 = 0; }
+        else if (p == 2) { ch4 = 3; col3 = 2; }
+        else { ch4 = 2; col3 = 1; }
+    } else { // BGGR
+        if (p == 0) { ch4 = 3; col3 = 2; }
+        else if (p == 1) { ch4 = 2; col3 = 1; }
+        else if (p == 2) { ch4 = 1; col3 = 1; }
+        else { ch4 = 0; col3 = 0; }
+    }
+    *out_val = frame4[ch4 * plane + py * wp + px];
+    *out_color3 = col3;
+}
+
+__kernel void mfsr_splat_1_5x(
+    __global const float* d_ref_4ch,
+    __global const float* d_alt_stack,
+    __global const float* d_ref_luma0,
+    __global const int* d_shifts_dy,
+    __global const int* d_shifts_dx,
+    __global const float* d_shifts_sub_dy,
+    __global const float* d_shifts_sub_dx,
+    int n_frames,
+    int img_h,
+    int img_w,
+    int hp,
+    int wp,
+    int ny,
+    int nx,
+    int tile_stride,
+    int out_h,
+    int out_w,
+    int cfa_id,
+    float noise_a,
+    float noise_b,
+    float wb_r,
+    float wb_g,
+    float wb_b,
+    __global float* out_y,
+    __global float2* out_gw)
+{
+    int ox = get_global_id(0);
+    int oy = get_global_id(1);
+    if (ox >= out_w || oy >= out_h) return;
+
+    float inv_scale = (float)img_w / (float)out_w;
+    float rx = ((float)ox + 0.5f) * inv_scale - 0.5f;
+    float ry = ((float)oy + 0.5f) * inv_scale - 0.5f;
+
+    // 1. Structure tensor anisotropy from reference half-res luma (d_ref_luma0)
+    float lx = rx * 0.5f;
+    float ly = ry * 0.5f;
+    float l_c = sample_luma0(d_ref_luma0, hp, wp, ly, lx);
+    float jxx = 0.0f, jyy = 0.0f, jxy = 0.0f;
+    for (int gy = -1; gy <= 1; ++gy) {
+        for (int gx = -1; gx <= 1; ++gx) {
+            float sx_l = lx + (float)gx;
+            float sy_l = ly + (float)gy;
+            float dx_v = 0.5f * (sample_luma0(d_ref_luma0, hp, wp, sy_l, sx_l + 1.0f) -
+                                 sample_luma0(d_ref_luma0, hp, wp, sy_l, sx_l - 1.0f));
+            float dy_v = 0.5f * (sample_luma0(d_ref_luma0, hp, wp, sy_l + 1.0f, sx_l) -
+                                 sample_luma0(d_ref_luma0, hp, wp, sy_l - 1.0f, sx_l));
+            jxx += dx_v * dx_v;
+            jyy += dy_v * dy_v;
+            jxy += dx_v * dy_v;
+        }
+    }
+    jxx *= (1.0f / 9.0f);
+    jyy *= (1.0f / 9.0f);
+    jxy *= (1.0f / 9.0f);
+
+    float tr = jxx + jyy;
+    float diff = jxx - jyy;
+    float disc = sqrt(max(diff * diff + 4.0f * jxy * jxy, 0.0f));
+    float lam1 = 0.5f * (tr + disc);
+    float lam2 = 0.5f * (tr - disc);
+    float aniso = clamp((lam1 - lam2) / (lam1 + lam2 + 1e-6f), 0.0f, 1.0f);
+    float detail_str = clamp(lam1 / (lam1 + 2e-4f), 0.0f, 1.0f);
+    float strength = aniso * detail_str;
+
+    float theta = 0.5f * atan2(2.0f * jxy, diff);
+    float nx_e = cos(theta);
+    float ny_e = sin(theta);
+    float tx_e = -ny_e;
+    float ty_e = nx_e;
+
+    float s_perp = 0.58f - 0.26f * strength;
+    float s_par  = 0.58f + 0.27f * strength;
+    float inv_vp = 0.5f / (s_perp * s_perp);
+    float inv_va = 0.5f / (s_par * s_par);
+
+    float m_xx = inv_vp * nx_e * nx_e + inv_va * tx_e * tx_e;
+    float m_xy = inv_vp * nx_e * ny_e + inv_va * tx_e * ty_e;
+    float m_yy = inv_vp * ny_e * ny_e + inv_va * ty_e * ty_e;
+
+    // Tile coordinates for bilinear flow interpolation in 4ch space
+    float tx_f = clamp(lx / (float)tile_stride - 0.5f, 0.0f, (float)(nx - 1));
+    float ty_f = clamp(ly / (float)tile_stride - 0.5f, 0.0f, (float)(ny - 1));
+    int tx0 = (int)floor(tx_f);
+    int ty0 = (int)floor(ty_f);
+    int tx1 = min(tx0 + 1, nx - 1);
+    int ty1 = min(ty0 + 1, ny - 1);
+    float twx = tx_f - (float)tx0;
+    float twy = ty_f - (float)ty0;
+
+    int plane = hp * wp;
+    int tile_plane = ny * nx;
+    float var_l = max(noise_a * max(l_c, 0.0f) + noise_b, 1e-7f) * 0.25f;
+
+    float num0 = 0.0f, num1 = 0.0f, num2 = 0.0f;
+    float den0 = 0.0f, den1 = 0.0f, den2 = 0.0f;
+    float wsum_rob = 0.0f;
+
+    for (int f = 0; f < n_frames; ++f) {
+        float fx_full = 0.0f;
+        float fy_full = 0.0f;
+        float ri = 1.0f;
+        __global const float* frame4 = d_ref_4ch;
+
+        if (f > 0) {
+            int k = f - 1;
+            int base_t = k * tile_plane;
+            int i00 = base_t + ty0 * nx + tx0;
+            int i01 = base_t + ty0 * nx + tx1;
+            int i10 = base_t + ty1 * nx + tx0;
+            int i11 = base_t + ty1 * nx + tx1;
+
+            float sdx00 = (float)d_shifts_dx[i00] + d_shifts_sub_dx[i00];
+            float sdx01 = (float)d_shifts_dx[i01] + d_shifts_sub_dx[i01];
+            float sdx10 = (float)d_shifts_dx[i10] + d_shifts_sub_dx[i10];
+            float sdx11 = (float)d_shifts_dx[i11] + d_shifts_sub_dx[i11];
+            float sdy00 = (float)d_shifts_dy[i00] + d_shifts_sub_dy[i00];
+            float sdy01 = (float)d_shifts_dy[i01] + d_shifts_sub_dy[i01];
+            float sdy10 = (float)d_shifts_dy[i10] + d_shifts_sub_dy[i10];
+            float sdy11 = (float)d_shifts_dy[i11] + d_shifts_sub_dy[i11];
+
+            float dx_4ch = (sdx00 * (1.0f - twx) + sdx01 * twx) * (1.0f - twy) +
+                           (sdx10 * (1.0f - twx) + sdx11 * twx) * twy;
+            float dy_4ch = (sdy00 * (1.0f - twx) + sdy01 * twx) * (1.0f - twy) +
+                           (sdy10 * (1.0f - twx) + sdy11 * twx) * twy;
+            fx_full = dx_4ch * 2.0f;
+            fy_full = dy_4ch * 2.0f;
+
+            frame4 = d_alt_stack + (size_t)k * 4 * (size_t)plane;
+
+            // Robustness weight against reference luma (zero-ghosting)
+            int ay = clamp((int)floor(ly + dy_4ch + 0.5f), 0, hp - 1);
+            int ax = clamp((int)floor(lx + dx_4ch + 0.5f), 0, wp - 1);
+            int aidx = ay * wp + ax;
+            float alt_l = 0.25f * (frame4[aidx] + frame4[plane + aidx] +
+                                   frame4[2 * plane + aidx] + frame4[3 * plane + aidx]);
+            float diff2 = (alt_l - l_c) * (alt_l - l_c);
+            float excess = max(diff2 - 2.5f * var_l, 0.0f);
+            ri = exp(-excess / (5.0f * var_l));
+        }
+        wsum_rob += ri;
+        if (ri < 0.02f) continue;
+
+        float sx = rx + fx_full;
+        float sy = ry + fy_full;
+        int ix0 = (int)floor(sx + 0.5f);
+        int iy0 = (int)floor(sy + 0.5f);
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            int nby = clamp(iy0 + dy, 0, img_h - 1);
+            float ddy = (float)nby - sy;
+            for (int dx = -1; dx <= 1; ++dx) {
+                int nbx = clamp(ix0 + dx, 0, img_w - 1);
+                float ddx = (float)nbx - sx;
+                float dist2 = ddx * ddx * m_xx + 2.0f * ddx * ddy * m_xy + ddy * ddy * m_yy;
+                float w_k = exp(-dist2) * ri;
+                float val = 0.0f;
+                int col3 = 1;
+                sample_bayer_4ch_pixel(frame4, plane, wp, nby, nbx, cfa_id, &val, &col3);
+                if (col3 == 0)      { num0 += w_k * val; den0 += w_k; }
+                else if (col3 == 1) { num1 += w_k * val; den1 += w_k; }
+                else                { num2 += w_k * val; den2 += w_k; }
+            }
+        }
+    }
+
+    float r_v = num0 / max(den0, 1e-6f);
+    float g_v = num1 / max(den1, 1e-6f);
+    float b_v = num2 / max(den2, 1e-6f);
+    float y_mfsr = 0.2126f * r_v * wb_r + 0.7152f * g_v * wb_g + 0.0722f * b_v * wb_b;
+
+    int oidx = oy * out_w + ox;
+    out_y[oidx] = y_mfsr;
+    out_gw[oidx] = (float2)(g_v, wsum_rob);
+}
+
+__kernel void mfsr_detail_gate_1_5x(
+    __global const float* in_y,
+    __global const float2* in_gw,
+    int out_h,
+    int out_w,
+    float noise_a,
+    float noise_b,
+    __global short* out_detail_i16,
+    __global uchar* out_gate_u8)
+{
+    int ox = get_global_id(0);
+    int oy = get_global_id(1);
+    if (ox >= out_w || oy >= out_h) return;
+
+    // Separable-equivalent 5x5 Gaussian-like lowpass (weights [1, 4, 6, 4, 1]/16)
+    const float w5[5] = { 1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f, 4.0f / 16.0f, 1.0f / 16.0f };
+    float y_lp = 0.0f;
+    float g_lp = 0.0f;
+    for (int dy = -2; dy <= 2; ++dy) {
+        int sy = clamp(oy + dy, 0, out_h - 1);
+        float wy = w5[dy + 2];
+        for (int dx = -2; dx <= 2; ++dx) {
+            int sx = clamp(ox + dx, 0, out_w - 1);
+            float w = wy * w5[dx + 2];
+            int idx = sy * out_w + sx;
+            y_lp += w * in_y[idx];
+            g_lp += w * in_gw[idx].x;
+        }
+    }
+
+    int cidx = oy * out_w + ox;
+    float y_c = in_y[cidx];
+    float2 gw_c = in_gw[cidx];
+    float detail_y = y_c - y_lp;
+    float detail_g_abs = fabs(gw_c.x - g_lp);
+
+    float sigma_mf = sqrt(max(noise_a * max(gw_c.x, 0.0f) + noise_b, 1e-8f) / max(gw_c.y, 1.0f));
+    float snr = detail_g_abs / (sigma_mf * 1.2f + 1e-5f);
+    float gate = clamp((snr - 0.5f) / 1.0f, 0.0f, 1.0f) *
+                 clamp((gw_c.y - 1.5f) / 2.0f, 0.0f, 1.0f);
+
+    int q_det = (int)rint(clamp(detail_y * 16384.0f, -32767.0f, 32767.0f));
+    int q_gate = (int)rint(clamp(gate * 255.0f, 0.0f, 255.0f));
+    out_detail_i16[cidx] = (short)q_det;
+    out_gate_u8[cidx] = (uchar)q_gate;
+}
+
+)CL";
+
 }  // namespace sm8650
