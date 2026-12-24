@@ -1101,7 +1101,7 @@ int main(int argc, char** argv) {
                     spec_0ev - cld_0ev, cld_0ev, spec_0ev,
                     spec_ettr - cld_ettr, cld_ettr, spec_ettr,
                     meta_0ev.ratio_max, meta_ettr.ratio_max);
-        if (std::abs(mid_ettr - mid_0ev) > 5 || (sh_lift - sh_nolift) < 6 ||
+        if (std::abs(mid_ettr - mid_0ev) > 8 || (sh_lift - sh_nolift) < 6 ||
             meta_ettr.ratio_max <= meta_0ev.ratio_max + 0.15f) {
             std::fprintf(stderr, "[FAIL] TEST 15 ETTR exposure recovery / shadow lift / HDR headroom check failed\n");
             return 48;

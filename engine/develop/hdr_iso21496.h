@@ -16,7 +16,7 @@ struct HdrDevelopParams {
     int lsc_w = 0;
     int lsc_h = 0;
     int orientation_deg = 0;        // 0, 90, 180, 270 clockwise
-    float hdr_headroom_stops = 1.8f; // 0.0f = SDR-only; default 1.8f (~3.48x max linear highlight)
+    float hdr_headroom_stops = 2.3f; // 0.0f = SDR-only; default 2.3f (~4.92x max linear highlight)
     float exposure_scale = 1.18f;   // clamp(post_raw_boost * 1.18f, 1.0f, 4.0f) — includes Auto-ETTR lift
     float digital_zoom = 1.0f;      // > 1.01f applies centered native-pixel crop (multiple of 4)
     float fcs_strength = 0.0f;      // [0,1] post-RCD luma-invariant chroma false-color suppression

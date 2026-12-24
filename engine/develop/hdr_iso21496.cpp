@@ -469,14 +469,16 @@ float compute_min_lsc_gain(const HdrDevelopParams& p) {
     return std::max(0.25f, mn);
 }
 
-// HDR highlight extension curve (zero fake midtone/shadow lift)
+// HDR highlight extension curve (zero fake midtone/shadow lift):
+// Smooth C1 physical-linear highlight release above k_hdr=0.62 with soft-knee rolloff
+// u / sqrt(1 + u^2) so Auto-ETTR preserved highlights shine naturally on HDR OLED displays.
 inline float hncs_hdr_curve(float x, float y_sdr, float max_hdr) {
     constexpr float k_hdr = 0.62f;
     if (x <= k_hdr || max_hdr <= 1.01f) return y_sdr;
     const float y0 = hncs_sdr_curve(k_hdr);
-    const float t = x - k_hdr;
     const float span = std::max(0.05f, max_hdr - y0);
-    return y0 + span * t / (t + span);
+    const float u = 1.35f * (x - k_hdr) / span;
+    return y0 + span * (u / std::sqrt(1.0f + u * u));
 }
 
 const float* apply_unclamped_lsc_if_enabled(const float* bayer_01,
@@ -692,27 +694,43 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         y_p3 = 0.2289746f * pr + 0.6917385f * pg + 0.0792869f * pb;
     };
 
-    // 2. Pass 1: Fast strided scene analysis + low-res base luminance grid (for halo-free local shadow lift)
+    // 2. Pass 1: Anti-aliased 2x2-subsampled cell analysis + edge-aware base luminance grid
     const int step_y = std::max(1, ch / 64);
     const int step_x = std::max(1, cw / 72);
     const int grid_h = (ch + step_y - 1) / step_y;
     const int grid_w = (cw + step_x - 1) / step_x;
     std::vector<float> base_grid(static_cast<size_t>(grid_h) * grid_w, 0.0f);
     std::vector<float> samples;
+    std::vector<float> cell_peaks;
     samples.reserve(static_cast<size_t>(grid_h) * grid_w);
+    cell_peaks.reserve(static_cast<size_t>(grid_h) * grid_w);
+    const int sub_dy = std::max(1, step_y / 3);
+    const int sub_dx = std::max(1, step_x / 3);
     for (int gy_i = 0; gy_i < grid_h; ++gy_i) {
-        const int ly = std::min(ch - 1, gy_i * step_y);
+        const int ly0 = std::min(ch - 1, gy_i * step_y);
         for (int gx_i = 0; gx_i < grid_w; ++gx_i) {
-            const int lx = std::min(cw - 1, gx_i * step_x);
-            float rc, gc, bc, pr, pg, pb, yp;
-            malvar_demosaic_pixel(src, W, H, cy0 + ly, cx0 + lx, cfa_id, rc, gc, bc);
-            wb_to_p3_luma(cy0 + ly, cx0 + lx,
-                          std::max(0.0f, rc) * wb_r,
-                          std::max(0.0f, gc) * wb_g,
-                          std::max(0.0f, bc) * wb_b,
-                          pr, pg, pb, yp);
-            base_grid[static_cast<size_t>(gy_i) * grid_w + gx_i] = yp;
-            samples.push_back(yp);
+            const int lx0 = std::min(cw - 1, gx_i * step_x);
+            float y_sum = 0.0f;
+            float y_pk = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                const int ly = std::min(ch - 1, ly0 + sy * sub_dy);
+                for (int sx = 0; sx < 2; ++sx) {
+                    const int lx = std::min(cw - 1, lx0 + sx * sub_dx);
+                    float rc, gc, bc, pr, pg, pb, yp;
+                    malvar_demosaic_pixel(src, W, H, cy0 + ly, cx0 + lx, cfa_id, rc, gc, bc);
+                    wb_to_p3_luma(cy0 + ly, cx0 + lx,
+                                  std::max(0.0f, rc) * wb_r,
+                                  std::max(0.0f, gc) * wb_g,
+                                  std::max(0.0f, bc) * wb_b,
+                                  pr, pg, pb, yp);
+                    y_sum += yp;
+                    if (yp > y_pk) y_pk = yp;
+                }
+            }
+            const float y_avg = 0.25f * y_sum;
+            base_grid[static_cast<size_t>(gy_i) * grid_w + gx_i] = y_avg;
+            samples.push_back(y_avg);
+            cell_peaks.push_back(y_pk);
         }
     }
     std::sort(samples.begin(), samples.end());
@@ -731,8 +749,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         return y_toe * exp_scale;
     };
 
-    // Pass 1b: Adaptive halo-free local shadow recovery (Google HDR+ style)
-    // Activated only in high-DR scenes (dr_stops >= 3.2) or when Auto-ETTR lifted exposure.
+    // Pass 1b: Adaptive edge-aware local shadow recovery (Google HDR+ Base-Detail style)
     const float x_p10 = std::max(1e-4f, luminance_to_x(y_p10));
     const float x_p98 = std::max(x_p10, luminance_to_x(y_p98));
     const float dr_stops = std::log2(x_p98 / x_p10);
@@ -740,8 +757,8 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     const float ettr_gate = smoothstep(1.30f, 2.20f, exp_scale);
     const float shadow_lift_strength = clamp01(p.local_shadow_lift) *
                                        std::max(dr_gate, 0.65f * ettr_gate);
-    // Max shadow gain ~ +0.55 EV (1.46x) in deep shadows, 1.0x in midtones/highlights
-    const float shadow_lift_max_gain = 1.0f + 0.46f * shadow_lift_strength;
+    // Max shadow gain ~ +0.54 EV (1.45x) in deep shadows, 1.0x in midtones/highlights
+    const float shadow_lift_max_gain = 1.0f + 0.45f * shadow_lift_strength;
 
     std::vector<float> base_x_grid;
     if (shadow_lift_strength > 1e-3f && grid_w >= 4 && grid_h >= 4) {
@@ -749,28 +766,40 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         for (size_t i = 0; i < base_grid.size(); ++i) {
             base_x_grid[i] = std::log2(std::max(1e-4f, luminance_to_x(base_grid[i])));
         }
-        // 2-pass separable 5-tap Gaussian blur in log2-luminance space (radius ~2.5% of width)
+        // 2-pass separable 5-tap edge-aware bilateral blur in log2-luminance space (sigma_r = 1.6 EV)
+        // Smooths intra-region foliage/texture while preventing bright-sky bleed across 3+ EV boundaries.
         std::vector<float> tmp_g(base_x_grid.size());
         static constexpr float kG5[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
+        constexpr float kInv2Sig2 = 0.5f / (1.6f * 1.6f);
         for (int pass = 0; pass < 2; ++pass) {
             for (int y = 0; y < grid_h; ++y) {
                 const size_t row = static_cast<size_t>(y) * grid_w;
                 for (int x = 0; x < grid_w; ++x) {
-                    float acc = 0.0f;
+                    const float vc = base_x_grid[row + x];
+                    float acc = 0.0f, wsum = 0.0f;
                     for (int dx = -2; dx <= 2; ++dx) {
-                        acc += kG5[dx + 2] * base_x_grid[row + clamp_i(x + dx, 0, grid_w - 1)];
+                        const float vn = base_x_grid[row + clamp_i(x + dx, 0, grid_w - 1)];
+                        const float d = vn - vc;
+                        const float w = kG5[dx + 2] * std::exp(-(d * d) * kInv2Sig2);
+                        acc += w * vn;
+                        wsum += w;
                     }
-                    tmp_g[row + x] = acc;
+                    tmp_g[row + x] = acc / std::max(wsum, 1e-6f);
                 }
             }
             for (int y = 0; y < grid_h; ++y) {
                 const size_t row = static_cast<size_t>(y) * grid_w;
                 for (int x = 0; x < grid_w; ++x) {
-                    float acc = 0.0f;
+                    const float vc = tmp_g[row + x];
+                    float acc = 0.0f, wsum = 0.0f;
                     for (int dy = -2; dy <= 2; ++dy) {
-                        acc += kG5[dy + 2] * tmp_g[static_cast<size_t>(clamp_i(y + dy, 0, grid_h - 1)) * grid_w + x];
+                        const float vn = tmp_g[static_cast<size_t>(clamp_i(y + dy, 0, grid_h - 1)) * grid_w + x];
+                        const float d = vn - vc;
+                        const float w = kG5[dy + 2] * std::exp(-(d * d) * kInv2Sig2);
+                        acc += w * vn;
+                        wsum += w;
                     }
-                    base_x_grid[row + x] = acc;
+                    base_x_grid[row + x] = acc / std::max(wsum, 1e-6f);
                 }
             }
         }
@@ -780,10 +809,10 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     }
 
     auto sample_local_shadow_gain = [&](int ly, int lx, float x_val) -> float {
-        // C1-smooth, strictly monotonic rolloff: at x_val <= 0.002 or x_val >= 0.50, w_sh == 0.0f
-        // exactly (zero discontinuity). For G_max <= 1.46 over [0.08, 0.50], d(x*g(x))/dx >= 0.75 > 0
-        // everywhere, eliminating highlight-in-shadow contour rings.
-        if (base_x_grid.empty() || x_val <= 0.002f || x_val >= 0.50f) return 1.0f;
+        // C1-smooth, strictly monotonic rolloff: at x_val <= 0.0015 or x_val >= 0.60, w_sh == 0.0f
+        // exactly (zero discontinuity, strictly decoupled from HDR k_hdr=0.62).
+        // For G_max <= 1.45 over [0.12, 0.60], d(x*g(x))/dx >= 0.72 > 0 everywhere.
+        if (base_x_grid.empty() || x_val <= 0.0015f || x_val >= 0.60f) return 1.0f;
         const float fu = static_cast<float>(lx) * static_cast<float>(grid_w - 1) / static_cast<float>(std::max(1, cw - 1));
         const float fv = static_cast<float>(ly) * static_cast<float>(grid_h - 1) / static_cast<float>(std::max(1, ch - 1));
         const int gx0 = clamp_i(static_cast<int>(fu), 0, grid_w - 2);
@@ -795,25 +824,38 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         const float b01 = base_x_grid[static_cast<size_t>(gy0 + 1) * grid_w + gx0];
         const float b11 = base_x_grid[static_cast<size_t>(gy0 + 1) * grid_w + gx0 + 1];
         const float bx = lerpf(lerpf(b00, b10, tx), lerpf(b01, b11, tx), ty);
-        // Smoothly lift shadows (bx in [0.004..0.22]) and smoothly taper pixel highlights ([0.08..0.50])
-        const float w_toe = smoothstep(0.002f, 0.015f, x_val);
-        const float w_base = 1.0f - smoothstep(0.06f, 0.22f, bx);
-        const float w_hi = 1.0f - smoothstep(0.08f, 0.50f, x_val);
+        const float w_toe = smoothstep(0.0015f, 0.012f, x_val);
+        const float w_base = 1.0f - smoothstep(0.05f, 0.24f, bx);
+        const float w_hi = 1.0f - smoothstep(0.12f, 0.60f, x_val);
         const float w_sh = w_toe * w_base * w_hi;
-        return lerpf(1.0f, shadow_lift_max_gain, w_sh);
+        float g = lerpf(1.0f, shadow_lift_max_gain, w_sh);
+        // Subtle Base-Detail micro-contrast preservation inside lifted shadows (prevents flat/milky look)
+        if (g > 1.02f) {
+            const float detail_ratio = clampf(x_val / std::max(bx, 0.008f), 0.55f, 1.85f);
+            const float mc_exp = 0.12f * (g - 1.0f) / 0.45f;
+            g *= std::pow(detail_ratio, mc_exp);
+        }
+        return g;
     };
 
     float ratio_max = 1.0f;
     if (hdr_on) {
-        float max_ratio_est = 1.0f;
-        for (float yp : samples) {
+        // Robust 99.5th-percentile highlight ratio (avoids single hot pixel wasting 8-bit Gain Map precision)
+        std::vector<float> ratios;
+        ratios.reserve(cell_peaks.size());
+        for (float yp : cell_peaks) {
             float x = luminance_to_x(yp);
             float ys = hncs_sdr_curve(x);
             float yh = hncs_hdr_curve(x, ys, max_hdr);
-            float r = (yh + kEpsHdr) / (ys + kEpsSdr);
-            if (r > max_ratio_est) max_ratio_est = r;
+            ratios.push_back((yh + kEpsHdr) / (ys + kEpsSdr));
         }
-        ratio_max = clampf(max_ratio_est, 1.25f, max_hdr);
+        float p995_ratio = 1.0f;
+        if (!ratios.empty()) {
+            std::sort(ratios.begin(), ratios.end());
+            size_t idx = std::min(ratios.size() - 1, static_cast<size_t>(ratios.size() * 0.995));
+            p995_ratio = ratios[idx];
+        }
+        ratio_max = clampf(p995_ratio, 1.25f, max_hdr);
     }
     const float inv_log2_rmax = hdr_on ? (1.0f / std::max(1e-5f, std::log2(ratio_max))) : 0.0f;
 
