@@ -9,6 +9,14 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
   - Film simulation mode reusing **SpectraLab** (Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette, unified GLES preview & final pass).
   - Minimal Camera2 + `MediaRecorder` `VIDEO` slot.
 
+## [1.2.1] - 2026-12-25
+
+### Fixed
+- **Zero-Crop Outer Border False-Color Fringe Fix (`fix/rcd-border-reflect`)**:
+  - **Stage-1 HDR+ Wiener Merge (`hdrplus_kernels.cl.h`, `hdrplus_opencl.cpp`)**: Added smooth cubic border-weight guard (`wsum < 0.25`) in `normalize_and_unpack_bayer` and `merge_cpu` that blends outer border pixels (where single-tile Hann window `wsum` dropped to `5.8e-6`, amplifying FFT leakage `~400×` into saturated magenta/green/yellow blobs) cleanly back to the DPC-filtered reference frame (`ref_4ch`) with zero interior impact (`ws >= 0.25 -> blend = 1.0`).
+  - **Stage-3 RCD Demosaic (`rcd_demosaic.cpp`)**: Replaced border `clamp_i` with Bayer-phase-preserving mirror reflection (`reflect_bayer`) across full `kHalo` padding on all 4 edges (`[TEST 24]`: `ramp_border = 0.0000`, `checker border=0.0532 <= interior=0.0928`; 24/24 PASS).
+  - Verified on Meizu 21 (`27MP 6000×4500`, zero cropping): top-row `max_chroma` dropped from `173 -> 29` (`mean_ch: 43.9 -> 9.3`) and right-edge `max_chroma` dropped from `130 -> 33` (`mean_ch: 34.2 -> 9.2`), matching interior noise floor pixel-for-pixel.
+
 ## [1.2.0] - 2026-12-25
 
 ### Added & Improved

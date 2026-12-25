@@ -848,6 +848,7 @@ __kernel void wiener_merge_32x32_fast(
 __kernel void normalize_and_unpack_bayer(
     __global const float* acc_4ch,
     __global const float* wsum,
+    __global const float* ref_4ch,
     __global float* out_bayer,
     int img_h,
     int img_w,
@@ -863,11 +864,17 @@ __kernel void normalize_and_unpack_bayer(
 
     int plane = hp * wp;
     int idx = y * wp + x;
-    float inv_w = 1.0f / max(wsum[idx], 1e-6f);
-    float r  = clamp(acc_4ch[idx] * inv_w, 0.0f, 1.0f);
-    float gr = clamp(acc_4ch[plane + idx] * inv_w, 0.0f, 1.0f);
-    float gb = clamp(acc_4ch[2 * plane + idx] * inv_w, 0.0f, 1.0f);
-    float b  = clamp(acc_4ch[3 * plane + idx] * inv_w, 0.0f, 1.0f);
+    float ws = wsum[idx];
+    float inv_w = 1.0f / max(ws, 1e-6f);
+    // Border guard: interior overlapping Hann tiles always have ws >= 0.50; outermost border
+    // pixels without a neighbor tile drop to ~5.8e-6, which would amplify FFT leakage 400x.
+    // Smoothly fall back to the clean DPC-filtered reference frame ref_4ch when ws < 0.25.
+    float t = clamp((ws - 0.02f) / 0.23f, 0.0f, 1.0f);
+    float blend = t * t * (3.0f - 2.0f * t);
+    float r  = clamp(mix(ref_4ch[idx],             acc_4ch[idx] * inv_w,             blend), 0.0f, 1.0f);
+    float gr = clamp(mix(ref_4ch[plane + idx],     acc_4ch[plane + idx] * inv_w,     blend), 0.0f, 1.0f);
+    float gb = clamp(mix(ref_4ch[2 * plane + idx], acc_4ch[2 * plane + idx] * inv_w, blend), 0.0f, 1.0f);
+    float b  = clamp(mix(ref_4ch[3 * plane + idx], acc_4ch[3 * plane + idx] * inv_w, blend), 0.0f, 1.0f);
 
     float p00, p01, p10, p11;
     if (cfa_id == 0) { p00 = gr; p01 = b;  p10 = r;  p11 = gb; }       // GBRG

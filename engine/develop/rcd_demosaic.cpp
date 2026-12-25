@@ -19,6 +19,17 @@ inline int clamp_i(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+// Mirror-reflect index into [0, n-1] while strictly preserving parity (i & 1) for even n >= 2.
+// Guarantees Bayer CFA phase continuity at all 4 image borders (zero false-color border fringes).
+inline int reflect_bayer(int i, int n) {
+    if (n <= 1) return 0;
+    while (i < 0 || i >= n) {
+        if (i < 0) i = -i;
+        if (i >= n) i = 2 * (n - 1) - i;
+    }
+    return i;
+}
+
 // Phase enum: 0=R, 1=G_R, 2=G_B, 3=B
 inline int cfa_phase(int y, int x, int cfa_id) {
     const int idx = ((y & 1) << 1) | (x & 1);
@@ -140,10 +151,12 @@ void rcd_demosaic_wb_tile(const float* src_bayer,
     const int kHalo = do_chroma_pass ? 12 : 8;
     constexpr float kEps = 1e-10f;
 
-    const int wy0 = std::max(0, y0 - kHalo);
-    const int wy1 = std::min(H, y1 + kHalo);
-    const int wx0 = std::max(0, x0 - kHalo);
-    const int wx1 = std::min(W, x1 + kHalo);
+    // Always keep full kHalo padding on all 4 sides via Bayer-phase-preserving reflection
+    // so outer image borders never break GBRG/RGGB CFA parity or produce false-color fringes.
+    const int wy0 = y0 - kHalo;
+    const int wy1 = y1 + kHalo;
+    const int wx0 = x0 - kHalo;
+    const int wx1 = x1 + kHalo;
     const int wh = wy1 - wy0;
     const int ww = wx1 - wx0;
     const size_t n_win = static_cast<size_t>(wh) * static_cast<size_t>(ww);
@@ -157,15 +170,17 @@ void rcd_demosaic_wb_tile(const float* src_bayer,
     std::vector<float>& r_buf   = sc.r_buf;
     std::vector<float>& b_buf   = sc.b_buf;
 
-    // Pass 0: WB pre-scale in padded window
+    // Pass 0: WB pre-scale in padded window (phase-preserving mirror reflection outside [0,W)x[0,H))
     for (int ly = 0; ly < wh; ++ly) {
         const int gy = wy0 + ly;
-        const float* srow = src_bayer + static_cast<size_t>(gy) * W;
+        const int ry = reflect_bayer(gy, H);
+        const float* srow = src_bayer + static_cast<size_t>(ry) * W;
         float* drow = wb_buf.data() + static_cast<size_t>(ly) * ww;
         for (int lx = 0; lx < ww; ++lx) {
             const int gx = wx0 + lx;
-            const int ph = cfa_phase(gy, gx, cid);
-            drow[lx] = std::max(0.0f, srow[gx]) * wb_tbl[ph];
+            const int rx = reflect_bayer(gx, W);
+            const int ph = cfa_phase(ry, rx, cid);
+            drow[lx] = std::max(0.0f, srow[rx]) * wb_tbl[ph];
         }
     }
 

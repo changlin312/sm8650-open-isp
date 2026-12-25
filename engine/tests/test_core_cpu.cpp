@@ -1822,6 +1822,67 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 24. Test RCD Border Bayer-Phase-Preserving Reflection (Zero Outer 1-3px False-Color Fringe)
+    {
+        const int W = 128, H = 96;
+        const float asn[3] = {0.5f, 1.0f, 0.6f};
+        const float gr = 1.0f / asn[0], gg = 1.0f / asn[1], gb = 1.0f / asn[2];
+        // Neutral gradient with high-contrast stripes running all the way to all 4 borders
+        std::vector<float> bayer(static_cast<size_t>(W) * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                float lvl = ((x / 4 + y / 4) & 1) ? 0.65f : 0.15f;
+                int p = ((y & 1) << 1) | (x & 1);
+                bayer[static_cast<size_t>(y) * W + x] =
+                    (p == 2) ? (lvl * asn[0]) : ((p == 1) ? (lvl * asn[2]) : (lvl * asn[1]));
+            }
+        }
+        std::vector<float> rgb(static_cast<size_t>(W) * H * 3, 0.0f);
+        sm8650::rcd_demosaic_wb_band(bayer.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, rgb.data(), 0.45f, 0.06f, 0.75f);
+
+        float max_border_chroma = 0.0f;
+        float max_interior_chroma = 0.0f;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const float* q = &rgb[(static_cast<size_t>(y) * W + x) * 3];
+                float ch = std::max(q[0], std::max(q[1], q[2])) - std::min(q[0], std::min(q[1], q[2]));
+                if (x >= 3 && x < W - 3 && y >= 3 && y < H - 3) {
+                    if (ch > max_interior_chroma) max_interior_chroma = ch;
+                } else {
+                    if (ch > max_border_chroma) max_border_chroma = ch;
+                }
+            }
+        }
+        // Also check smooth neutral ramp running to all 4 borders (old clamp broke Bayer phase here)
+        std::vector<float> ramp(static_cast<size_t>(W) * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                float lvl = 0.15f + 0.50f * (static_cast<float>(x) / static_cast<float>(W - 1));
+                int p = ((y & 1) << 1) | (x & 1);
+                ramp[static_cast<size_t>(y) * W + x] =
+                    (p == 2) ? (lvl * asn[0]) : ((p == 1) ? (lvl * asn[2]) : (lvl * asn[1]));
+            }
+        }
+        std::vector<float> ramp_rgb(static_cast<size_t>(W) * H * 3, 0.0f);
+        sm8650::rcd_demosaic_wb_band(ramp.data(), W, H, 0, gr, gg, gb, 0, H, 0, W, ramp_rgb.data(), 0.45f, 0.06f, 0.75f);
+        float max_ramp_border_ch = 0.0f;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                if (x >= 3 && x < W - 3 && y >= 3 && y < H - 3) continue;
+                const float* q = &ramp_rgb[(static_cast<size_t>(y) * W + x) * 3];
+                float ch = std::max(q[0], std::max(q[1], q[2])) - std::min(q[0], std::min(q[1], q[2]));
+                if (ch > max_ramp_border_ch) max_ramp_border_ch = ch;
+            }
+        }
+        std::printf("[TEST 24] RCD border Bayer-reflection: checker(border=%.4f vs interior=%.4f) ramp_border=%.4f\n",
+                    max_border_chroma, max_interior_chroma, max_ramp_border_ch);
+        if (max_border_chroma > max_interior_chroma + 0.02f || max_ramp_border_ch >= 0.01f) {
+            std::fprintf(stderr, "[FAIL] TEST 24 border false-color fringe detected: border=%.4f interior=%.4f ramp=%.4f\n",
+                         max_border_chroma, max_interior_chroma, max_ramp_border_ch);
+            return 75;
+        }
+    }
+
     std::printf("\n[ALL HOST CORE TESTS PASSED]\n");
     return 0;
 }

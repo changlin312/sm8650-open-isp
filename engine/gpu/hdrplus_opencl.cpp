@@ -611,6 +611,7 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
     cl_uint arg = 0;
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_acc_);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_wsum_);
+    cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_ref_4ch_);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_bayer_in_);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &img_h);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &img_w);
@@ -920,6 +921,7 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
     cl_uint arg = 0;
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_acc_);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_wsum_);
+    cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_ref_4ch_);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_bayer_in_);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &img_h);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &img_w);
@@ -1338,9 +1340,15 @@ bool HdrPlusMerger::merge_cpu(const std::vector<RawImage>& frames,
     const size_t sp = static_cast<size_t>(h2) * w2;
     for (int y = 0; y < h2; ++y) {
         for (int x = 0; x < w2; ++x) {
-            float iw = 1.0f / std::max(wsum[static_cast<size_t>(y) * wp + x], 1e-6f);
+            const size_t idx = static_cast<size_t>(y) * wp + x;
+            const float ws = wsum[idx];
+            const float iw = 1.0f / std::max(ws, 1e-6f);
+            const float t = std::min(1.0f, std::max(0.0f, (ws - 0.02f) / 0.23f));
+            const float blend = t * t * (3.0f - 2.0f * t);
             for (int ch = 0; ch < 4; ++ch) {
-                float v = acc[ch * plane + static_cast<size_t>(y) * wp + x] * iw;
+                const float v_mrg = acc[ch * plane + idx] * iw;
+                const float v_ref = f4[0][ch * plane + idx];
+                const float v = v_ref + (v_mrg - v_ref) * blend;
                 out4[ch * sp + static_cast<size_t>(y) * w2 + x] = std::min(1.0f, std::max(0.0f, v));
             }
         }
