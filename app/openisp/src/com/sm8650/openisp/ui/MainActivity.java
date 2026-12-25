@@ -920,6 +920,13 @@ public class MainActivity extends Activity {
     private int resolveBurstFrames() {
         if (currentFrames > 0) return currentFrames;
         int iso = exposureState.isoLocked ? exposureState.manualIso : liveIso;
+        // P1: 0.7x UW extreme low-light adaptive 10-12 frames (safe under rawReader maxImages=14 & pool=16)
+        if (Camera2Controller.CAM_UW.equals(activeCameraId)) {
+            if (iso >= 1200) return 12;
+            if (iso >= 800) return 10;
+            if (iso <= 250) return 4;
+            return 6;
+        }
         if (iso <= 250) return 4;
         if (iso <= 800) return 6;
         return 8;

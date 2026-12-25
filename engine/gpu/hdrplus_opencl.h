@@ -17,6 +17,7 @@ struct HdrPlusConfig {
     float wiener_c = 8.0f;
     int max_shift = 64;
     bool enable_subpixel_mfsr = true;  // Q4: parabolic sub-pixel align + Fourier phase-shift fusion
+    bool enable_dpc = true;            // P1: pre-alignment same-color 8-neighbor hot/dead pixel removal
     bool enable_mfsr_1_5x = false;     // 1.5x (27MP, 6000x4500) SNR-gated MFSR detail output
     float mfsr_asn[3] = {0.5f, 1.0f, 0.6f};
 };

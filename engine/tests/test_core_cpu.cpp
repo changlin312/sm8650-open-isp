@@ -1486,6 +1486,81 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 19. Test P1: Pre-alignment Same-Color 8-Neighbor DPC (Hot/Dead Pixel Removal + Texture Safety)
+    {
+        const int W = 128, H = 128;
+        // 19a. Isolated hot & dead pixels inside smooth background
+        std::vector<sm8650::RawImage> dpc_burst(2);
+        for (int f = 0; f < 2; ++f) {
+            dpc_burst[f].width = W;
+            dpc_burst[f].height = H;
+            dpc_burst[f].meta.cfa = "GBRG";
+            dpc_burst[f].bayer.assign(static_cast<size_t>(W) * H, 0.30f);
+            // Inject isolated hot pixel at (32, 32) and isolated dead pixel at (64, 64)
+            dpc_burst[f].bayer[static_cast<size_t>(32) * W + 32] = 0.98f;
+            dpc_burst[f].bayer[static_cast<size_t>(64) * W + 64] = 0.00f;
+        }
+        sm8650::HdrPlusConfig cfg_no_dpc; cfg_no_dpc.enable_dpc = false;
+        sm8650::HdrPlusConfig cfg_dpc;    cfg_dpc.enable_dpc = true;
+        std::vector<float> out_nodpc, out_dpc;
+        float ne0 = 0.0f, ne1 = 0.0f;
+        sm8650::MergeTimings mt0, mt1;
+        if (!sm8650::HdrPlusMerger::merge_cpu(dpc_burst, cfg_no_dpc, out_nodpc, ne0, mt0, &err) ||
+            !sm8650::HdrPlusMerger::merge_cpu(dpc_burst, cfg_dpc, out_dpc, ne1, mt1, &err)) {
+            std::fprintf(stderr, "[FAIL] TEST 19a merge_cpu failed: %s\n", err.c_str());
+            return 63;
+        }
+        const float hot_err = std::fabs(out_dpc[static_cast<size_t>(32) * W + 32] - 0.30f);
+        const float dead_err = std::fabs(out_dpc[static_cast<size_t>(64) * W + 64] - 0.30f);
+        if (hot_err > 0.005f || dead_err > 0.005f ||
+            out_nodpc[static_cast<size_t>(32) * W + 32] < 0.90f) {
+            std::fprintf(stderr, "[FAIL] TEST 19a DPC failed to remove isolated hot/dead pixels: hot_err=%.4f dead_err=%.4f\n",
+                         hot_err, dead_err);
+            return 64;
+        }
+
+        // 19b. High-frequency texture safety: sharp vertical edge + 45-deg edge + 2D Nyquist checkerboard
+        std::vector<sm8650::RawImage> tex_burst(2);
+        for (int f = 0; f < 2; ++f) {
+            tex_burst[f].width = W;
+            tex_burst[f].height = H;
+            tex_burst[f].meta.cfa = "GBRG";
+            tex_burst[f].bayer.resize(static_cast<size_t>(W) * H);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    float v = 0.20f;
+                    if (y < H / 2 && x < W / 2) {
+                        // Sharp 2px vertical line
+                        v = ((x / 2) == 16) ? 0.85f : 0.15f;
+                    } else if (y < H / 2 && x >= W / 2) {
+                        // Sharp 45-deg diagonal edge
+                        v = (((x - W / 2) / 2) >= (y / 2)) ? 0.80f : 0.15f;
+                    } else {
+                        // 2D same-color Nyquist checkerboard
+                        v = ((((x / 2) + (y / 2)) & 1) == 0) ? 0.75f : 0.15f;
+                    }
+                    tex_burst[f].bayer[static_cast<size_t>(y) * W + x] = v;
+                }
+            }
+        }
+        std::vector<float> tex_nodpc, tex_dpc;
+        sm8650::HdrPlusMerger::merge_cpu(tex_burst, cfg_no_dpc, tex_nodpc, ne0, mt0, &err);
+        sm8650::HdrPlusMerger::merge_cpu(tex_burst, cfg_dpc, tex_dpc, ne1, mt1, &err);
+        float max_tex_diff = 0.0f;
+        for (int y = 8; y < H - 8; ++y) {
+            for (int x = 8; x < W - 8; ++x) {
+                max_tex_diff = std::max(max_tex_diff, std::fabs(tex_dpc[static_cast<size_t>(y) * W + x] -
+                                                                tex_nodpc[static_cast<size_t>(y) * W + x]));
+            }
+        }
+        std::printf("[TEST 19] P1 8-nb DPC: hot_err=%.2e dead_err=%.2e | HF texture max_diff=%.2e\n",
+                    hot_err, dead_err, max_tex_diff);
+        if (max_tex_diff > 1e-5f) {
+            std::fprintf(stderr, "[FAIL] TEST 19b DPC altered high-frequency texture! max_diff=%.3e\n", max_tex_diff);
+            return 65;
+        }
+    }
+
     std::printf("\n[ALL HOST CORE TESTS PASSED]\n");
     return 0;
 }

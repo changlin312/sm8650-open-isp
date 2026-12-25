@@ -101,6 +101,40 @@ void fft32_1d_cpu(float* re, float* im, bool inverse) {
     }
 }
 
+inline float dpc_8nb_cpu(float c,
+                         float n, float s, float w, float e,
+                         float nw, float ne, float sw, float se) {
+    float mn4 = std::min(std::min(n, s), std::min(w, e));
+    float mx4 = std::max(std::max(n, s), std::max(w, e));
+    float mn8 = std::min(mn4, std::min(std::min(nw, ne), std::min(sw, se)));
+    float mx8 = std::max(mx4, std::max(std::max(nw, ne), std::max(sw, se)));
+    float med4 = 0.5f * ((n + s + w + e) - mn4 - mx4);
+    float thr = std::max(0.05f, 0.85f * (mx8 - mn8) + 0.15f * med4);
+    if (c > mx8 + thr || c < mn8 - thr) return med4;
+    return c;
+}
+
+std::vector<float> apply_dpc_bayer_cpu(const std::vector<float>& src, int H, int W) {
+    std::vector<float> dst(src.size());
+    for (int y = 0; y < H; ++y) {
+        int py0 = y & 1;
+        int ym = std::max(py0, y - 2);
+        int yp = std::min(H - 2 + py0, y + 2);
+        for (int x = 0; x < W; ++x) {
+            int px0 = x & 1;
+            int xm = std::max(px0, x - 2);
+            int xp = std::min(W - 2 + px0, x + 2);
+            dst[static_cast<size_t>(y) * W + x] = dpc_8nb_cpu(
+                src[static_cast<size_t>(y) * W + x],
+                src[static_cast<size_t>(ym) * W + x],  src[static_cast<size_t>(yp) * W + x],
+                src[static_cast<size_t>(y)  * W + xm], src[static_cast<size_t>(y)  * W + xp],
+                src[static_cast<size_t>(ym) * W + xm], src[static_cast<size_t>(ym) * W + xp],
+                src[static_cast<size_t>(yp) * W + xm], src[static_cast<size_t>(yp) * W + xp]);
+        }
+    }
+    return dst;
+}
+
 std::vector<float> downsample_2x2_cpu(const std::vector<float>& src, int sh, int sw, int& dh, int& dw) {
     dh = sh / 2;
     dw = sw / 2;
@@ -437,6 +471,8 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
         cl_.clSetKernelArg(k_pack_, arg++, sizeof(int), &wp);
         cl_.clSetKernelArg(k_pack_, arg++, sizeof(int), &cfa_id);
         cl_.clSetKernelArg(k_pack_, arg++, sizeof(int), &frame_slot);
+        int dpc_flag = cfg.enable_dpc ? 1 : 0;
+        cl_.clSetKernelArg(k_pack_, arg++, sizeof(int), &dpc_flag);
         size_t gs[2] = {static_cast<size_t>(wp), static_cast<size_t>(hp)};
         rc = cl_.clEnqueueNDRangeKernel(queue_, k_pack_, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
         if (rc != CL_SUCCESS) return false;
@@ -750,6 +786,8 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
         cl_.clSetKernelArg(k_pack_u16_, arg++, sizeof(float), &f.black_level[2]);
         cl_.clSetKernelArg(k_pack_u16_, arg++, sizeof(float), &f.black_level[3]);
         cl_.clSetKernelArg(k_pack_u16_, arg++, sizeof(float), &inv_denom);
+        int dpc_flag = cfg.enable_dpc ? 1 : 0;
+        cl_.clSetKernelArg(k_pack_u16_, arg++, sizeof(int), &dpc_flag);
         size_t gs[2] = {static_cast<size_t>(wp), static_cast<size_t>(hp)};
         rc = cl_.clEnqueueNDRangeKernel(queue_, k_pack_u16_, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
         if (rc != CL_SUCCESS) return false;
@@ -1065,8 +1103,14 @@ bool HdrPlusMerger::merge_cpu(const std::vector<RawImage>& frames,
     const size_t plane = static_cast<size_t>(hp) * wp;
 
     auto pack_padded = [&](const RawImage& img, std::vector<float>& out4, std::vector<float>& luma) {
+        std::vector<float> dpc_tmp;
+        const float* bayer_ptr = img.bayer.data();
+        if (cfg.enable_dpc) {
+            dpc_tmp = apply_dpc_bayer_cpu(img.bayer, img_h, img_w);
+            bayer_ptr = dpc_tmp.data();
+        }
         std::vector<float> tmp4(static_cast<size_t>(4) * h2 * w2);
-        pack_bayer_4ch_planar(img.bayer.data(), img_w, img_h, img.meta.cfa, tmp4.data());
+        pack_bayer_4ch_planar(bayer_ptr, img_w, img_h, img.meta.cfa, tmp4.data());
         out4.assign(4 * plane, 0.0f);
         luma.assign(plane, 0.0f);
         const size_t sp = static_cast<size_t>(h2) * w2;
