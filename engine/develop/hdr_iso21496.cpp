@@ -848,65 +848,86 @@ float compute_global_roi_ev(const float* x_grid,
     const float x_p99 = all_vals[std::min(n_cells - 1, static_cast<size_t>(n_cells * 0.990))];
     if (out_p99_luma) *out_p99_luma = x_p99;
 
-    // Resolve normalized ROI bounds [l, t, r, b]
-    float rl = 0.325f, rt = 0.325f, rr = 0.675f, rb = 0.675f;
-    if ((roi_type == ROI_FACE || roi_type == ROI_TAP) && roi_rect != nullptr) {
-        float l = clamp01(roi_rect[0]);
-        float t = clamp01(roi_rect[1]);
-        float r = clamp01(roi_rect[2]);
-        float b = clamp01(roi_rect[3]);
-        if (r > l + 0.02f && b > t + 0.02f) {
-            rl = l; rt = t; rr = r; rb = b;
-        }
-    }
-    const float cx = 0.5f * (rl + rr);
-    const float cy = 0.5f * (rt + rb);
-    const float sx = std::max(0.05f, 0.5f * (rr - rl));
-    const float sy = std::max(0.05f, 0.5f * (rb - rt));
-
-    struct WeightedVal {
-        float v;
-        float w;
-    };
-    std::vector<WeightedVal> roi_vals;
-    roi_vals.reserve(n_cells / 4 + 16);
-    float w_total = 0.0f;
-
+    float l_roi = 0.18f;
     const float inv_gw = 1.0f / static_cast<float>(grid_w);
     const float inv_gh = 1.0f / static_cast<float>(grid_h);
-    for (int gy = 0; gy < grid_h; ++gy) {
-        const float v = (static_cast<float>(gy) + 0.5f) * inv_gh;
-        if (v < rt || v > rb) continue;
-        const float dy = (v - cy) / sy;
-        for (int gx = 0; gx < grid_w; ++gx) {
-            const float u = (static_cast<float>(gx) + 0.5f) * inv_gw;
-            if (u < rl || u > rr) continue;
-            const float dx = (u - cx) / sx;
-            const float w = std::exp(-0.5f * (dx * dx + dy * dy));
-            roi_vals.push_back({x_grid[static_cast<size_t>(gy) * grid_w + gx], w});
-            w_total += w;
+
+    if (roi_type == ROI_CENTER) {
+        // Smooth full-frame center-weighted Gaussian geometric mean (sigma=0.36, DSLR/Hasselblad style).
+        // Clamping each cell at x_p99 preserves <1% spotlight immunity while eliminating sudden
+        // median-flip brightness jumps when panning slightly across high-contrast boundaries.
+        constexpr float kInv2Sig2 = 0.5f / (0.36f * 0.36f);
+        const float hi_cap = std::max(1e-4f, x_p99);
+        double log_sum = 0.0;
+        double w_sum = 0.0;
+        for (int gy = 0; gy < grid_h; ++gy) {
+            const float dv = (static_cast<float>(gy) + 0.5f) * inv_gh - 0.5f;
+            for (int gx = 0; gx < grid_w; ++gx) {
+                const float du = (static_cast<float>(gx) + 0.5f) * inv_gw - 0.5f;
+                const double w = std::exp(-static_cast<double>(du * du + dv * dv) * kInv2Sig2);
+                const float v = std::min(hi_cap, std::max(1e-4f, x_grid[static_cast<size_t>(gy) * grid_w + gx]));
+                log_sum += w * std::log(static_cast<double>(v));
+                w_sum += w;
+            }
         }
-    }
+        l_roi = (w_sum > 1e-9) ? static_cast<float>(std::exp(log_sum / w_sum)) : 0.18f;
+    } else {
+        // Explicit subject ROI (FACE or TAP): weighted median inside the target box
+        float rl = 0.325f, rt = 0.325f, rr = 0.675f, rb = 0.675f;
+        if (roi_rect != nullptr) {
+            float l = clamp01(roi_rect[0]);
+            float t = clamp01(roi_rect[1]);
+            float r = clamp01(roi_rect[2]);
+            float b = clamp01(roi_rect[3]);
+            if (r > l + 0.02f && b > t + 0.02f) {
+                rl = l; rt = t; rr = r; rb = b;
+            }
+        }
+        const float cx = 0.5f * (rl + rr);
+        const float cy = 0.5f * (rt + rb);
+        const float sx = std::max(0.05f, 0.5f * (rr - rl));
+        const float sy = std::max(0.05f, 0.5f * (rb - rt));
 
-    // Fallback if ROI is smaller than a single grid cell
-    if (roi_vals.empty() || w_total <= 1e-6f) {
-        const int gx = clamp_i(static_cast<int>(cx * grid_w), 0, grid_w - 1);
-        const int gy = clamp_i(static_cast<int>(cy * grid_h), 0, grid_h - 1);
-        roi_vals.push_back({x_grid[static_cast<size_t>(gy) * grid_w + gx], 1.0f});
-        w_total = 1.0f;
-    }
+        struct WeightedVal {
+            float v;
+            float w;
+        };
+        std::vector<WeightedVal> roi_vals;
+        roi_vals.reserve(n_cells / 4 + 16);
+        float w_total = 0.0f;
 
-    // Weighted median (P50) naturally rejects tiny speculars / spotlights inside the ROI
-    std::sort(roi_vals.begin(), roi_vals.end(),
-              [](const WeightedVal& a, const WeightedVal& b) { return a.v < b.v; });
-    float w_acc = 0.0f;
-    float l_roi = roi_vals.back().v;
-    const float w_half = 0.5f * w_total;
-    for (const auto& item : roi_vals) {
-        w_acc += item.w;
-        if (w_acc >= w_half) {
-            l_roi = item.v;
-            break;
+        for (int gy = 0; gy < grid_h; ++gy) {
+            const float v = (static_cast<float>(gy) + 0.5f) * inv_gh;
+            if (v < rt || v > rb) continue;
+            const float dy = (v - cy) / sy;
+            for (int gx = 0; gx < grid_w; ++gx) {
+                const float u = (static_cast<float>(gx) + 0.5f) * inv_gw;
+                if (u < rl || u > rr) continue;
+                const float dx = (u - cx) / sx;
+                const float w = std::exp(-0.5f * (dx * dx + dy * dy));
+                roi_vals.push_back({x_grid[static_cast<size_t>(gy) * grid_w + gx], w});
+                w_total += w;
+            }
+        }
+
+        if (roi_vals.empty() || w_total <= 1e-6f) {
+            const int gx = clamp_i(static_cast<int>(cx * grid_w), 0, grid_w - 1);
+            const int gy = clamp_i(static_cast<int>(cy * grid_h), 0, grid_h - 1);
+            roi_vals.push_back({x_grid[static_cast<size_t>(gy) * grid_w + gx], 1.0f});
+            w_total = 1.0f;
+        }
+
+        std::sort(roi_vals.begin(), roi_vals.end(),
+                  [](const WeightedVal& a, const WeightedVal& b) { return a.v < b.v; });
+        float w_acc = 0.0f;
+        l_roi = roi_vals.back().v;
+        const float w_half = 0.5f * w_total;
+        for (const auto& item : roi_vals) {
+            w_acc += item.w;
+            if (w_acc >= w_half) {
+                l_roi = item.v;
+                break;
+            }
         }
     }
     if (out_roi_luma) *out_roi_luma = l_roi;

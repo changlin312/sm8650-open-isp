@@ -1668,8 +1668,32 @@ int main(int argc, char** argv) {
                          ev_day_dark, ev_night_dark);
             return 70;
         }
-        std::printf("[TEST 21] P0 Global ROI exposure: spot_diff=%.4fEV face/center=%+.2f/%+.2fEV day/night=%+.2f/%+.2fEV\n",
-                    std::fabs(ev_clean - ev_spot), ev_face, ev_center, ev_day_dark, ev_night_dark);
+
+        // 21d. Center-weighted geometric mean stability across a high-contrast boundary shift (6% pan)
+        auto make_split_grid = [&](float split_u) {
+            std::vector<float> g(n_cells);
+            for (int y = 0; y < gh; ++y) {
+                for (int x = 0; x < gw; ++x) {
+                    float u = (x + 0.5f) / static_cast<float>(gw);
+                    g[static_cast<size_t>(y) * gw + x] = (u < split_u) ? 0.03f : 0.70f;
+                }
+            }
+            return g;
+        };
+        auto g_left = make_split_grid(0.47f);
+        auto g_right = make_split_grid(0.53f);
+        float ev_split_l = sm8650::compute_global_roi_ev(
+            g_left.data(), gw, gh, sm8650::ROI_CENTER, center_roi, 6.0f, -0.3f, 1.0f, 0.0f, true);
+        float ev_split_r = sm8650::compute_global_roi_ev(
+            g_right.data(), gw, gh, sm8650::ROI_CENTER, center_roi, 6.0f, -0.3f, 1.0f, 0.0f, true);
+        float split_jump = std::fabs(ev_split_r - ev_split_l);
+        if (split_jump >= 0.35f) {
+            std::fprintf(stderr, "[FAIL] TEST 21d high-contrast center pan jump too large: %.3f EV (%.3f vs %.3f)\n",
+                         split_jump, ev_split_l, ev_split_r);
+            return 76;
+        }
+        std::printf("[TEST 21] P0 Global ROI exposure: spot_diff=%.4fEV face/center=%+.2f/%+.2fEV day/night=%+.2f/%+.2fEV pan_jump=%.3fEV\n",
+                    std::fabs(ev_clean - ev_spot), ev_face, ev_center, ev_day_dark, ev_night_dark, split_jump);
     }
 
     // 22. Test P1: CIE 1960 (CCT, Duv) Round-Trip, Mired BV Branching, Face Protection & Bradford Warm Retention

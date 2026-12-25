@@ -9,6 +9,12 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
   - Film simulation mode reusing **SpectraLab** (Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette, unified GLES preview & final pass).
   - Minimal Camera2 + `MediaRecorder` `VIDEO` slot.
 
+## [1.3.1] - 2026-12-26
+
+### Improved
+- **Smooth Center-Weighted Geometric-Mean Metering (`fix/center-metering-stability`)**:
+  - Upgraded default no-subject `ROI_CENTER` metering in `compute_global_roi_ev()` (`engine/develop/hdr_iso21496.cpp`) from a hard-edged 35% box median to a full-frame smooth center-weighted Gaussian log-geometric mean ($\sigma = 0.36$) with `P99.0` spotlight clamping, eliminating sudden exposure jumps when panning slightly across high-contrast boundaries (e.g., bright monitor next to black desk) while keeping `< 1%` spotlight immunity (`spot_diff = 0.0000 EV`) and preserving exact weighted-median anchoring for explicit `FACE` / `TAP` ROIs (`[TEST 21d]`: `pan_jump = 0.335 EV` on a `4.55 EV` hard split; `0.071 ms` overhead; 24/24 PASS).
+
 ## [1.3.0] - 2026-12-25
 
 ### Added & Improved
