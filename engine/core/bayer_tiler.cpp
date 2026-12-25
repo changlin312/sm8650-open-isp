@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <thread>
 
 #ifdef __ANDROID__
@@ -397,6 +398,14 @@ bool tile_needs_npu_under_ks_safe(const float* bayer_01,
 
 namespace {
 
+inline float clampf_bt(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+inline int clampi_bt(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
 inline float apply_ksigma_safe_guard(float alpha, float q_max, const KSigmaSafeRange* safe_range) {
     if (!safe_range || !safe_range->enabled) return alpha;
     if (q_max >= safe_range->ramp_end) return 0.0f;
@@ -407,7 +416,166 @@ inline float apply_ksigma_safe_guard(float alpha, float q_max, const KSigmaSafeR
     return alpha * guard;
 }
 
+inline void fill_quad_luma_row(const float* merged_01, int W, int H, int y2, float* dst_row) {
+    const int y = clampi_bt(y2, 0, H / 2 - 1) * 2;
+    const float* r0 = merged_01 + static_cast<size_t>(y) * W;
+    const float* r1 = merged_01 + static_cast<size_t>(y + 1) * W;
+    const int w2 = W / 2;
+    for (int x2 = 0; x2 < w2; ++x2) {
+        const int x = x2 * 2;
+        dst_row[x2] = 0.25f * (r0[x] + r0[x + 1] + r1[x] + r1[x + 1]);
+    }
+}
+
 }  // namespace
+
+void build_smoothed_neff_map(const float* ch_neff,
+                             int ny,
+                             int nx,
+                             int tile_size,
+                             int tile_stride,
+                             int max_frames,
+                             SpatialNeffMap& out_map) {
+    out_map = {};
+    if (!ch_neff || ny <= 0 || nx <= 0) return;
+    const int nf = std::max(1, max_frames);
+    const float max_f = static_cast<float>(nf);
+    const size_t n_tiles = static_cast<size_t>(ny) * nx;
+
+    std::vector<float> raw(n_tiles);
+    double sum_neff = 0.0;
+    for (size_t i = 0; i < n_tiles; ++i) {
+        const float az_avg = 0.25f * (ch_neff[i * 4 + 0] + ch_neff[i * 4 + 1] +
+                                      ch_neff[i * 4 + 2] + ch_neff[i * 4 + 3]);
+        const float ne = clampf_bt(1.0f + az_avg, 1.0f, max_f);
+        raw[i] = ne;
+        sum_neff += static_cast<double>(ne);
+    }
+
+    // Separable 5-tap Gaussian [1, 4, 6, 4, 1]/16 removes tile-grid discontinuities
+    // while preserving localized moving-object drops in N_eff.
+    static constexpr float kW5[5] = {1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f, 4.0f / 16.0f, 1.0f / 16.0f};
+    std::vector<float> tmp(n_tiles);
+    for (int r = 0; r < ny; ++r) {
+        const size_t row = static_cast<size_t>(r) * nx;
+        for (int c = 0; c < nx; ++c) {
+            float acc = 0.0f;
+            for (int k = -2; k <= 2; ++k) {
+                acc += kW5[k + 2] * raw[row + clampi_bt(c + k, 0, nx - 1)];
+            }
+            tmp[row + c] = acc;
+        }
+    }
+
+    out_map.ny = ny;
+    out_map.nx = nx;
+    out_map.tile_size = tile_size;
+    out_map.tile_stride = tile_stride;
+    out_map.max_frames = nf;
+    out_map.mean_n_eff = static_cast<float>(sum_neff / std::max<size_t>(1, n_tiles));
+    out_map.grid.resize(n_tiles);
+    for (int r = 0; r < ny; ++r) {
+        const size_t row = static_cast<size_t>(r) * nx;
+        for (int c = 0; c < nx; ++c) {
+            float acc = 0.0f;
+            for (int k = -2; k <= 2; ++k) {
+                acc += kW5[k + 2] * tmp[static_cast<size_t>(clampi_bt(r + k, 0, ny - 1)) * nx + c];
+            }
+            out_map.grid[row + c] = clampf_bt(acc, 1.0f, max_f);
+        }
+    }
+}
+
+float sample_spatial_neff(const SpatialNeffMap& map, int y2, int x2) {
+    if (!map.valid()) return std::max(1.0f, map.mean_n_eff);
+    const float inv_stride = 1.0f / static_cast<float>(std::max(1, map.tile_stride));
+    const float half_t = 0.5f * static_cast<float>(map.tile_size);
+    const float fy = clampf_bt((static_cast<float>(y2) + 0.5f - half_t) * inv_stride,
+                               0.0f, static_cast<float>(map.ny - 1));
+    const float fx = clampf_bt((static_cast<float>(x2) + 0.5f - half_t) * inv_stride,
+                               0.0f, static_cast<float>(map.nx - 1));
+    const int r0 = static_cast<int>(fy);
+    const int c0 = static_cast<int>(fx);
+    const int r1 = std::min(r0 + 1, map.ny - 1);
+    const int c1 = std::min(c0 + 1, map.nx - 1);
+    const float wy = fy - static_cast<float>(r0);
+    const float wx = fx - static_cast<float>(c0);
+    const float v00 = map.grid[static_cast<size_t>(r0) * map.nx + c0];
+    const float v01 = map.grid[static_cast<size_t>(r0) * map.nx + c1];
+    const float v10 = map.grid[static_cast<size_t>(r1) * map.nx + c0];
+    const float v11 = map.grid[static_cast<size_t>(r1) * map.nx + c1];
+    const float top = v00 + (v01 - v00) * wx;
+    const float bot = v10 + (v11 - v10) * wx;
+    return top + (bot - top) * wy;
+}
+
+SnrBlendConfig make_snr_blend_config(const HP3NoiseProfile& prof,
+                                     double iso,
+                                     const SpatialNeffMap* neff_map,
+                                     float scalar_n_eff,
+                                     float shadow_lift_bias) {
+    double k_dn = 0.0, sr_dn = 0.0;
+    hp3_get_params_dn(prof, std::max(50.0, iso), k_dn, sr_dn);
+    const double inv_scale = 1.0 / std::max(1.0, prof.scale_dn);
+
+    SnrBlendConfig cfg;
+    cfg.enabled = true;
+    cfg.k_shot = static_cast<float>(std::max(1e-9, k_dn * inv_scale));
+    const double sr_norm = sr_dn * inv_scale;
+    cfg.var_read = static_cast<float>(std::max(1e-12, sr_norm * sr_norm));
+    cfg.shadow_lift_bias = clampf_bt(shadow_lift_bias, 0.0f, 1.0f);
+    cfg.neff_map = (neff_map && neff_map->valid()) ? neff_map : nullptr;
+    cfg.scalar_n_eff = std::max(1.0f, scalar_n_eff);
+    return cfg;
+}
+
+struct SnrLuts {
+    float log2_mant[1025];
+    float sig[1025];
+    SnrLuts() {
+        for (int i = 0; i <= 1024; ++i) {
+            log2_mant[i] = static_cast<float>(std::log2(1.0 + static_cast<double>(i) / 1024.0));
+            const double z = -12.0 + 24.0 * (static_cast<double>(i) / 1024.0);
+            sig[i] = static_cast<float>(1.0 / (1.0 + std::exp(z)));
+        }
+    }
+};
+
+inline const SnrLuts& get_snr_luts() {
+    static const SnrLuts kLuts;
+    return kLuts;
+}
+
+float compute_snr_adaptive_alpha(float luma_01, float n_eff, const SnrBlendConfig& cfg) {
+    // Thread-safe L1-resident 1024-entry LUTs for strictly monotonic log2(mantissa) and sigmoid.
+    const SnrLuts& luts = get_snr_luts();
+
+    const float a_min = clampf_bt(cfg.alpha_min, 0.0f, 1.0f);
+    const float a_max = clampf_bt(cfg.alpha_max, a_min, 1.0f);
+    const float I = std::max(0.0f, luma_01);
+    const float ne = std::max(1.0f, n_eff);
+    const float var1 = std::max(cfg.k_shot * I + cfg.var_read, 1e-12f);
+    const float snr2 = (I * I * ne) / var1;
+    if (snr2 <= 1e-12f) return a_max;
+
+    uint32_t bits = 0;
+    std::memcpy(&bits, &snr2, sizeof(bits));
+    const int exp2 = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    const uint32_t mant = bits & 0x7FFFFFu;
+    const uint32_t m_idx = mant >> 13;  // 0..1023
+    const float m_frac = static_cast<float>(mant & 0x1FFFu) * (1.0f / 8192.0f);
+    const float log2_snr2 = static_cast<float>(exp2) +
+                            luts.log2_mant[m_idx] + (luts.log2_mant[m_idx + 1] - luts.log2_mant[m_idx]) * m_frac;
+    const float log2_snr = 0.5f * log2_snr2;
+
+    const float mid = cfg.log2_snr_mid + 0.30f * clampf_bt(cfg.shadow_lift_bias, 0.0f, 1.0f);
+    const float z = clampf_bt(cfg.sigmoid_slope * (log2_snr - mid), -12.0f, 12.0f);
+    const float sf = (z + 12.0f) * (1024.0f / 24.0f);
+    const int s_idx = std::min(1023, std::max(0, static_cast<int>(sf)));
+    const float s_frac = sf - static_cast<float>(s_idx);
+    const float w = luts.sig[s_idx] + (luts.sig[s_idx + 1] - luts.sig[s_idx]) * s_frac;
+    return a_min + (a_max - a_min) * w;
+}
 
 void finalize_and_blend_bayer(const TileGrid& grid,
                               const std::vector<float>& acc,
@@ -418,14 +586,18 @@ void finalize_and_blend_bayer(const TileGrid& grid,
                               float luma_low,
                               float luma_high,
                               float* out_01,
-                              const KSigmaSafeRange* safe_range) {
+                              const KSigmaSafeRange* safe_range,
+                              const SnrBlendConfig* snr_cfg) {
     const int H = grid.img_h;
     const int W = grid.img_w;
     const int PW = grid.padded_w;
     const bool const_alpha = (std::fabs(alpha_shadow - alpha_highlight) < 1e-6f);
+    const bool use_snr = (!const_alpha && snr_cfg != nullptr && snr_cfg->enabled);
+    const bool use_spatial_neff = (use_snr && snr_cfg->neff_map != nullptr && snr_cfg->neff_map->valid());
     const bool use_guard = (safe_range != nullptr && safe_range->enabled);
     const float inv_range = 1.0f / std::max(1e-5f, luma_high - luma_low);
     const int h2 = H / 2;
+    const int w2 = W / 2;
     const int n_threads = 4;
 
     auto worker = [&](int t_id) {
@@ -434,20 +606,75 @@ void finalize_and_blend_bayer(const TileGrid& grid,
 #endif
         const int y2_start = (h2 * t_id) / n_threads;
         const int y2_end = (h2 * (t_id + 1)) / n_threads;
+
+        // 3-row rolling L1-resident quad-luma buffer for 3x3 box-guided I(x, y)
+        std::vector<float> luma_ring;
+        float* row_prev = nullptr;
+        float* row_curr = nullptr;
+        float* row_next = nullptr;
+        if (use_snr && y2_start < y2_end) {
+            luma_ring.resize(static_cast<size_t>(3) * w2);
+            row_prev = luma_ring.data();
+            row_curr = luma_ring.data() + w2;
+            row_next = luma_ring.data() + static_cast<size_t>(2) * w2;
+            fill_quad_luma_row(merged_01, W, H, y2_start - 1, row_prev);
+            fill_quad_luma_row(merged_01, W, H, y2_start, row_curr);
+        }
+
+        const SpatialNeffMap* nmap = use_spatial_neff ? snr_cfg->neff_map : nullptr;
+        const float nmap_inv_s = nmap ? (1.0f / static_cast<float>(std::max(1, nmap->tile_stride))) : 0.0f;
+        const float nmap_half_t = nmap ? (0.5f * static_cast<float>(nmap->tile_size)) : 0.0f;
+
         for (int y2 = y2_start; y2 < y2_end; ++y2) {
+            if (use_snr) {
+                fill_quad_luma_row(merged_01, W, H, y2 + 1, row_next);
+            }
             const int y = y2 * 2;
             const size_t s0 = static_cast<size_t>(y) * PW;
             const size_t s1 = static_cast<size_t>(y + 1) * PW;
             const size_t d0 = static_cast<size_t>(y) * W;
             const size_t d1 = static_cast<size_t>(y + 1) * W;
-            for (int x = 0; x < W; x += 2) {
+
+            const float* nr0 = nullptr;
+            const float* nr1 = nullptr;
+            float nwy = 0.0f;
+            if (nmap) {
+                const float fy = clampf_bt((static_cast<float>(y2) + 0.5f - nmap_half_t) * nmap_inv_s,
+                                           0.0f, static_cast<float>(nmap->ny - 1));
+                const int r0 = static_cast<int>(fy);
+                const int r1 = std::min(r0 + 1, nmap->ny - 1);
+                nwy = fy - static_cast<float>(r0);
+                nr0 = nmap->grid.data() + static_cast<size_t>(r0) * nmap->nx;
+                nr1 = nmap->grid.data() + static_cast<size_t>(r1) * nmap->nx;
+            }
+
+            for (int x2 = 0; x2 < w2; ++x2) {
+                const int x = x2 * 2;
                 const float m00 = merged_01[d0 + x];
                 const float m01 = merged_01[d0 + x + 1];
                 const float m10 = merged_01[d1 + x];
                 const float m11 = merged_01[d1 + x + 1];
 
                 float a = alpha_shadow;
-                if (!const_alpha) {
+                if (use_snr) {
+                    const int xm = (x2 > 0) ? (x2 - 1) : 0;
+                    const int xp = (x2 + 1 < w2) ? (x2 + 1) : (w2 - 1);
+                    const float luma_lp = (row_prev[xm] + row_prev[x2] + row_prev[xp] +
+                                           row_curr[xm] + row_curr[x2] + row_curr[xp] +
+                                           row_next[xm] + row_next[x2] + row_next[xp]) * (1.0f / 9.0f);
+                    float ne = snr_cfg->scalar_n_eff;
+                    if (nmap) {
+                        const float fx = clampf_bt((static_cast<float>(x2) + 0.5f - nmap_half_t) * nmap_inv_s,
+                                                   0.0f, static_cast<float>(nmap->nx - 1));
+                        const int c0 = static_cast<int>(fx);
+                        const int c1 = std::min(c0 + 1, nmap->nx - 1);
+                        const float nwx = fx - static_cast<float>(c0);
+                        const float top = nr0[c0] + (nr0[c1] - nr0[c0]) * nwx;
+                        const float bot = nr1[c0] + (nr1[c1] - nr1[c0]) * nwx;
+                        ne = top + (bot - top) * nwy;
+                    }
+                    a = compute_snr_adaptive_alpha(luma_lp, ne, *snr_cfg);
+                } else if (!const_alpha) {
                     const float luma = 0.25f * (m00 + m01 + m10 + m11);
                     const float t = std::min(1.0f, std::max(0.0f, (luma - luma_low) * inv_range));
                     a = alpha_shadow + (alpha_highlight - alpha_shadow) * t;
@@ -483,6 +710,13 @@ void finalize_and_blend_bayer(const TileGrid& grid,
                 out_01[d1 + x]     = o10 < 0.0f ? 0.0f : (o10 > 1.0f ? 1.0f : o10);
                 out_01[d1 + x + 1] = o11 < 0.0f ? 0.0f : (o11 > 1.0f ? 1.0f : o11);
             }
+
+            if (use_snr) {
+                float* tmp_ptr = row_prev;
+                row_prev = row_curr;
+                row_curr = row_next;
+                row_next = tmp_ptr;
+            }
         }
     };
 
@@ -501,10 +735,13 @@ void residual_blend_bayer(const float* merged_01,
                           float luma_low,
                           float luma_high,
                           float* out_01,
-                          const KSigmaSafeRange* safe_range) {
+                          const KSigmaSafeRange* safe_range,
+                          const SnrBlendConfig* snr_cfg) {
     const size_t n = static_cast<size_t>(img_h) * img_w;
+    const bool const_alpha = (std::fabs(alpha_shadow - alpha_highlight) < 1e-6f);
+    const bool use_snr = (!const_alpha && snr_cfg != nullptr && snr_cfg->enabled);
     const bool use_guard = (safe_range != nullptr && safe_range->enabled);
-    if (!use_guard && std::fabs(alpha_shadow - alpha_highlight) < 1e-6f) {
+    if (!use_guard && !use_snr && const_alpha) {
         const float a = alpha_shadow;
         const float ia = 1.0f - a;
         for (size_t i = 0; i < n; ++i) {
@@ -513,19 +750,51 @@ void residual_blend_bayer(const float* merged_01,
         return;
     }
 
+    const int h2 = img_h / 2;
+    const int w2 = img_w / 2;
     const float inv_range = 1.0f / std::max(1e-5f, luma_high - luma_low);
-    for (int y = 0; y < img_h; y += 2) {
+    std::vector<float> luma_ring;
+    float* row_prev = nullptr;
+    float* row_curr = nullptr;
+    float* row_next = nullptr;
+    if (use_snr && h2 > 0 && w2 > 0) {
+        luma_ring.resize(static_cast<size_t>(3) * w2);
+        row_prev = luma_ring.data();
+        row_curr = luma_ring.data() + w2;
+        row_next = luma_ring.data() + static_cast<size_t>(2) * w2;
+        fill_quad_luma_row(merged_01, img_w, img_h, 0, row_prev);
+        fill_quad_luma_row(merged_01, img_w, img_h, 0, row_curr);
+    }
+
+    for (int y2 = 0; y2 < h2; ++y2) {
+        if (use_snr) {
+            fill_quad_luma_row(merged_01, img_w, img_h, y2 + 1, row_next);
+        }
+        const int y = y2 * 2;
         const size_t r0 = static_cast<size_t>(y) * img_w;
         const size_t r1 = static_cast<size_t>(y + 1) * img_w;
-        for (int x = 0; x < img_w; x += 2) {
+        for (int x2 = 0; x2 < w2; ++x2) {
+            const int x = x2 * 2;
             const float m00 = merged_01[r0 + x];
             const float m01 = merged_01[r0 + x + 1];
             const float m10 = merged_01[r1 + x];
             const float m11 = merged_01[r1 + x + 1];
-            // Compute per-2x2-quad luma so all 4 CFA pixels share identical alpha (zero chroma shift)
-            const float luma = 0.25f * (m00 + m01 + m10 + m11);
-            const float t = std::min(1.0f, std::max(0.0f, (luma - luma_low) * inv_range));
-            float a = alpha_shadow + (alpha_highlight - alpha_shadow) * t;
+            float a = alpha_shadow;
+            if (use_snr) {
+                const int xm = (x2 > 0) ? (x2 - 1) : 0;
+                const int xp = (x2 + 1 < w2) ? (x2 + 1) : (w2 - 1);
+                const float luma_lp = (row_prev[xm] + row_prev[x2] + row_prev[xp] +
+                                       row_curr[xm] + row_curr[x2] + row_curr[xp] +
+                                       row_next[xm] + row_next[x2] + row_next[xp]) * (1.0f / 9.0f);
+                const float ne = (snr_cfg->neff_map && snr_cfg->neff_map->valid())
+                                 ? sample_spatial_neff(*snr_cfg->neff_map, y2, x2)
+                                 : snr_cfg->scalar_n_eff;
+                a = compute_snr_adaptive_alpha(luma_lp, ne, *snr_cfg);
+            } else if (!const_alpha) {
+                const float luma = 0.25f * (m00 + m01 + m10 + m11);
+                const float t = std::min(1.0f, std::max(0.0f, (luma - luma_low) * inv_range));
+                a = alpha_shadow + (alpha_highlight - alpha_shadow) * t;
+            }
             if (use_guard) {
                 const float q_max = std::max(std::max(m00, m01), std::max(m10, m11));
                 a = apply_ksigma_safe_guard(a, q_max, safe_range);
@@ -535,6 +804,12 @@ void residual_blend_bayer(const float* merged_01,
             out_01[r0 + x + 1] = std::min(1.0f, std::max(0.0f, ia * m01 + a * denoised_01[r0 + x + 1]));
             out_01[r1 + x]     = std::min(1.0f, std::max(0.0f, ia * m10 + a * denoised_01[r1 + x]));
             out_01[r1 + x + 1] = std::min(1.0f, std::max(0.0f, ia * m11 + a * denoised_01[r1 + x + 1]));
+        }
+        if (use_snr) {
+            float* tmp_ptr = row_prev;
+            row_prev = row_curr;
+            row_curr = row_next;
+            row_next = tmp_ptr;
         }
     }
 }

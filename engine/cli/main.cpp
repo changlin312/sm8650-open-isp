@@ -61,6 +61,7 @@ struct CliArgs {
     float luma_high = 0.35f;
 
     bool full_ai = false;
+    bool legacy_luma_blend = false;
     bool no_ai = false;
     bool no_ion = false;
     bool no_pipeline = false;
@@ -95,6 +96,7 @@ bool parse_args(int argc, char** argv, CliArgs& a) {
         else if (k == "--luma-low") a.luma_low = static_cast<float>(std::atof(next().c_str()));
         else if (k == "--luma-high") a.luma_high = static_cast<float>(std::atof(next().c_str()));
         else if (k == "--full-ai") a.full_ai = true;
+        else if (k == "--legacy-luma-blend") a.legacy_luma_blend = true;
         else if (k == "--no-ai") a.no_ai = true;
         else if (k == "--no-ion") a.no_ion = true;
         else if (k == "--no-pipeline") a.no_pipeline = true;
@@ -197,7 +199,8 @@ int run_stage2_denoise(const CliArgs& a,
                        double load_ms,
                        double merge_ms,
                        double align_ms,
-                       double wiener_ms) {
+                       double wiener_ms,
+                       const sm8650::SpatialNeffMap* neff_map = nullptr) {
     sm8650::HP3NoiseProfile prof;
     std::string err;
     if (!a.profile_path.empty()) {
@@ -346,8 +349,13 @@ int run_stage2_denoise(const CliArgs& a,
     std::vector<float> final_bayer(static_cast<size_t>(img_h) * img_w);
     float a_sh = a.full_ai ? 1.0f : a.alpha_shadow;
     float a_hi = a.full_ai ? 1.0f : a.alpha_highlight;
+    sm8650::SnrBlendConfig snr_cfg;
+    if (!a.full_ai && !a.legacy_luma_blend) {
+        snr_cfg = sm8650::make_snr_blend_config(prof, iso, neff_map, static_cast<float>(n_eff), 0.0f);
+    }
     sm8650::finalize_and_blend_bayer(grid, acc, wsum, merged_bayer.data(),
-                                     a_sh, a_hi, a.luma_low, a.luma_high, final_bayer.data());
+                                     a_sh, a_hi, a.luma_low, a.luma_high, final_bayer.data(),
+                                     nullptr, snr_cfg.enabled ? &snr_cfg : nullptr);
     double blend_ms = ms_since(tb0);
     double stage2_wall_ms = ms_since(t_tile0);
 
@@ -419,6 +427,7 @@ int main(int argc, char** argv) {
 
         sm8650::HdrPlusConfig hcfg;
         sm8650::MergeTimings mt;
+        sm8650::SpatialNeffMap neff_map;
         std::vector<float> merged_bayer;
         float n_eff = 1.0f;
 
@@ -428,14 +437,14 @@ int main(int argc, char** argv) {
             std::string dev_name;
             if (merger.init_opencl(&dev_name, &err)) {
                 std::printf("[OPENCL] device=%s\n", dev_name.c_str());
-                ok = merger.merge_opencl(frames, hcfg, merged_bayer, n_eff, mt, &err);
+                ok = merger.merge_opencl(frames, hcfg, merged_bayer, n_eff, mt, &err, &neff_map);
             } else {
                 std::fprintf(stderr, "[WARN] OpenCL init failed (%s); falling back to CPU merge\n", err.c_str());
                 err.clear();
-                ok = sm8650::HdrPlusMerger::merge_cpu(frames, hcfg, merged_bayer, n_eff, mt, &err);
+                ok = sm8650::HdrPlusMerger::merge_cpu(frames, hcfg, merged_bayer, n_eff, mt, &err, &neff_map);
             }
         } else {
-            ok = sm8650::HdrPlusMerger::merge_cpu(frames, hcfg, merged_bayer, n_eff, mt, &err);
+            ok = sm8650::HdrPlusMerger::merge_cpu(frames, hcfg, merged_bayer, n_eff, mt, &err, &neff_map);
         }
         if (!ok) {
             std::fprintf(stderr, "ERR HDR+ merge: %s\n", err.c_str());
@@ -468,7 +477,8 @@ int main(int argc, char** argv) {
         double ne = (a.n_eff > 1.0) ? a.n_eff : static_cast<double>(n_eff);
         return run_stage2_denoise(a, frames[0].meta.path, merged_bayer,
                                   frames[0].height, frames[0].width, frames[0].meta.cfa,
-                                  iso, ne, load_ms, mt.total_ms, mt.align_ms, mt.wiener_ms);
+                                  iso, ne, load_ms, mt.total_ms, mt.align_ms, mt.wiener_ms,
+                                  neff_map.valid() ? &neff_map : nullptr);
     }
 
     print_usage();

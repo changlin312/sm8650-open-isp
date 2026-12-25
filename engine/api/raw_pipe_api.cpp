@@ -371,6 +371,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     hcfg.enable_mfsr_1_5x = want_mfsr_1_5x;
     std::memcpy(hcfg.mfsr_asn, cfg->as_shot_neutral, sizeof(hcfg.mfsr_asn));
     sm8650::Mfsr15xDetailOutput mfsr_out;
+    sm8650::SpatialNeffMap neff_map;
     sm8650::MergeTimings mt;
     std::vector<float>& merged_bayer = handle->scratch_merged_bayer;
     float n_eff = 1.0f;
@@ -380,16 +381,19 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     if (handle->opencl_ok) {
         ok_merge = handle->merger.merge_opencl_u16(descs.data(), num_frames, hcfg,
                                                    merged_bayer, n_eff, mt, &err,
-                                                   want_mfsr_1_5x ? &mfsr_out : nullptr);
+                                                   want_mfsr_1_5x ? &mfsr_out : nullptr,
+                                                   &neff_map);
         if (!ok_merge) {
             OPENISP_LOGW("OpenCL u16 merge failed (%s); falling back to CPU", err.c_str());
             err.clear();
             ok_merge = sm8650::HdrPlusMerger::merge_cpu_u16(descs.data(), num_frames, hcfg,
-                                                            merged_bayer, n_eff, mt, &err);
+                                                            merged_bayer, n_eff, mt, &err,
+                                                            &neff_map);
         }
     } else {
         ok_merge = sm8650::HdrPlusMerger::merge_cpu_u16(descs.data(), num_frames, hcfg,
-                                                        merged_bayer, n_eff, mt, &err);
+                                                        merged_bayer, n_eff, mt, &err,
+                                                        &neff_map);
     }
     if (!ok_merge) {
         write_str_buf(err_buf, err_len, "Stage 1 merge failed: " + err);
@@ -548,8 +552,15 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
 
             const float a_sh = (cfg->alpha_shadow > 0.0f || cfg->alpha_highlight > 0.0f) ? cfg->alpha_shadow : 0.85f;
             const float a_hi = (cfg->alpha_shadow > 0.0f || cfg->alpha_highlight > 0.0f) ? cfg->alpha_highlight : 0.15f;
+            // Optional coupling with Stage 3 local shadow lift / ETTR gain (strictly pre-G_ettr noise model)
+            const float boost_pre = (cfg->post_raw_boost > 0.0f) ? cfg->post_raw_boost : 1.0f;
+            const float sh_bias = std::min(1.0f, std::max(0.0f, std::log2(std::max(1.0f, boost_pre)) / 1.5f)) *
+                                  ((cfg->hdr_headroom_stops > 0.01f) ? 1.0f : 0.45f);
+            const sm8650::SnrBlendConfig snr_cfg = sm8650::make_snr_blend_config(
+                src_prof, iso, neff_map.valid() ? &neff_map : nullptr, n_eff, sh_bias);
             sm8650::finalize_and_blend_bayer(grid, acc, wsum, merged_bayer.data(),
-                                             a_sh, a_hi, 0.04f, 0.35f, final_bayer.data(), &ks_safe);
+                                             a_sh, a_hi, 0.04f, 0.35f, final_bayer.data(),
+                                             &ks_safe, &snr_cfg);
         }
     }
     const double stage2_wall_ms = ms_since(t_s2_0);
@@ -714,16 +725,25 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     out->timings.total_ms = ms_since(t_total0);
     out->timings.n_eff = n_eff;
 
+    float neff_min = n_eff, neff_max = n_eff;
+    if (neff_map.valid()) {
+        neff_min = neff_map.grid[0];
+        neff_max = neff_map.grid[0];
+        for (float v : neff_map.grid) {
+            if (v < neff_min) neff_min = v;
+            if (v > neff_max) neff_max = v;
+        }
+    }
     const char* ccm_name = (ccm_mode_used == 1) ? "DYNAMIC_CCT"
                          : ((ccm_mode_used == 2) ? "DNG_CM1_CM2_BRADFORD"
                          : ((ccm_mode_used == 0) ? "IDENTITY" : "N/A"));
     (void)ccm_name;
-    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s npu_model=%s slot=%d isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f mfsr15=%d(%.1fms) out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] s2_tiles=%zu/%zu n_eff=%.3f ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
+    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s npu_model=%s slot=%d isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f mfsr15=%d(%.1fms) out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] s2_tiles=%zu/%zu n_eff=%.3f[%.2f..%.2f] ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
                  "alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
                  img_w, img_h, num_frames, profile_tag, npu_model_tag, active_slot, cfg->isz_mode, cfg->zoom_ratio, eff_dz, fcs_log,
                  (!mfsr_out.detail_y_q14.empty()) ? 1 : 0, mfsr_out.mfsr_ms,
                  out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b,
-                 ks_safe.ramp_start, ks_safe.ramp_end, s2_active_tiles, s2_total_tiles, n_eff, ccm_name,
+                 ks_safe.ramp_start, ks_safe.ramp_end, s2_active_tiles, s2_total_tiles, n_eff, neff_min, neff_max, ccm_name,
                  p3_mat_log[0], p3_mat_log[1], p3_mat_log[2],
                  p3_mat_log[0], p3_mat_log[4], p3_mat_log[8],
                  mt.alloc_ms, mt.upload_ms, mt.align_ms, mt.wiener_ms, mt.download_ms,
