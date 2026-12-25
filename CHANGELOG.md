@@ -9,6 +9,21 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
   - Film simulation mode reusing **SpectraLab** (Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette, unified GLES preview & final pass).
   - Minimal Camera2 + `MediaRecorder` `VIDEO` slot.
 
+## [1.1.0] - 2026-12-25
+
+### Added & Improved
+- **P0 — Spatial $N_{\text{eff}}(x,y)$ + ELD $\text{SNR}_{\text{eff}}$-Driven Adaptive NPU Blend** (`b7efc52`, `reports/iq_p0_spatial_neff_snr_blend.md`):
+  - Exported 5-tap Gaussian-smoothed per-tile `SpatialNeffMap` ($N_{\text{eff}}(x,y) \in [1.0, N]$, `0.15 ms` on 12MP) from Stage-1 OpenCL & CPU Wiener merge.
+  - Replaced legacy luma-only linear blend in `finalize_and_blend_bayer()` with 3×3-guided quad luma + pre-`G_ettr` calibrated ELD noise model (`1.0×` / `2.0× ISZ` / `0.7× UW`) + thread-safe 1024-entry `log2` / Logistic Sigmoid LUT (`+16.6 ms` host 12MP delta, `172.5–181.2 ms` Stage-2 wall on Meizu 21; `[TEST 18]`), boosting static dark-region texture retention by `+3.2%–4.7%` while automatically raising $\alpha$ on moving objects and noisier ISZ/UW sensors.
+- **P1 — Pre-Alignment 8-Neighbor Bayer DPC, EV100-Aware Auto-ETTR & `0.7×` UW Night Burst** (`cd86a95`, `reports/iq_p1_dpc_ettr_uw.md`):
+  - Added texture-safe same-color 8-neighbor hot/dead pixel removal in OpenCL `pack_u16_4ch_and_luma` / `pack_4ch_and_luma` and CPU reference (`[TEST 19]`: `hot_err=0`, `dead_err=0`, `HF texture max_diff=0`).
+  - Upgraded Auto-ETTR in `Camera2Controller.java` with live `EV_100` highlight-clipping estimation: relaxes up to `-1.50 EV` under low-ISO strong backlit scenes and recovers promptly to `0 ~ -0.30 EV` at high-ISO night (`ISO >= 1200 -> 0.00 EV`).
+  - Added `0.7×` UW extreme low-light adaptive `10–12` frame burst (`ISO >= 800 -> 10f`, `ISO >= 1200 -> 12f`; main cam remains at `4/6/8f`).
+- **P2 — Stage-3 Soft-Shoulder / Night Contrast, JPEG Q92 Default & System Default Camera Intent** (`7f39944`, `reports/iq_p2_stage3_jpeg_eval.md`):
+  - Tuned Stage-3 SDR/HDR highlight soft-shoulder (`k=0.46`, `k_hdr=0.58`, keeping `2.3 EV` total headroom unchanged) and added high-ISO (`> 800`) local shadow lift damping (`[TEST 20]`).
+  - Verified `27M` Ultra HDR JPEG `Q88 / Q90 / Q92 / Q95` on Meizu 21 (all `verified_gm=true` on ColorOS 17) and set default to **`Q=92`** (`-27.3%` file size vs `Q=95`).
+  - Registered `STILL_IMAGE_CAMERA` / `STILL_IMAGE_CAMERA_SECURE` intent-filters in `AndroidManifest.xml` (`v1.1.0-iq-adaptive`, `versionCode=4`) so `SM8650 OpenISP` can be chosen as system default camera without touching `AGC 9.6` or stock camera.
+
 ## [1.0.0] - 2026-12-24
 
 ### Added

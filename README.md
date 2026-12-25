@@ -33,14 +33,17 @@
 | **M0–M2** | Phase 0–1 | 设备摸底（**GO**）+ HP3 `1.0×` ELD 标定（`R²=0.999992`）+ `PMRID_HP3_ELD v1` 盲测（细节保留 `0.96–0.99`） | 已完成（`v0.1.0`–`v0.2.0`） |
 | **M3** | Phase 2A–2D | `W8A16` HTP v75 编译 + C++17 引擎 + OpenCL 并行 FFT / 2-slot ION 加速（端到端 `~1.34–1.56 s`） | 已完成（`v0.3.0`–`v0.5.0`） |
 | **M4** | Phase 3A/3B & 多摄 | 独立 App `com.sm8650.openisp`、RCD 去马赛克、HNCS Display P3 + ISO 21496-1 Ultra HDR、`2.0× ISZ` & `0.7× UW` 标定 | 已完成（`v0.6.0`–`v0.9.0`） |
-| **M5** | IQ 专项 Q1–Q4 & 27MP MFSR | `PMRID_HP3_ISZ_v1`、色度高光重建+紫边消除、Auto-ETTR + Edge-Aware 2.3 EV HDR、OpenCL 亚像素傅里叶 MFSR + `1.5× (27MP)` 默认超分（17/17 单测 PASS） | 已完成（**当前 `main`**） |
+| **M5** | IQ 专项 Q1–Q4 & 27MP MFSR & P0–P2 精调 | `PMRID_HP3_ISZ_v1`、高光重建+紫边消除、EV100 Auto-ETTR、27MP MFSR、空间 $N_{\text{eff}}(x,y)$ + ELD SNR 融合、8 邻域 DPC、Stage-3 软肩/夜景反差保护与 JPEG Q92（20/20 单测 PASS） | 已完成（**当前 `main` `v1.1.0`**） |
 | **M6** | Phase 3C / 3D | SpectraLab 胶片模拟模式、基础录像模式（`VIDEO`） | 待推进 |
 
 ---
 
 ## 关键报告链接
 
-- 基础画质专项（Q1–Q4 & 27MP）：
+- 基础画质专项（Q1–Q4、27MP & P0–P2 自适应精调）：
+  - P0 空间 $N_{\text{eff}}(x,y)$ + ELD 信噪比统一驱动降噪：[reports/iq_p0_spatial_neff_snr_blend.md](reports/iq_p0_spatial_neff_snr_blend.md)
+  - P1 前置 8 邻域 DPC + EV100 Auto-ETTR + 超广 10–12 帧：[reports/iq_p1_dpc_ettr_uw.md](reports/iq_p1_dpc_ettr_uw.md)
+  - P2 Stage-3 软肩/夜景反差保护 + 27M Ultra HDR JPEG Q88–Q95 A/B：[reports/iq_p2_stage3_jpeg_eval.md](reports/iq_p2_stage3_jpeg_eval.md)
   - Q1 `2.0× ISZ` NPU 微调与双上下文切换：[reports/iq_q1_isz_npu_v1.md](reports/iq_q1_isz_npu_v1.md)
   - Q2 色度感知高光重建与紫边消除：[reports/iq_q2_hlrec_defringe.md](reports/iq_q2_hlrec_defringe.md)
   - Q3 Auto-ETTR + 局部暗部提亮：[reports/iq_q3_hdrplus_ettr.md](reports/iq_q3_hdrplus_ettr.md)
