@@ -1,0 +1,119 @@
+package com.sm8650.openisp.settings;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+/**
+ * Centralized persistent settings store shared by MainActivity and SettingsActivity.
+ */
+public final class OpenIspSettings {
+    public static final String PREFS_NAME = "openisp_prefs";
+
+    public static final String KEY_JPEG_QUALITY    = "jpeg_quality";
+    public static final String KEY_SAVE_DNG        = "save_dng";
+    public static final String KEY_MFSR_15X        = "mfsr_1_5x";
+    public static final String KEY_HDR_HEADROOM    = "hdr_headroom";
+    public static final String KEY_WB_MODE         = "wb_mode";
+    public static final String KEY_EXP_POLICY      = "exp_policy";
+    public static final String KEY_BURST_FRAMES    = "burst_frames";
+    public static final String KEY_FULL_AI_ALPHA   = "full_ai_alpha";
+
+    // Factory defaults
+    public static final int     DEFAULT_JPEG_QUALITY  = 92;
+    public static final boolean DEFAULT_SAVE_DNG      = false;
+    public static final boolean DEFAULT_MFSR_15X      = true;
+    public static final float   DEFAULT_HDR_HEADROOM  = 2.3f;
+    public static final int     DEFAULT_WB_MODE       = 0;     // 0=自然, 1=还原
+    public static final int     DEFAULT_EXP_POLICY    = 0;     // 0=全局ROI, 1=旧基线
+    public static final int     DEFAULT_BURST_FRAMES  = 0;     // 0=自动(4/6/8f), 4, 6, 8
+    public static final boolean DEFAULT_FULL_AI_ALPHA = false; // false=自适应(0.85/0.15), true=全AI(1.0)
+
+    private OpenIspSettings() {}
+
+    public static SharedPreferences prefs(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public static int getJpegQuality(Context ctx) {
+        return Math.max(80, Math.min(100, prefs(ctx).getInt(KEY_JPEG_QUALITY, DEFAULT_JPEG_QUALITY)));
+    }
+
+    public static void setJpegQuality(Context ctx, int q) {
+        prefs(ctx).edit().putInt(KEY_JPEG_QUALITY, Math.max(80, Math.min(100, q))).apply();
+    }
+
+    public static boolean getSaveDng(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_SAVE_DNG, DEFAULT_SAVE_DNG);
+    }
+
+    public static void setSaveDng(Context ctx, boolean v) {
+        prefs(ctx).edit().putBoolean(KEY_SAVE_DNG, v).apply();
+    }
+
+    public static boolean getMfsr15x(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_MFSR_15X, DEFAULT_MFSR_15X);
+    }
+
+    public static void setMfsr15x(Context ctx, boolean v) {
+        prefs(ctx).edit().putBoolean(KEY_MFSR_15X, v).apply();
+    }
+
+    public static float getHdrHeadroom(Context ctx) {
+        float v = prefs(ctx).getFloat(KEY_HDR_HEADROOM, DEFAULT_HDR_HEADROOM);
+        return Math.max(0.0f, Math.min(3.0f, v));
+    }
+
+    public static void setHdrHeadroom(Context ctx, float stops) {
+        prefs(ctx).edit().putFloat(KEY_HDR_HEADROOM, Math.max(0.0f, Math.min(3.0f, stops))).apply();
+    }
+
+    public static int getWbMode(Context ctx) {
+        int v = prefs(ctx).getInt(KEY_WB_MODE, DEFAULT_WB_MODE);
+        return (v == 1) ? 1 : 0;
+    }
+
+    public static void setWbMode(Context ctx, int mode) {
+        prefs(ctx).edit().putInt(KEY_WB_MODE, (mode == 1) ? 1 : 0).apply();
+    }
+
+    public static int getExpPolicy(Context ctx) {
+        int v = prefs(ctx).getInt(KEY_EXP_POLICY, DEFAULT_EXP_POLICY);
+        return (v == 1) ? 1 : 0;
+    }
+
+    public static void setExpPolicy(Context ctx, int policy) {
+        prefs(ctx).edit().putInt(KEY_EXP_POLICY, (policy == 1) ? 1 : 0).apply();
+    }
+
+    public static int getBurstFrames(Context ctx) {
+        int v = prefs(ctx).getInt(KEY_BURST_FRAMES, DEFAULT_BURST_FRAMES);
+        if (v == 0 || v == 4 || v == 6 || v == 8) return v;
+        return DEFAULT_BURST_FRAMES;
+    }
+
+    public static void setBurstFrames(Context ctx, int frames) {
+        int clean = (frames == 4 || frames == 6 || frames == 8) ? frames : 0;
+        prefs(ctx).edit().putInt(KEY_BURST_FRAMES, clean).apply();
+    }
+
+    public static boolean getFullAiAlpha(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_FULL_AI_ALPHA, DEFAULT_FULL_AI_ALPHA);
+    }
+
+    public static void setFullAiAlpha(Context ctx, boolean v) {
+        prefs(ctx).edit().putBoolean(KEY_FULL_AI_ALPHA, v).apply();
+    }
+
+    public static void resetAllToDefaults(Context ctx) {
+        prefs(ctx).edit()
+                .putInt(KEY_JPEG_QUALITY, DEFAULT_JPEG_QUALITY)
+                .putBoolean(KEY_SAVE_DNG, DEFAULT_SAVE_DNG)
+                .putBoolean(KEY_MFSR_15X, DEFAULT_MFSR_15X)
+                .putFloat(KEY_HDR_HEADROOM, DEFAULT_HDR_HEADROOM)
+                .putInt(KEY_WB_MODE, DEFAULT_WB_MODE)
+                .putInt(KEY_EXP_POLICY, DEFAULT_EXP_POLICY)
+                .putInt(KEY_BURST_FRAMES, DEFAULT_BURST_FRAMES)
+                .putBoolean(KEY_FULL_AI_ALPHA, DEFAULT_FULL_AI_ALPHA)
+                .apply();
+    }
+}

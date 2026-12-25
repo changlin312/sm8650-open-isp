@@ -9,6 +9,13 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
   - Film simulation mode reusing **SpectraLab** (Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette, unified GLES preview & final pass).
   - Minimal Camera2 + `MediaRecorder` `VIDEO` slot.
 
+## [1.3.0] - 2026-12-25
+
+### Added & Improved
+- **Dedicated Camera & Develop Settings Page (`feat/settings-page`)**:
+  - Added centralized persistent store `OpenIspSettings.java` and dark camera-native `SettingsActivity.java` (`v1.3.0-settings`, `versionCode=5`), covering **Output & Quality** (JPEG Quality `85–100` slider + `88 / 92 / 95 / 98 / 100` presets, 16-bit DNG RAW, 27MP 1.5× MFSR, Ultra HDR Headroom), **Exposure & Color** (`自然 / 还原` WB, `全局 ROI / 旧基线` metering policy), **Burst & NPU Denoise** (Auto / 4 / 6 / 8 frames, Adaptive / Full-AI $\alpha$), and one-click **「恢复全部默认设置」** with confirmation dialog.
+  - Decluttered `MainActivity` top utility bar to 5 roomy chips (`RAW | WB:自然 | 27M | HDR:2.3 | ⚙ 设置`) with two-way live sync and live `Q92 JPEG / +DNG` indicator badge.
+
 ## [1.2.1] - 2026-12-25
 
 ### Fixed

@@ -44,6 +44,7 @@ import com.sm8650.openisp.camera.Camera2Controller;
 import com.sm8650.openisp.camera.ExposureControlState;
 import com.sm8650.openisp.pipeline.BurstJob;
 import com.sm8650.openisp.pipeline.CaptureQueue;
+import com.sm8650.openisp.settings.OpenIspSettings;
 
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -130,9 +131,8 @@ public class MainActivity extends Activity {
     private Button hdrBtn;
     private Button wbBtn;
     private Button mfsrBtn;
-    private Button frameBtn;
-    private Button alphaBtn;
-    private Button modeBtn;
+    private Button settingsBtn;
+    private boolean returningFromSettings = false;
 
     private final List<Button> lensButtons = new ArrayList<>();
     private final List<Button> zoomPresetButtons = new ArrayList<>();
@@ -157,13 +157,39 @@ public class MainActivity extends Activity {
     private GestureDetector tapDetector;
     private ScaleGestureDetector scaleDetector;
 
+    private void loadSettingsFromPrefs() {
+        jpegQuality = OpenIspSettings.getJpegQuality(this);
+        saveDng = OpenIspSettings.getSaveDng(this);
+        mfsr15xEnabled = OpenIspSettings.getMfsr15x(this);
+        currentHdrHeadroom = OpenIspSettings.getHdrHeadroom(this);
+        hdrOptionIdx = 0;
+        for (int i = 0; i < HDR_STOPS_OPTIONS.length; i++) {
+            if (Math.abs(HDR_STOPS_OPTIONS[i] - currentHdrHeadroom) < 0.05f) {
+                hdrOptionIdx = i;
+                break;
+            }
+        }
+        wbMode = OpenIspSettings.getWbMode(this);
+        exposurePolicy = OpenIspSettings.getExpPolicy(this);
+        currentFrames = OpenIspSettings.getBurstFrames(this);
+        frameOptionIdx = 0;
+        for (int i = 0; i < FRAME_OPTIONS.length; i++) {
+            if (FRAME_OPTIONS[i] == currentFrames) {
+                frameOptionIdx = i;
+                break;
+            }
+        }
+        fullAiAlpha = OpenIspSettings.getFullAiAlpha(this);
+        if (captureQueue != null) {
+            captureQueue.setJpegQuality(jpegQuality);
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        saveDng = prefs.getBoolean(PREF_SAVE_DNG, false);
-        int savedWb = prefs.getInt(PREF_WB_MODE, 0);
-        wbMode = (savedWb == 1) ? 1 : 0; // 0=自然 (default), 1=还原 (AWB)
+        loadSettingsFromPrefs();
         parseIntent(getIntent());
         applyWindowColorMode();
         buildUi();
@@ -338,7 +364,7 @@ public class MainActivity extends Activity {
         root.addView(hudText, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // --- Top Utility Strip: RAW | HDR | Frames | Alpha | Mode ---
+        // --- Top Utility Strip: RAW | WB | 27M | HDR | Settings ---
         LinearLayout utilRow = new LinearLayout(this);
         utilRow.setOrientation(LinearLayout.HORIZONTAL);
         utilRow.setBackgroundColor(Color.parseColor("#0D0D0D"));
@@ -346,54 +372,35 @@ public class MainActivity extends Activity {
 
         rawBtn = makeChip("RAW:OFF", v -> {
             saveDng = !saveDng;
-            prefs.edit().putBoolean(PREF_SAVE_DNG, saveDng).apply();
+            OpenIspSettings.setSaveDng(this, saveDng);
+            refreshAllUi();
+        });
+        wbBtn = makeChip(WB_MODE_LABELS[0], v -> {
+            wbMode = (wbMode + 1) % WB_MODE_LABELS.length;
+            OpenIspSettings.setWbMode(this, wbMode);
+            refreshAllUi();
+        });
+        mfsrBtn = makeChip("27M", v -> {
+            mfsr15xEnabled = !mfsr15xEnabled;
+            OpenIspSettings.setMfsr15x(this, mfsr15xEnabled);
             refreshAllUi();
         });
         hdrBtn = makeChip("HDR:2.3", v -> {
             hdrOptionIdx = (hdrOptionIdx + 1) % HDR_STOPS_OPTIONS.length;
             currentHdrHeadroom = HDR_STOPS_OPTIONS[hdrOptionIdx];
+            OpenIspSettings.setHdrHeadroom(this, currentHdrHeadroom);
             refreshAllUi();
         });
-        wbBtn = makeChip(WB_MODE_LABELS[0], v -> {
-            wbMode = (wbMode + 1) % WB_MODE_LABELS.length;
-            prefs.edit().putInt(PREF_WB_MODE, wbMode).apply();
-            refreshAllUi();
-        });
-        mfsrBtn = makeChip("27M", v -> {
-            mfsr15xEnabled = !mfsr15xEnabled;
-            refreshAllUi();
-        });
-        frameBtn = makeChip("8f", v -> {
-            frameOptionIdx = (frameOptionIdx + 1) % FRAME_OPTIONS.length;
-            currentFrames = FRAME_OPTIONS[frameOptionIdx];
-            refreshAllUi();
-        });
-        alphaBtn = makeChip("α:0.85", v -> {
-            fullAiAlpha = !fullAiAlpha;
-            refreshAllUi();
-        });
-        modeBtn = makeChip("STANDARD", v -> {
-            modeIdx = (modeIdx + 1) % MODES.length;
-            String next = MODES[modeIdx];
-            if ("STANDARD".equals(next)) {
-                currentMode = next;
-                refreshAllUi();
-            } else if ("FILM".equals(next)) {
-                Toast.makeText(this, "Phase 3C: SpectraLab Film Mode", Toast.LENGTH_SHORT).show();
-                modeIdx = 0;
-            } else {
-                Toast.makeText(this, "Phase 3D: Basic Video", Toast.LENGTH_SHORT).show();
-                modeIdx = 0;
-            }
+        settingsBtn = makeChip("⚙ 设置", v -> {
+            returningFromSettings = true;
+            startActivity(new Intent(this, SettingsActivity.class));
         });
 
-        utilRow.addView(rawBtn, chipLp(0.95f, 32));
-        utilRow.addView(hdrBtn, chipLp(0.95f, 32));
-        utilRow.addView(wbBtn, chipLp(1.0f, 32));
-        utilRow.addView(mfsrBtn, chipLp(0.6f, 32));
-        utilRow.addView(frameBtn, chipLp(0.55f, 32));
-        utilRow.addView(alphaBtn, chipLp(0.8f, 32));
-        utilRow.addView(modeBtn, chipLp(0.95f, 32));
+        utilRow.addView(rawBtn, chipLp(1.0f, 32));
+        utilRow.addView(wbBtn, chipLp(1.05f, 32));
+        utilRow.addView(mfsrBtn, chipLp(0.75f, 32));
+        utilRow.addView(hdrBtn, chipLp(1.0f, 32));
+        utilRow.addView(settingsBtn, chipLp(0.95f, 32));
         root.addView(utilRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -613,7 +620,7 @@ public class MainActivity extends Activity {
         rawIndicatorBadge.setBackground(pillBg(Color.parseColor("#1E1E1E"), Color.parseColor("#37474F"), 12));
         rawIndicatorBadge.setOnClickListener(v -> {
             saveDng = !saveDng;
-            prefs.edit().putBoolean(PREF_SAVE_DNG, saveDng).apply();
+            OpenIspSettings.setSaveDng(this, saveDng);
             refreshAllUi();
         });
         shutterRow.addView(rawIndicatorBadge, new LinearLayout.LayoutParams(dp(56), dp(56)));
@@ -768,7 +775,9 @@ public class MainActivity extends Activity {
         rawBtn.setBackground(pillBg(
                 saveDng ? Color.parseColor("#2E7D32") : Color.parseColor("#212121"),
                 saveDng ? Color.parseColor("#66BB6A") : Color.parseColor("#37474F"), 8));
-        rawIndicatorBadge.setText(saveDng ? "JPEG\n+DNG" : "JPEG\nONLY");
+        rawIndicatorBadge.setText(saveDng
+                ? ("Q" + jpegQuality + "\n+DNG")
+                : ("Q" + jpegQuality + "\nJPEG"));
         rawIndicatorBadge.setTextColor(saveDng ? Color.parseColor("#A5D6A7") : Color.parseColor("#90A4AE"));
 
         hdrBtn.setText(currentHdrHeadroom > 0.01f
@@ -786,16 +795,10 @@ public class MainActivity extends Activity {
             wbBtn.setBackground(pillBg(bg, stroke, 8));
         }
 
-        frameBtn.setText(currentFrames == 0 ? ("A:" + resolveBurstFrames() + "f") : (currentFrames + "f"));
-        frameBtn.setBackground(pillBg(Color.parseColor("#1565C0"), Color.parseColor("#64B5F6"), 8));
-
-        alphaBtn.setText(fullAiAlpha ? "α:Full" : "α:0.85");
-        alphaBtn.setBackground(pillBg(
-                fullAiAlpha ? Color.parseColor("#6A1B9A") : Color.parseColor("#00695C"),
-                fullAiAlpha ? Color.parseColor("#CE93D8") : Color.parseColor("#4DB6AC"), 8));
-
-        modeBtn.setText(currentMode);
-        modeBtn.setBackground(pillBg(Color.parseColor("#EF6C00"), Color.parseColor("#FFCC80"), 8));
+        if (settingsBtn != null) {
+            settingsBtn.setBackground(pillBg(Color.parseColor("#1E2025"), Color.parseColor("#546E7A"), 8));
+            settingsBtn.setTextColor(Color.parseColor("#ECEFF1"));
+        }
 
         refreshZoomUi(true);
         refreshProUi();
@@ -1216,6 +1219,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (returningFromSettings) {
+            returningFromSettings = false;
+            loadSettingsFromPrefs();
+            refreshAllUi();
+        }
         if (orientationListener != null && orientationListener.canDetectOrientation()) {
             orientationListener.enable();
         }
