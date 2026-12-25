@@ -635,6 +635,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         const float boost = (cfg->post_raw_boost > 0.0f) ? cfg->post_raw_boost : 1.0f;
         hp.exposure_scale = std::min(4.0f, std::max(1.0f, boost * 1.18f));
         hp.local_shadow_lift = (cfg->hdr_headroom_stops > 0.01f) ? 1.0f : 0.45f;
+        hp.iso = static_cast<float>(iso);
         hp.digital_zoom = eff_dz;
         if (use_isz || eff_dz >= 1.5f) {
             hp.fcs_strength = 1.0f;

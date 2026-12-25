@@ -23,6 +23,7 @@ struct HdrDevelopParams {
     float fcs_sigma_uv = 0.08f;     // relative chromaticity edge-preservation sigma in sqrt-WB space
     float defringe_strength = 0.75f; // [0,1] highlight-edge purple/CA defringe (luma-preserving)
     float local_shadow_lift = 1.0f; // [0,1] adaptive halo-free local shadow recovery in high-DR scenes
+    float iso = 0.0f;               // > 800 smoothly converges local_shadow_lift to protect night contrast
     const int16_t* mfsr_detail_y_q14 = nullptr; // optional 1.5x [mfsr_h * mfsr_w] signed fixed-point (1/16384)
     const uint8_t* mfsr_gate_u8 = nullptr;      // optional 1.5x [mfsr_h * mfsr_w] SNR+robustness gate [0..255]
     int mfsr_w = 0;

@@ -56,6 +56,7 @@ public final class CaptureQueue {
     private long handle = 0L;
     private volatile boolean engineReady = false;
     private volatile boolean gainmapVerifiedOnce = false;
+    private volatile int jpegQuality = 92;  // P2: sweet-spot Ultra HDR JPEG quality (configurable for A/B)
 
     // 2-slot ping-pong output buffers so OpenISP-Engine overlaps with OpenISP-IO JPEG/DNG save
     private final Object[] slotLocks = new Object[]{new Object(), new Object()};
@@ -116,6 +117,15 @@ public final class CaptureQueue {
                 }
             }
         });
+    }
+
+    public void setJpegQuality(int q) {
+        this.jpegQuality = Math.max(70, Math.min(100, q));
+        this.gainmapVerifiedOnce = false;
+    }
+
+    public int getJpegQuality() {
+        return jpegQuality;
     }
 
     public boolean isEngineReady() {
@@ -325,12 +335,12 @@ public final class CaptureQueue {
                     "OPENISP_SHOT_DONE cam=%s slot=%d zoom=%.1fx isz=%s dz=%.2f rot=%d frames=%d iso=%.0f boost=%.2f n_eff=%.3f " +
                             "cl_alloc=%.1f upload=%.1f align=%.1f wiener=%.1f dl=%.1f " +
                             "s2_wall=%.1f s2_npu=%.1f s3_dev=%.1f engine_total=%.1f jni_wall=%.1f " +
-                            "jpg_ms=%.1f dng_ms=%.1f out=%dx%d gm=%dx%d ratioMax=%.3f headroom=%.2fEV " +
+                            "jpg_ms=%.1f jpg_q=%d dng_ms=%.1f out=%dx%d gm=%dx%d ratioMax=%.3f headroom=%.2fEV " +
                             "verified_gm=%s verified_rmax=%.3f jpg=%s dng=%s",
                     job.cameraId, job.profileSlot, job.displayZoom, job.iszActive, job.digitalCropZoom, job.orientationDeg, job.frameBuffers.length, job.iso, job.postRawBoost, outTimings[9],
                     outTimings[0], outTimings[1], outTimings[2], outTimings[3], outTimings[4],
                     outTimings[5], outTimings[6], outTimings[7], outTimings[8], jniWallMs,
-                    jpgMs, dngMs, sdrW, sdrH, gmW, gmH, gmRatioMax, gmHeadroomStops,
+                    jpgMs, jpegQuality, dngMs, sdrW, sdrH, gmW, gmH, gmRatioMax, gmHeadroomStops,
                     verifiedGm[0], verifiedRatioMax[0], jpgName, dngName);
             Log.i(TAG, logMsg);
 
@@ -388,7 +398,7 @@ public final class CaptureQueue {
         try {
             try (OutputStream os = cr.openOutputStream(uri)) {
                 if (os == null) throw new IOException("Null output stream for " + uri);
-                if (!bmp.compress(Bitmap.CompressFormat.JPEG, 95, os)) {
+                if (!bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, os)) {
                     throw new IOException("Bitmap.compress JPEG failed");
                 }
             }

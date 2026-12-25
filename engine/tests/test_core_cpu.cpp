@@ -1561,6 +1561,52 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 20. Test P2: Stage-3 2.3 EV Soft-Shoulder & High-ISO Night Contrast Protection
+    {
+        const int W = 128, H = 96;
+        const float asn[3] = {0.5f, 1.0f, 0.6f};
+        std::vector<float> scene(static_cast<size_t>(W) * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                // Top-left: deep shadow (0.025), top-right: midtone (0.18), bottom: bright highlight (1.8)
+                float lvl = (y < H / 2) ? ((x < W / 2) ? 0.025f : 0.18f) : 1.80f;
+                int p = ((y & 1) << 1) | (x & 1);
+                scene[static_cast<size_t>(y) * W + x] = (p == 2) ? (lvl * asn[0]) : ((p == 1) ? (lvl * asn[2]) : (lvl * asn[1]));
+            }
+        }
+        sm8650::HdrDevelopParams hp;
+        hp.width = W;
+        hp.height = H;
+        hp.cfa_id = 0;
+        hp.as_shot_neutral[0] = asn[0]; hp.as_shot_neutral[1] = asn[1]; hp.as_shot_neutral[2] = asn[2];
+        hp.hdr_headroom_stops = 2.3f;
+        hp.exposure_scale = 1.18f;
+        hp.local_shadow_lift = 1.0f;
+        std::memset(hp.color_matrix1, 0, sizeof(hp.color_matrix1));
+        std::memset(hp.color_matrix2, 0, sizeof(hp.color_matrix2));
+        std::memset(hp.color_correction_transform, 0, sizeof(hp.color_correction_transform));
+
+        std::vector<uint8_t> rgba_day(static_cast<size_t>(W) * H * 4), gm_day(static_cast<size_t>(W / 2) * (H / 2));
+        std::vector<uint8_t> rgba_night(static_cast<size_t>(W) * H * 4), gm_night(static_cast<size_t>(W / 2) * (H / 2));
+        int ow = 0, oh = 0;
+        sm8650::HdrGainMapMeta m_day, m_night;
+        hp.iso = 100.0f;
+        sm8650::develop_stage3_hncs_hdr(scene.data(), hp, rgba_day.data(), ow, oh, gm_day.data(), m_day);
+        hp.iso = 3200.0f;
+        sm8650::develop_stage3_hncs_hdr(scene.data(), hp, rgba_night.data(), ow, oh, gm_night.data(), m_night);
+
+        int sh_day = rgba_day[(24 * ow + 32) * 4 + 1];
+        int sh_night = rgba_night[(24 * ow + 32) * 4 + 1];
+        int mid_day = rgba_day[(24 * ow + 96) * 4 + 1];
+        int mid_night = rgba_night[(24 * ow + 96) * 4 + 1];
+        std::printf("[TEST 20] P2 Stage-3 night contrast: sh(ISO100=%d -> ISO3200=%d) mid(%d -> %d) rmax=%.3f headroom=%.2fEV\n",
+                    sh_day, sh_night, mid_day, mid_night, m_day.ratio_max, m_day.headroom_stops);
+        if (sh_night >= sh_day || std::abs(mid_day - mid_night) > 2 || m_day.headroom_stops < 1.2f) {
+            std::fprintf(stderr, "[FAIL] TEST 20 Stage-3 night contrast / headroom check failed\n");
+            return 66;
+        }
+    }
+
     std::printf("\n[ALL HOST CORE TESTS PASSED]\n");
     return 0;
 }
