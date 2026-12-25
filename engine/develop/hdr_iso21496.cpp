@@ -89,6 +89,35 @@ void mat3_mul(const double a[9], const double b[9], double out[9]) {
     }
 }
 
+// Krystek (1985) rational approximation for CIE 1960 UCS Planckian locus (u, v) over 1000K..15000K
+void planckian_uv(double T, double& u, double& v) {
+    T = std::min(15000.0, std::max(1000.0, T));
+    const double T2 = T * T;
+    u = (0.860117757 + 1.54118254e-4 * T + 1.28641212e-7 * T2) /
+        (1.0 + 8.42420235e-4 * T + 7.08145163e-7 * T2);
+    v = (0.317398726 + 4.22806245e-5 * T + 4.20481691e-8 * T2) /
+        (1.0 - 2.89741816e-5 * T + 1.61456053e-7 * T2);
+}
+
+// Unit normal to Planckian locus at temperature T pointing toward +v (above locus = greenish, Duv > 0)
+void planckian_normal(double T, double& nx, double& ny) {
+    const double dT = std::max(1.0, T * 0.001);
+    double u0, v0, u1, v1;
+    planckian_uv(T - dT, u0, v0);
+    planckian_uv(T + dT, u1, v1);
+    const double tx = u1 - u0;
+    const double ty = v1 - v0;
+    const double len = std::hypot(tx, ty);
+    if (len < 1e-12) {
+        nx = 0.0;
+        ny = 1.0;
+        return;
+    }
+    // As T increases, tx < 0, so (ty, -tx) has ny = -tx > 0 (+v direction).
+    nx = ty / len;
+    ny = -tx / len;
+}
+
 double xyz_to_cct_mccamy(const double xyz[3]) {
     const double sum = xyz[0] + xyz[1] + xyz[2];
     if (sum < 1e-8) return 5000.0;
@@ -101,13 +130,67 @@ double xyz_to_cct_mccamy(const double xyz[3]) {
     return std::min(15000.0, std::max(1800.0, cct));
 }
 
+bool solve_cm_for_asn(const double cm1[9], bool has_cm1,
+                      const double cm2[9], bool has_cm2,
+                      const double asn[3],
+                      double out_cm[9], double out_cm_inv[9],
+                      double out_xyz[3], double& out_cct_k) {
+    static const double kXyzD50ToSrgbD65[9] = {
+         3.1338561, -1.6168667, -0.4906146,
+        -0.9787684,  1.9161415,  0.0334540,
+         0.0719453, -0.2289914,  1.4052427
+    };
+    if (!has_cm1) {
+        std::memcpy(out_cm, kXyzD50ToSrgbD65, sizeof(kXyzD50ToSrgbD65));
+        if (!invert_3x3(out_cm, out_cm_inv)) return false;
+        out_xyz[0] = out_cm_inv[0] * asn[0] + out_cm_inv[1] * asn[1] + out_cm_inv[2] * asn[2];
+        out_xyz[1] = out_cm_inv[3] * asn[0] + out_cm_inv[4] * asn[1] + out_cm_inv[5] * asn[2];
+        out_xyz[2] = out_cm_inv[6] * asn[0] + out_cm_inv[7] * asn[1] + out_cm_inv[8] * asn[2];
+        double duv_unused = 0.0;
+        xyz_to_cct_duv(out_xyz, out_cct_k, duv_unused);
+        return true;
+    }
+
+    std::memcpy(out_cm, cm1, 9 * sizeof(double));
+    double T = 5000.0;
+    if (has_cm2) {
+        const double inv_T1 = 1.0 / 6504.0;  // D65
+        const double inv_T2 = 1.0 / 2856.0;  // StdA
+        for (int it = 0; it < 8; ++it) {
+            double g = ((1.0 / T) - inv_T1) / (inv_T2 - inv_T1);
+            g = std::min(1.0, std::max(0.0, g));
+            for (int i = 0; i < 9; ++i) {
+                out_cm[i] = (1.0 - g) * cm1[i] + g * cm2[i];
+            }
+            if (!invert_3x3(out_cm, out_cm_inv)) break;
+            double xyz_w[3] = {
+                out_cm_inv[0] * asn[0] + out_cm_inv[1] * asn[1] + out_cm_inv[2] * asn[2],
+                out_cm_inv[3] * asn[0] + out_cm_inv[4] * asn[1] + out_cm_inv[5] * asn[2],
+                out_cm_inv[6] * asn[0] + out_cm_inv[7] * asn[1] + out_cm_inv[8] * asn[2]
+            };
+            T = xyz_to_cct_mccamy(xyz_w);
+        }
+    }
+    if (!invert_3x3(out_cm, out_cm_inv)) return false;
+    out_xyz[0] = out_cm_inv[0] * asn[0] + out_cm_inv[1] * asn[1] + out_cm_inv[2] * asn[2];
+    out_xyz[1] = out_cm_inv[3] * asn[0] + out_cm_inv[4] * asn[1] + out_cm_inv[5] * asn[2];
+    out_xyz[2] = out_cm_inv[6] * asn[0] + out_cm_inv[7] * asn[1] + out_cm_inv[8] * asn[2];
+    double duv_unused = 0.0;
+    xyz_to_cct_duv(out_xyz, out_cct_k, duv_unused);
+    return true;
+}
+
 // Resolve WB_Camera -> Linear Display P3 (D65) matrix.
 // Priority 1 (DYNAMIC_CCT=1): Camera2 dynamic COLOR_CORRECTION_TRANSFORM (WB_Cam -> Linear sRGB)
 //   left-multiplied by exact M_sRGB_to_DisplayP3 (preserves wide gamut without premature sRGB clip).
-// Priority 2 (DNG_CM1_CM2_BRADFORD=2): DNG Ch.6 CM1<->CM2 inverse-CCT interpolation + Bradford
-//   chromatic adaptation + right-multiply diag(ASN), scaled by a single scalar (no row-norm hack).
+// Priority 2 (DNG_CM1_CM2_BRADFORD=2): DNG Ch.6 CM1<->CM2 inverse-CCT interpolation (at true scene
+//   illuminant scene_awb_cct_k) + Bradford chromatic adaptation from XYZ(wb_neutral) -> D50 +
+//   right-multiply diag(wb_neutral), scaled by a single scalar (no row-norm hack).
 // Priority 3 (IDENTITY=0): Fallback M_sRGB_to_DisplayP3.
-int build_wb_cam_to_display_p3_matrix(const HdrDevelopParams& p, float out_m[9]) {
+int build_wb_cam_to_display_p3_matrix(const HdrDevelopParams& p,
+                                      const float wb_neutral_f[3],
+                                      double scene_awb_cct_k,
+                                      float out_m[9]) {
     static const double kSrgbToDisplayP3[9] = {
         0.8224621, 0.1775380, 0.0000000,
         0.0331941, 0.9668058, 0.0000000,
@@ -176,30 +259,38 @@ int build_wb_cam_to_display_p3_matrix(const HdrDevelopParams& p, float out_m[9])
     }
     if (has_cm1) {
         const double asn[3] = {
-            std::max(1e-4, static_cast<double>(p.as_shot_neutral[0])),
-            std::max(1e-4, static_cast<double>(p.as_shot_neutral[1])),
-            std::max(1e-4, static_cast<double>(p.as_shot_neutral[2]))
+            std::max(1e-4, static_cast<double>(wb_neutral_f[0])),
+            std::max(1e-4, static_cast<double>(wb_neutral_f[1])),
+            std::max(1e-4, static_cast<double>(wb_neutral_f[2]))
         };
         double cm[9];
         double cm_inv[9];
         std::memcpy(cm, cm1, sizeof(cm));
         if (has_cm2) {
-            double T = 5000.0;
             const double inv_T1 = 1.0 / 6504.0;  // D65
             const double inv_T2 = 1.0 / 2856.0;  // StdA
-            for (int it = 0; it < 8; ++it) {
-                double g = ((1.0 / T) - inv_T1) / (inv_T2 - inv_T1);
+            if (scene_awb_cct_k >= 1500.0 && scene_awb_cct_k <= 20000.0) {
+                double g = ((1.0 / scene_awb_cct_k) - inv_T1) / (inv_T2 - inv_T1);
                 g = std::min(1.0, std::max(0.0, g));
                 for (int i = 0; i < 9; ++i) {
                     cm[i] = (1.0 - g) * cm1[i] + g * cm2[i];
                 }
-                if (!invert_3x3(cm, cm_inv)) break;
-                double xyz_w[3] = {
-                    cm_inv[0] * asn[0] + cm_inv[1] * asn[1] + cm_inv[2] * asn[2],
-                    cm_inv[3] * asn[0] + cm_inv[4] * asn[1] + cm_inv[5] * asn[2],
-                    cm_inv[6] * asn[0] + cm_inv[7] * asn[1] + cm_inv[8] * asn[2]
-                };
-                T = xyz_to_cct_mccamy(xyz_w);
+            } else {
+                double T = 5000.0;
+                for (int it = 0; it < 8; ++it) {
+                    double g = ((1.0 / T) - inv_T1) / (inv_T2 - inv_T1);
+                    g = std::min(1.0, std::max(0.0, g));
+                    for (int i = 0; i < 9; ++i) {
+                        cm[i] = (1.0 - g) * cm1[i] + g * cm2[i];
+                    }
+                    if (!invert_3x3(cm, cm_inv)) break;
+                    double xyz_w[3] = {
+                        cm_inv[0] * asn[0] + cm_inv[1] * asn[1] + cm_inv[2] * asn[2],
+                        cm_inv[3] * asn[0] + cm_inv[4] * asn[1] + cm_inv[5] * asn[2],
+                        cm_inv[6] * asn[0] + cm_inv[7] * asn[1] + cm_inv[8] * asn[2]
+                    };
+                    T = xyz_to_cct_mccamy(xyz_w);
+                }
             }
         }
         if (invert_3x3(cm, cm_inv)) {
@@ -551,6 +642,298 @@ void compute_centered_crop(int W, int H, float digital_zoom,
 
 }  // namespace
 
+void xyz_to_cct_duv(const double xyz[3], double& out_cct_k, double& out_duv) {
+    const double denom = xyz[0] + 15.0 * xyz[1] + 3.0 * xyz[2];
+    if (denom < 1e-10) {
+        out_cct_k = 5200.0;
+        out_duv = 0.0;
+        return;
+    }
+    const double u = 4.0 * xyz[0] / denom;
+    const double v = 6.0 * xyz[1] / denom;
+
+    auto dist2_mired = [&](double mired) -> double {
+        double up, vp;
+        planckian_uv(1e6 / mired, up, vp);
+        const double du = u - up;
+        const double dv = v - vp;
+        return du * du + dv * dv;
+    };
+
+    // Golden-section search in Mired space [1e6/15000, 1e6/1800] (globally unimodal along locus)
+    double a = 1e6 / 15000.0;
+    double b = 1e6 / 1800.0;
+    constexpr double kPhi = 0.6180339887498949;
+    double c = b - kPhi * (b - a);
+    double d = a + kPhi * (b - a);
+    double fc = dist2_mired(c);
+    double fd = dist2_mired(d);
+    for (int it = 0; it < 36; ++it) {
+        if (fc < fd) {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - kPhi * (b - a);
+            fc = dist2_mired(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + kPhi * (b - a);
+            fd = dist2_mired(d);
+        }
+    }
+    const double best_m = 0.5 * (a + b);
+    const double T = std::min(15000.0, std::max(1800.0, 1e6 / best_m));
+    double up, vp, nx, ny;
+    planckian_uv(T, up, vp);
+    planckian_normal(T, nx, ny);
+    out_cct_k = T;
+    out_duv = (u - up) * nx + (v - vp) * ny;
+}
+
+void cct_duv_to_xyz(double cct_k, double duv, double out_xyz[3]) {
+    const double T = std::min(15000.0, std::max(1800.0, cct_k));
+    double up, vp, nx, ny;
+    planckian_uv(T, up, vp);
+    planckian_normal(T, nx, ny);
+    const double u = up + duv * nx;
+    const double v = vp + duv * ny;
+    const double d = 2.0 * u - 8.0 * v + 4.0;
+    const double x = (std::fabs(d) > 1e-8) ? (3.0 * u / d) : 0.3127;
+    const double y = (std::fabs(d) > 1e-8) ? (2.0 * v / d) : 0.3290;
+    const double y_safe = std::max(1e-6, y);
+    out_xyz[0] = x / y_safe;
+    out_xyz[1] = 1.0;
+    out_xyz[2] = std::max(0.0, (1.0 - x - y) / y_safe);
+}
+
+AtmosphereWbResult resolve_atmosphere_wb(const float as_shot_neutral[3],
+                                         const float color_matrix1[9],
+                                         const float color_matrix2[9],
+                                         int wb_mode,
+                                         float scene_bv,
+                                         bool has_face) {
+    AtmosphereWbResult res;
+    res.final_neutral[0] = std::max(1e-4f, as_shot_neutral[0]);
+    res.final_neutral[1] = std::max(1e-4f, as_shot_neutral[1]);
+    res.final_neutral[2] = std::max(1e-4f, as_shot_neutral[2]);
+
+    double cm1[9], cm2[9];
+    bool has_cm1 = false, has_cm2 = false;
+    for (int i = 0; i < 9; ++i) {
+        cm1[i] = static_cast<double>(color_matrix1[i]);
+        cm2[i] = static_cast<double>(color_matrix2[i]);
+        if (std::fabs(cm1[i]) > 1e-6) has_cm1 = true;
+        if (std::fabs(cm2[i]) > 1e-6) has_cm2 = true;
+    }
+
+    const double asn[3] = {
+        static_cast<double>(res.final_neutral[0]),
+        static_cast<double>(res.final_neutral[1]),
+        static_cast<double>(res.final_neutral[2])
+    };
+    double cm[9], cm_inv[9], xyz_awb[3];
+    double awb_cct = 5200.0;
+    if (!solve_cm_for_asn(cm1, has_cm1, cm2, has_cm2, asn, cm, cm_inv, xyz_awb, awb_cct)) {
+        return res;
+    }
+    double cct_awb = 5200.0, duv_awb = 0.0;
+    xyz_to_cct_duv(xyz_awb, cct_awb, duv_awb);
+    res.awb_cct_k = static_cast<float>(cct_awb);
+    res.awb_duv = static_cast<float>(duv_awb);
+    res.final_cct_k = res.awb_cct_k;
+    res.final_duv = res.awb_duv;
+
+    if (wb_mode == WB_MODE_RESTORE) {
+        return res;
+    }
+
+    constexpr double kAnchorT = 5200.0;
+    constexpr double kAnchorM = 1e6 / kAnchorT;
+    double final_T = cct_awb;
+
+    if (wb_mode == WB_MODE_DAYLIGHT) {
+        final_T = kAnchorT;
+        res.beta_used = 1.0f;
+        res.max_delta_mired = 1000.0f;
+    } else {
+        // WB_MODE_ATMOSPHERE ("自然"): Soft-saturating (tanh) human incomplete chromatic adaptation.
+        // Matches human vision science: eyes adapt more completely under extreme warm lamps (2700-3000K),
+        // so residual warmth softly saturates rather than growing linearly and looking "orange".
+        const float bv = (scene_bv > -90.0f) ? scene_bv : 6.0f;
+        const double m_awb = 1e6 / std::min(15000.0, std::max(1800.0, cct_awb));
+        const double diff_m = kAnchorM - m_awb;
+        double beta0 = 0.0;
+        double dm_sat = 1.0;
+
+        if (m_awb >= kAnchorM) {
+            // Warm illuminant (T_awb <= 5200K): conservative residual warmth + soft saturation
+            const float w_outdoor = smoothstep(5.5f, 8.5f, bv);
+            float b = lerpf(0.16f, 0.36f, w_outdoor);
+            float s = lerpf(22.0f, 55.0f, w_outdoor);
+            if (has_face) {
+                b *= 0.72f;
+                s *= lerpf(0.75f, 0.80f, w_outdoor);
+            }
+            beta0 = static_cast<double>(b);
+            dm_sat = static_cast<double>(s);
+        } else {
+            // Cool illuminant (T_awb > 5200K)
+            const float w_cool = smoothstep(5600.0f, 6600.0f, static_cast<float>(cct_awb));
+            float b = 0.10f * (has_face ? 0.72f : 1.0f);
+            beta0 = static_cast<double>(b * w_cool);
+            dm_sat = 16.0;
+        }
+
+        const double dm = (dm_sat > 1e-4)
+            ? (dm_sat * std::tanh((beta0 * diff_m) / dm_sat))
+            : 0.0;
+        const double m_final = m_awb + dm;
+        final_T = std::min(15000.0, std::max(1800.0, 1e6 / m_final));
+        res.beta_used = static_cast<float>(beta0);
+        res.max_delta_mired = static_cast<float>(dm_sat);
+        // Anti-green warm-amber locus compensation:
+        // Moving along Duv=0 on the Planckian locus at 2700-3500K drops B faster than it raises R,
+        // leaving G relatively high (yellow-green on D65 OLED). Raising white-point Duv slightly
+        // (+0.00014 per warm mired, capped at +0.0045) lowers relative G gain so retained warmth
+        // reads as clean firelight amber rather than greenish-yellow.
+        if (dm < 0.0) {
+            const double amber_duv = std::min(0.0022, 0.000075 * (-dm));
+            res.final_duv = static_cast<float>(duv_awb + amber_duv);
+        }
+    }
+
+    res.final_cct_k = static_cast<float>(final_T);
+    // Reconstruct XYZ_final with original Duv + subtle anti-green warm-amber compensation
+    double xyz_final[3];
+    cct_duv_to_xyz(final_T, static_cast<double>(res.final_duv), xyz_final);
+
+    // Map XYZ_final -> camera neutral through the true illuminant matrix CM(T_awb)
+    double n_cam[3] = {
+        cm[0] * xyz_final[0] + cm[1] * xyz_final[1] + cm[2] * xyz_final[2],
+        cm[3] * xyz_final[0] + cm[4] * xyz_final[1] + cm[5] * xyz_final[2],
+        cm[6] * xyz_final[0] + cm[7] * xyz_final[1] + cm[8] * xyz_final[2]
+    };
+    if (n_cam[0] > 1e-5 && n_cam[1] > 1e-5 && n_cam[2] > 1e-5) {
+        const double g_scale = asn[1] / n_cam[1];
+        res.final_neutral[0] = static_cast<float>(n_cam[0] * g_scale);
+        res.final_neutral[1] = static_cast<float>(n_cam[1] * g_scale);
+        res.final_neutral[2] = static_cast<float>(n_cam[2] * g_scale);
+    }
+    return res;
+}
+
+float compute_global_roi_ev(const float* x_grid,
+                            int grid_w,
+                            int grid_h,
+                            int roi_type,
+                            const float roi_rect[4],
+                            float scene_bv,
+                            float ev_min,
+                            float ev_max,
+                            float target_luma_override,
+                            bool hdr_on,
+                            float* out_roi_luma,
+                            float* out_p99_luma) {
+    if (!x_grid || grid_w <= 0 || grid_h <= 0) {
+        if (out_roi_luma) *out_roi_luma = 0.0f;
+        if (out_p99_luma) *out_p99_luma = 0.0f;
+        return 0.0f;
+    }
+
+    const size_t n_cells = static_cast<size_t>(grid_w) * static_cast<size_t>(grid_h);
+    std::vector<float> all_vals(x_grid, x_grid + n_cells);
+    std::sort(all_vals.begin(), all_vals.end());
+    const float x_p99 = all_vals[std::min(n_cells - 1, static_cast<size_t>(n_cells * 0.990))];
+    if (out_p99_luma) *out_p99_luma = x_p99;
+
+    // Resolve normalized ROI bounds [l, t, r, b]
+    float rl = 0.325f, rt = 0.325f, rr = 0.675f, rb = 0.675f;
+    if ((roi_type == ROI_FACE || roi_type == ROI_TAP) && roi_rect != nullptr) {
+        float l = clamp01(roi_rect[0]);
+        float t = clamp01(roi_rect[1]);
+        float r = clamp01(roi_rect[2]);
+        float b = clamp01(roi_rect[3]);
+        if (r > l + 0.02f && b > t + 0.02f) {
+            rl = l; rt = t; rr = r; rb = b;
+        }
+    }
+    const float cx = 0.5f * (rl + rr);
+    const float cy = 0.5f * (rt + rb);
+    const float sx = std::max(0.05f, 0.5f * (rr - rl));
+    const float sy = std::max(0.05f, 0.5f * (rb - rt));
+
+    struct WeightedVal {
+        float v;
+        float w;
+    };
+    std::vector<WeightedVal> roi_vals;
+    roi_vals.reserve(n_cells / 4 + 16);
+    float w_total = 0.0f;
+
+    const float inv_gw = 1.0f / static_cast<float>(grid_w);
+    const float inv_gh = 1.0f / static_cast<float>(grid_h);
+    for (int gy = 0; gy < grid_h; ++gy) {
+        const float v = (static_cast<float>(gy) + 0.5f) * inv_gh;
+        if (v < rt || v > rb) continue;
+        const float dy = (v - cy) / sy;
+        for (int gx = 0; gx < grid_w; ++gx) {
+            const float u = (static_cast<float>(gx) + 0.5f) * inv_gw;
+            if (u < rl || u > rr) continue;
+            const float dx = (u - cx) / sx;
+            const float w = std::exp(-0.5f * (dx * dx + dy * dy));
+            roi_vals.push_back({x_grid[static_cast<size_t>(gy) * grid_w + gx], w});
+            w_total += w;
+        }
+    }
+
+    // Fallback if ROI is smaller than a single grid cell
+    if (roi_vals.empty() || w_total <= 1e-6f) {
+        const int gx = clamp_i(static_cast<int>(cx * grid_w), 0, grid_w - 1);
+        const int gy = clamp_i(static_cast<int>(cy * grid_h), 0, grid_h - 1);
+        roi_vals.push_back({x_grid[static_cast<size_t>(gy) * grid_w + gx], 1.0f});
+        w_total = 1.0f;
+    }
+
+    // Weighted median (P50) naturally rejects tiny speculars / spotlights inside the ROI
+    std::sort(roi_vals.begin(), roi_vals.end(),
+              [](const WeightedVal& a, const WeightedVal& b) { return a.v < b.v; });
+    float w_acc = 0.0f;
+    float l_roi = roi_vals.back().v;
+    const float w_half = 0.5f * w_total;
+    for (const auto& item : roi_vals) {
+        w_acc += item.w;
+        if (w_acc >= w_half) {
+            l_roi = item.v;
+            break;
+        }
+    }
+    if (out_roi_luma) *out_roi_luma = l_roi;
+
+    const float bv = (scene_bv > -90.0f) ? scene_bv : 6.0f;
+    const float night_t = smoothstep(0.0f, 3.5f, bv);
+    const float base_target = (target_luma_override > 1e-3f)
+        ? target_luma_override
+        : ((roi_type == ROI_FACE) ? 0.21f : 0.18f);
+    const float l_target = base_target * lerpf(0.60f, 1.0f, night_t);
+    const float ev_max_eff = std::min(ev_max, lerpf(0.35f, ev_max, night_t));
+
+    float ev = std::log2(l_target / std::max(l_roi, 1e-4f));
+
+    // P99.0 highlight ceiling guard (ignores <1% spotlights; prevents blowing out bright skies/snow)
+    if (ev > 0.0f && x_p99 > 0.05f) {
+        const float hl_limit = hdr_on ? 2.80f : 1.35f;
+        const float ev_hl_cap = std::max(0.0f, std::log2(hl_limit / x_p99));
+        if (ev_hl_cap < ev_max_eff) {
+            const float soft_cap = lerpf(ev_hl_cap, ev_max_eff, 0.25f);
+            ev = std::min(ev, soft_cap);
+        }
+    }
+
+    return clampf(ev, ev_min, std::max(ev_min, ev_max_eff));
+}
+
 bool develop_linear_display_p3_f32(const float* bayer_01,
                                    const HdrDevelopParams& p,
                                    float* out_p3_rgb_f32,
@@ -568,13 +951,17 @@ bool develop_linear_display_p3_f32(const float* bayer_01,
     const float* src = apply_unclamped_lsc_if_enabled(bayer_01, p, lsc_buf);
 
     float wb_r, wb_g, wb_b;
-    compute_normalized_wb_gains(p.as_shot_neutral, wb_r, wb_g, wb_b);
+    const AtmosphereWbResult wb_res = resolve_atmosphere_wb(
+        p.as_shot_neutral, p.color_matrix1, p.color_matrix2,
+        p.wb_mode, p.scene_bv, p.roi_type == ROI_FACE);
+    compute_normalized_wb_gains(wb_res.final_neutral, wb_r, wb_g, wb_b);
     const float inv_wb_r = 1.0f / std::max(wb_r, 1e-4f);
     const float inv_wb_g = 1.0f / std::max(wb_g, 1e-4f);
     const float inv_wb_b = 1.0f / std::max(wb_b, 1e-4f);
 
     float ccm[9];
-    const int ccm_mode = build_wb_cam_to_display_p3_matrix(p, ccm);
+    const int ccm_mode = build_wb_cam_to_display_p3_matrix(
+        p, wb_res.final_neutral, static_cast<double>(wb_res.awb_cct_k), ccm);
     if (out_ccm_mode) *out_ccm_mode = ccm_mode;
     if (out_resolved_p3_matrix) std::memcpy(out_resolved_p3_matrix, ccm, sizeof(ccm));
 
@@ -664,7 +1051,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
 
     const bool hdr_on = (out_gainmap_r8 != nullptr && p.hdr_headroom_stops > 0.01f);
     const float max_hdr = hdr_on ? std::exp2(clampf(p.hdr_headroom_stops, 0.2f, 3.0f)) : 1.0f;
-    const float exp_scale = clampf(p.exposure_scale, 1.0f, 4.0f);
+    float exp_scale = clampf(p.exposure_scale, 0.5f, 8.0f);
     constexpr float kEpsSdr = 1.0f / 64.0f;
     constexpr float kEpsHdr = 1.0f / 64.0f;
 
@@ -672,15 +1059,25 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     std::vector<float> lsc_buf;
     const float* src = apply_unclamped_lsc_if_enabled(bayer_01, p, lsc_buf);
 
+    // Global atmosphere-preserving WB (100% original Tint / Duv preserved; Mired CCT damping)
+    const AtmosphereWbResult wb_res = resolve_atmosphere_wb(
+        p.as_shot_neutral, p.color_matrix1, p.color_matrix2,
+        p.wb_mode, p.scene_bv, p.roi_type == ROI_FACE);
+    out_gm.awb_cct_k = wb_res.awb_cct_k;
+    out_gm.awb_duv = wb_res.awb_duv;
+    out_gm.final_cct_k = wb_res.final_cct_k;
+    std::memcpy(out_gm.final_wb_neutral, wb_res.final_neutral, sizeof(wb_res.final_neutral));
+
     // Highlight-safe WB gains normalized by min(wb) (G=1.0 on HP3)
     float wb_r, wb_g, wb_b;
-    compute_normalized_wb_gains(p.as_shot_neutral, wb_r, wb_g, wb_b);
+    compute_normalized_wb_gains(wb_res.final_neutral, wb_r, wb_g, wb_b);
     const float inv_wb_r = 1.0f / std::max(wb_r, 1e-4f);
     const float inv_wb_g = 1.0f / std::max(wb_g, 1e-4f);
     const float inv_wb_b = 1.0f / std::max(wb_b, 1e-4f);
 
     float ccm[9];
-    const int ccm_mode_used = build_wb_cam_to_display_p3_matrix(p, ccm);
+    const int ccm_mode_used = build_wb_cam_to_display_p3_matrix(
+        p, wb_res.final_neutral, static_cast<double>(wb_res.awb_cct_k), ccm);
     out_gm.ccm_mode_used = ccm_mode_used;
     std::memcpy(out_gm.resolved_p3_matrix, ccm, sizeof(ccm));
 
@@ -758,7 +1155,25 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         return y_toe * exp_scale;
     };
 
-    // Pass 1b: Adaptive edge-aware local shadow recovery (Google HDR+ Base-Detail style)
+    // Pass 1a: Uniform Global ROI Exposure Anchoring (zero local masking; preserves natural light ratio)
+    if (p.enable_global_roi_exposure && !base_grid.empty()) {
+        std::vector<float> pre_x_grid(base_grid.size());
+        for (size_t i = 0; i < base_grid.size(); ++i) {
+            pre_x_grid[i] = luminance_to_x(base_grid[i]);
+        }
+        float roi_luma = 0.0f;
+        float p99_luma = 0.0f;
+        const float delta_ev = compute_global_roi_ev(
+            pre_x_grid.data(), grid_w, grid_h,
+            p.roi_type, p.roi_rect, p.scene_bv,
+            p.global_ev_min, p.global_ev_max, p.roi_target_luma, hdr_on,
+            &roi_luma, &p99_luma);
+        out_gm.metered_roi_luma = roi_luma;
+        out_gm.applied_global_ev = delta_ev;
+        exp_scale = clampf(exp_scale * std::exp2(delta_ev), 0.5f, 10.0f);
+    }
+
+    // Pass 1b: Adaptive edge-aware local shadow recovery (disabled when local_shadow_lift == 0)
     const float x_p10 = std::max(1e-4f, luminance_to_x(y_p10));
     const float x_p98 = std::max(x_p10, luminance_to_x(y_p98));
     const float dr_stops = std::log2(x_p98 / x_p10);
@@ -916,34 +1331,38 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         float g = lerpf(g_lum, g_ch, 0.30f);
         float b = lerpf(b_lum, b_ch, 0.30f);
 
-        // Subtle organic foliage separation (shifts harsh yellow-green toward rich natural green)
-        if (g > r && g > b && r > b) {
+        // Subtle organic foliage separation (scaled down under natural color mode)
+        const float sat_scale = clampf(p.sat_boost_scale, 0.0f, 1.5f);
+        if (sat_scale > 1e-3f && g > r && g > b && r > b) {
+            const float fol_scale = std::min(1.0f, sat_scale);
             float sat_g = (g - b) / std::max(1e-4f, g);
             float w = smoothstep(0.10f, 0.35f, sat_g) * smoothstep(0.04f, 0.16f, y_sdr) *
-                      (1.0f - smoothstep(0.70f, 0.95f, y_sdr));
+                      (1.0f - smoothstep(0.70f, 0.95f, y_sdr)) * fol_scale;
             float delta = g - b;
             r = std::max(0.0f, r - 0.035f * w * delta);
             b = std::max(0.0f, b + 0.015f * w * delta);
         }
 
         // Natural midtone saturation + adaptive vibrance with gentle skin-tone restraint
-        const float y_cur = 0.2289746f * r + 0.6917385f * g + 0.0792869f * b;
-        const float mx = std::max(r, std::max(g, b));
-        const float mn = std::min(r, std::min(g, b));
-        const float chroma = (mx > 1e-4f) ? ((mx - mn) / mx) : 0.0f;
-        const float tone_gate = smoothstep(0.03f, 0.14f, y_cur) * (1.0f - smoothstep(0.76f, 0.96f, y_cur));
-        float sat_boost = (0.14f + 0.14f * (1.0f - smoothstep(0.45f, 0.88f, chroma))) * tone_gate;
-        if (r > g && g > b && chroma < 0.55f) {
-            float hue_rg = (r - g) / std::max(1e-4f, r - b);
-            if (hue_rg >= 0.25f && hue_rg <= 0.55f) {
-                sat_boost *= 0.78f;  // Protect skin tones from turning orange
+        if (sat_scale > 1e-3f) {
+            const float y_cur = 0.2289746f * r + 0.6917385f * g + 0.0792869f * b;
+            const float mx = std::max(r, std::max(g, b));
+            const float mn = std::min(r, std::min(g, b));
+            const float chroma = (mx > 1e-4f) ? ((mx - mn) / mx) : 0.0f;
+            const float tone_gate = smoothstep(0.03f, 0.14f, y_cur) * (1.0f - smoothstep(0.76f, 0.96f, y_cur));
+            float sat_boost = (0.14f + 0.14f * (1.0f - smoothstep(0.45f, 0.88f, chroma))) * tone_gate * sat_scale;
+            if (r > g && g > b && chroma < 0.55f) {
+                float hue_rg = (r - g) / std::max(1e-4f, r - b);
+                if (hue_rg >= 0.25f && hue_rg <= 0.55f) {
+                    sat_boost *= 0.78f;  // Protect skin tones from turning orange
+                }
             }
-        }
-        if (sat_boost > 0.0f) {
-            const float s = 1.0f + sat_boost;
-            r = std::max(0.0f, y_cur + (r - y_cur) * s);
-            g = std::max(0.0f, y_cur + (g - y_cur) * s);
-            b = std::max(0.0f, y_cur + (b - y_cur) * s);
+            if (sat_boost > 0.0f) {
+                const float s = 1.0f + sat_boost;
+                r = std::max(0.0f, y_cur + (r - y_cur) * s);
+                g = std::max(0.0f, y_cur + (g - y_cur) * s);
+                b = std::max(0.0f, y_cur + (b - y_cur) * s);
+            }
         }
 
         // Gentle highlight desaturation (preserves warm wood, skin tones, and highlights)

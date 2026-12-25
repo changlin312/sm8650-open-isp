@@ -21,7 +21,7 @@
 
 1. **真实、自然、零 AI 脑补**：多帧对齐、傅里叶维纳融合与亚像素多帧超分（MFSR）均为纯物理确定性算法；AI 仅用于 L1/L2 回归保真型 RAW 降噪（`PMRID_HP3_ELD_v1` + 2.0× ISZ 专属 `PMRID_HP3_ISZ_v1`，双模型共享 `ION_ZERO_COPY` 上下文，`0 ms` 零开销切换）。
 2. **`1.5× (27MP)` 手持亚像素多帧超分（默认 `<1.99×` 自动启用）**：Adreno 750 OpenCL 结构张量各向异性核多帧重建 + SNR 门控拉普拉斯高频替换（`lap_hf +10.8% ~ +12.4%`、零彩噪增长），在 `1.0× ~ 1.99×` 变焦下输出 `4500×6000`（`1.5×` 变焦下直出 `3996×3000`），切至 `≥ 2.0× ISZ` / 超广 / 前摄时无感切回 `12M`。
-3. **Google HDR+ Auto-ETTR + Edge-Aware 2.3 EV Ultra HDR**：自动根据亮度/ISO 实施全帧一致欠曝保护高光（最高 `-1.25 EV`，零跨曝光鬼影），Stage 3 结合色度感知高光重建、高光紫边/CA 消除、log2 双边边缘保持局部暗部提亮与物理软拐点 **ISO 21496-1 Gain Map**（默认 `2.3 EV`）。
+3. **Google HDR+ Auto-ETTR + 全局主体锚定测光 + 人眼色适应自然白平衡 + 2.3 EV Ultra HDR**：自动根据亮度/ISO 实施全帧一致欠曝保护高光（最高 `-1.50 EV`，零跨曝光鬼影）；Stage 3 采用**纯全局单标量 ROI 测光**（人脸 > 点按 > 中心 35%，默认关闭局部暗部提亮并收敛额外饱和度，完整保留真实光影反差）、**CIE 1960 `tanh` 软饱和自然白平衡**（暖光去黄绿琥珀补偿，支持 App 顶部 `WB:自然 / WB:还原` 快捷切换）、色度感知高光重建、紫边消除与物理软拐点 **ISO 21496-1 Gain Map**（默认 `2.3 EV`）。
 4. **独立 App（`com.sm8650.openisp`）**：支持 `27M / 12M` 切换、`0.7× / 1.0× / 2.0× ISZ` 独立镜头控制、专业手动（ISO / 快门 / EV）、点按测光对焦、后台双槽零拷贝异步处理及可选 16-bit DNG 保存。
 
 ---
@@ -33,14 +33,16 @@
 | **M0–M2** | Phase 0–1 | 设备摸底（**GO**）+ HP3 `1.0×` ELD 标定（`R²=0.999992`）+ `PMRID_HP3_ELD v1` 盲测（细节保留 `0.96–0.99`） | 已完成（`v0.1.0`–`v0.2.0`） |
 | **M3** | Phase 2A–2D | `W8A16` HTP v75 编译 + C++17 引擎 + OpenCL 并行 FFT / 2-slot ION 加速（端到端 `~1.34–1.56 s`） | 已完成（`v0.3.0`–`v0.5.0`） |
 | **M4** | Phase 3A/3B & 多摄 | 独立 App `com.sm8650.openisp`、RCD 去马赛克、HNCS Display P3 + ISO 21496-1 Ultra HDR、`2.0× ISZ` & `0.7× UW` 标定 | 已完成（`v0.6.0`–`v0.9.0`） |
-| **M5** | IQ 专项 Q1–Q4 & 27MP MFSR & P0–P2 精调 | `PMRID_HP3_ISZ_v1`、高光重建+紫边消除、EV100 Auto-ETTR、27MP MFSR、空间 $N_{\text{eff}}(x,y)$ + ELD SNR 融合、8 邻域 DPC、Stage-3 软肩/夜景反差保护与 JPEG Q92（20/20 单测 PASS） | 已完成（**当前 `main` `v1.1.0`**） |
+| **M5** | IQ 专项 Q1–Q4 & 27MP MFSR & P0–P2 精调 | `PMRID_HP3_ISZ_v1`、高光重建+紫边消除、EV100 Auto-ETTR、27MP MFSR、空间 $N_{\text{eff}}(x,y)$ + ELD SNR 融合、8 邻域 DPC、Stage-3 软肩/夜景反差保护与 JPEG Q92 | 已完成（`v1.1.0`） |
+| **M5+** | 全局测光曝光与自然氛围白平衡 | 纯全局 ROI 锚定测光（人脸/点按/中心、`<1%` 点光源免疫、夜景 `BV` 衰减、关闭局部提亮+克制饱和度）、CIE 1960 `tanh` 软饱和自然白平衡 + 暖琥珀去黄绿补偿、App `WB:自然 / WB:还原` 切换（23/23 单测 PASS） | 已完成（**当前 `main` `v1.2.0`**） |
 | **M6** | Phase 3C / 3D | SpectraLab 胶片模拟模式、基础录像模式（`VIDEO`） | 待推进 |
 
 ---
 
 ## 关键报告链接
 
-- 基础画质专项（Q1–Q4、27MP & P0–P2 自适应精调）：
+- 基础画质专项（Q1–Q4、27MP、P0–P2 自适应精调 & 全局测光/自然白平衡）：
+  - 全局主体锚定测光与人眼色适应自然白平衡：[reports/global_metering_atmosphere_wb.md](reports/global_metering_atmosphere_wb.md) · 规范：[docs/02-global-metering-atmosphere-wb.md](docs/02-global-metering-atmosphere-wb.md)
   - P0 空间 $N_{\text{eff}}(x,y)$ + ELD 信噪比统一驱动降噪：[reports/iq_p0_spatial_neff_snr_blend.md](reports/iq_p0_spatial_neff_snr_blend.md)
   - P1 前置 8 邻域 DPC + EV100 Auto-ETTR + 超广 10–12 帧：[reports/iq_p1_dpc_ettr_uw.md](reports/iq_p1_dpc_ettr_uw.md)
   - P2 Stage-3 软肩/夜景反差保护 + 27M Ultra HDR JPEG Q88–Q95 A/B：[reports/iq_p2_stage3_jpeg_eval.md](reports/iq_p2_stage3_jpeg_eval.md)

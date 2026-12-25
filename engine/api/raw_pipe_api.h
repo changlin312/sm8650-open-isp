@@ -67,6 +67,12 @@ typedef struct {
     size_t ext_rgba8_cap;
     uint8_t* ext_gainmap_out;       // optional caller-owned gainmap buffer (eliminates 3 MB malloc+memcpy)
     size_t ext_gainmap_cap;
+    // Global subject-anchored metering & atmosphere WB
+    int32_t wb_mode;                // 0 = ATMOSPHERE (default), 1 = RESTORE (100% AWB), 2 = DAYLIGHT (5200K)
+    int32_t exposure_policy;        // 0 = GLOBAL_ROI (default, pure global), 1 = LEGACY_BASELINE, 2 = MANUAL_LOCK
+    int32_t roi_type;               // 0 = CENTER, 1 = TAP, 2 = FACE
+    float roi_rect[4];              // normalized [left, top, right, bottom] in cropped frame
+    float scene_bv;                 // pre-ETTR metered BV; <= -90.0f means unknown (fallback 6.0)
 } PipelineConfig;
 
 typedef struct {
@@ -96,6 +102,10 @@ typedef struct {
     RawPipeTimings timings;
     int32_t ext_rgba8_used;         // 1 if sdr_rgba8_out points to caller's ext_rgba8_out (do not free)
     int32_t ext_gainmap_used;       // 1 if gainmap_r8_out points to caller's ext_gainmap_out (do not free)
+    float metered_roi_luma;
+    float applied_global_ev;
+    float awb_cct_k;
+    float final_cct_k;
 } RawPipeOutput;
 
 RawPipeHandle* raw_pipe_create(const RawPipeInitConfig* cfg, char* err_buf, int err_len);

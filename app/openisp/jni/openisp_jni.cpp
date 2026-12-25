@@ -108,6 +108,11 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     jfloat alpha_highlight,
     jfloat hdr_headroom_stops,
     jfloat post_raw_boost,
+    jint wb_mode,
+    jint exposure_policy,
+    jint roi_type,
+    jfloatArray j_roi_rect,
+    jfloat scene_bv,
     jboolean save_dng,
     jboolean mfsr_1_5x,
     jbyteArray j_dng_template,
@@ -192,6 +197,13 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     pcfg.alpha_highlight = alpha_highlight;
     pcfg.hdr_headroom_stops = (j_out_gainmap_buf != nullptr) ? hdr_headroom_stops : 0.0f;
     pcfg.post_raw_boost = post_raw_boost;
+    pcfg.wb_mode = wb_mode;
+    pcfg.exposure_policy = exposure_policy;
+    pcfg.roi_type = roi_type;
+    if (j_roi_rect && env->GetArrayLength(j_roi_rect) >= 4) {
+        env->GetFloatArrayRegion(j_roi_rect, 0, 4, pcfg.roi_rect);
+    }
+    pcfg.scene_bv = scene_bv;
     pcfg.save_dng = (save_dng && j_dng_template != nullptr) ? 1 : 0;
     pcfg.mfsr_1_5x = mfsr_1_5x ? 1 : 0;
 

@@ -1607,6 +1607,221 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 21. Test P0: Global ROI Exposure Anchoring, <1% Spotlight Immunity, Monotonicity & Night BV Attenuation
+    {
+        const int gw = 72, gh = 64;
+        const size_t n_cells = static_cast<size_t>(gw) * gh;
+        std::vector<float> clean_grid(n_cells, 0.09f);
+        const float center_roi[4] = {0.325f, 0.325f, 0.675f, 0.675f};
+
+        // 21a. <1% area super-bright spotlights (0.7% cells = 32 cells at 50.0f) must not hijack exposure
+        std::vector<float> spot_grid = clean_grid;
+        for (int i = 0; i < 32; ++i) {
+            spot_grid[static_cast<size_t>(i * 137) % n_cells] = 50.0f;
+        }
+        float l_clean = 0.0f, p99_clean = 0.0f, l_spot = 0.0f, p99_spot = 0.0f;
+        float ev_clean = sm8650::compute_global_roi_ev(
+            clean_grid.data(), gw, gh, sm8650::ROI_CENTER, center_roi,
+            6.0f, -0.3f, 1.0f, 0.0f, true, &l_clean, &p99_clean);
+        float ev_spot = sm8650::compute_global_roi_ev(
+            spot_grid.data(), gw, gh, sm8650::ROI_CENTER, center_roi,
+            6.0f, -0.3f, 1.0f, 0.0f, true, &l_spot, &p99_spot);
+        if (std::fabs(ev_clean - ev_spot) > 0.02f || std::fabs(p99_spot - p99_clean) > 0.01f) {
+            std::fprintf(stderr, "[FAIL] TEST 21a <1%% spotlight hijacked exposure: ev_clean=%.3f ev_spot=%.3f p99=%.3f/%.3f\n",
+                         ev_clean, ev_spot, p99_clean, p99_spot);
+            return 67;
+        }
+
+        // 21b. Monotonicity, clamps [-0.3, +1.0], and FACE target > CENTER target
+        const float lvls[5] = {0.03f, 0.09f, 0.14f, 0.18f, 0.40f};
+        float prev_ev = 99.0f;
+        for (float lv : lvls) {
+            std::vector<float> g(n_cells, lv);
+            float ev = sm8650::compute_global_roi_ev(
+                g.data(), gw, gh, sm8650::ROI_CENTER, center_roi, 6.0f, -0.3f, 1.0f, 0.0f, true);
+            if (ev > prev_ev + 1e-5f || ev < -0.3001f || ev > 1.0001f) {
+                std::fprintf(stderr, "[FAIL] TEST 21b monotonicity/clamp failed at lv=%.2f ev=%.3f prev=%.3f\n",
+                             lv, ev, prev_ev);
+                return 68;
+            }
+            prev_ev = ev;
+        }
+        std::vector<float> g_mid(n_cells, 0.14f);
+        float ev_center = sm8650::compute_global_roi_ev(
+            g_mid.data(), gw, gh, sm8650::ROI_CENTER, center_roi, 6.0f, -0.3f, 1.0f, 0.0f, true);
+        float ev_face = sm8650::compute_global_roi_ev(
+            g_mid.data(), gw, gh, sm8650::ROI_FACE, center_roi, 6.0f, -0.3f, 1.0f, 0.0f, true);
+        if (!(ev_face > ev_center + 0.15f)) {
+            std::fprintf(stderr, "[FAIL] TEST 21b FACE target should lift more than CENTER: face=%.3f center=%.3f\n",
+                         ev_face, ev_center);
+            return 69;
+        }
+
+        // 21c. Night BV attenuation prevents turning night scenes into gray day
+        std::vector<float> g_dark(n_cells, 0.04f);
+        float ev_day_dark = sm8650::compute_global_roi_ev(
+            g_dark.data(), gw, gh, sm8650::ROI_CENTER, center_roi, 6.0f, -0.3f, 1.0f, 0.0f, true);
+        float ev_night_dark = sm8650::compute_global_roi_ev(
+            g_dark.data(), gw, gh, sm8650::ROI_CENTER, center_roi, 0.0f, -0.3f, 1.0f, 0.0f, true);
+        if (!(ev_day_dark >= 0.99f && ev_night_dark <= 0.36f && ev_night_dark < ev_day_dark - 0.5f)) {
+            std::fprintf(stderr, "[FAIL] TEST 21c night BV attenuation failed: day=%.3f night=%.3f\n",
+                         ev_day_dark, ev_night_dark);
+            return 70;
+        }
+        std::printf("[TEST 21] P0 Global ROI exposure: spot_diff=%.4fEV face/center=%+.2f/%+.2fEV day/night=%+.2f/%+.2fEV\n",
+                    std::fabs(ev_clean - ev_spot), ev_face, ev_center, ev_day_dark, ev_night_dark);
+    }
+
+    // 22. Test P1: CIE 1960 (CCT, Duv) Round-Trip, Mired BV Branching, Face Protection & Bradford Warm Retention
+    {
+        // 22a. Exact (CCT, Duv) <-> XYZ round-trip precision
+        const double test_ccts[5] = {2400.0, 3200.0, 5200.0, 6500.0, 8500.0};
+        const double test_duvs[3] = {-0.015, 0.0, 0.015};
+        double max_cct_err = 0.0, max_duv_err = 0.0;
+        for (double T : test_ccts) {
+            for (double duv : test_duvs) {
+                double xyz[3];
+                sm8650::cct_duv_to_xyz(T, duv, xyz);
+                double T_rt = 0.0, duv_rt = 0.0;
+                sm8650::xyz_to_cct_duv(xyz, T_rt, duv_rt);
+                max_cct_err = std::max(max_cct_err, std::fabs(T_rt - T));
+                max_duv_err = std::max(max_duv_err, std::fabs(duv_rt - duv));
+            }
+        }
+        if (max_cct_err > 2.0 || max_duv_err > 2e-4) {
+            std::fprintf(stderr, "[FAIL] TEST 22a CCT/Duv round-trip err too large: dT=%.3fK dDuv=%.6f\n",
+                         max_cct_err, max_duv_err);
+            return 71;
+        }
+
+        // Typical HP3-like DNG CM1 (D65) & CM2 (StdA)
+        const float cm1[9] = {
+             0.75f, -0.22f, -0.05f,
+            -0.38f,  1.22f,  0.18f,
+            -0.06f,  0.18f,  0.65f
+        };
+        const float cm2[9] = {
+             0.82f, -0.26f, -0.04f,
+            -0.32f,  1.18f,  0.16f,
+            -0.05f,  0.22f,  0.60f
+        };
+        auto synth_asn = [&](double T, double duv, float out_asn[3]) {
+            double xyz[3];
+            sm8650::cct_duv_to_xyz(T, duv, xyz);
+            double g = ((1.0 / T) - (1.0 / 6504.0)) / ((1.0 / 2856.0) - (1.0 / 6504.0));
+            g = std::min(1.0, std::max(0.0, g));
+            double c[3] = {};
+            for (int r = 0; r < 3; ++r) {
+                for (int k = 0; k < 3; ++k) {
+                    double m = (1.0 - g) * cm1[r * 3 + k] + g * cm2[r * 3 + k];
+                    c[r] += m * xyz[k];
+                }
+            }
+            out_asn[0] = static_cast<float>(c[0] / c[1]);
+            out_asn[1] = 1.0f;
+            out_asn[2] = static_cast<float>(c[2] / c[1]);
+        };
+
+        // 22b. BV branching, tanh soft-saturation at 2700K, face reduction, RESTORE & DAYLIGHT modes + Duv preservation
+        float asn_2700[3], asn_warm[3], asn_cool[3];
+        synth_asn(2700.0, +0.004, asn_2700);  // Extreme warm tungsten lamp
+        synth_asn(3000.0, +0.008, asn_warm);  // Warm light with slight green LED tint
+        synth_asn(7500.0, -0.004, asn_cool);  // Cool overcast shade
+
+        auto wb_2700    = sm8650::resolve_atmosphere_wb(asn_2700, cm1, cm2, sm8650::WB_MODE_ATMOSPHERE, 3.0f, false);
+        auto wb_restore = sm8650::resolve_atmosphere_wb(asn_warm, cm1, cm2, sm8650::WB_MODE_RESTORE, 3.5f, false);
+        auto wb_indoor  = sm8650::resolve_atmosphere_wb(asn_warm, cm1, cm2, sm8650::WB_MODE_ATMOSPHERE, 3.5f, false);
+        auto wb_face    = sm8650::resolve_atmosphere_wb(asn_warm, cm1, cm2, sm8650::WB_MODE_ATMOSPHERE, 3.5f, true);
+        auto wb_sunset  = sm8650::resolve_atmosphere_wb(asn_warm, cm1, cm2, sm8650::WB_MODE_ATMOSPHERE, 9.5f, false);
+        auto wb_day     = sm8650::resolve_atmosphere_wb(asn_warm, cm1, cm2, sm8650::WB_MODE_DAYLIGHT, 3.5f, false);
+        auto wb_cool    = sm8650::resolve_atmosphere_wb(asn_cool, cm1, cm2, sm8650::WB_MODE_ATMOSPHERE, 7.0f, false);
+
+        const double dm_2700 = std::fabs(1e6 / wb_2700.final_cct_k - 1e6 / wb_2700.awb_cct_k);
+        const double dm_3000 = std::fabs(1e6 / wb_indoor.final_cct_k - 1e6 / wb_indoor.awb_cct_k);
+        const double duv_shift = wb_indoor.final_duv - wb_indoor.awb_duv;
+        if (std::fabs(wb_restore.final_neutral[0] - asn_warm[0]) > 1e-6f ||
+            !(dm_2700 < 21.0 && dm_3000 >= 14.0 && dm_3000 <= 20.0) ||
+            !(wb_sunset.final_cct_k > wb_indoor.final_cct_k + 150.0f) ||
+            !(wb_indoor.final_cct_k > wb_face.final_cct_k + 30.0f) ||
+            !(wb_face.final_cct_k > wb_restore.final_cct_k + 80.0f) ||
+            std::fabs(wb_day.final_cct_k - 5200.0f) > 2.0f ||
+            !(duv_shift > 0.0008 && duv_shift < 0.0025) ||
+            !(wb_cool.final_cct_k < wb_cool.awb_cct_k && wb_cool.final_cct_k > 6500.0f)) {
+            std::fprintf(stderr, "[FAIL] TEST 22b Mired WB branching failed: 2700->%.0f(dm=%.1f) restore=%.0f face=%.0f indoor=%.0f(dm=%.1f,dDuv=%.4f) sunset=%.0f day=%.0f cool=%.0f->%.0f\n",
+                         wb_2700.final_cct_k, dm_2700, wb_restore.final_cct_k, wb_face.final_cct_k, wb_indoor.final_cct_k, dm_3000, duv_shift,
+                         wb_sunset.final_cct_k, wb_day.final_cct_k, wb_cool.awb_cct_k, wb_cool.final_cct_k);
+            return 72;
+        }
+
+        // 22c. End-to-end Stage-3 CM1/CM2+Bradford warm retention: gray card under 3000K must stay warmer in ATMOSPHERE than RESTORE
+        const int W = 64, H = 64;
+        std::vector<float> gray_warm(static_cast<size_t>(W) * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                int p = ((y & 1) << 1) | (x & 1);
+                float v = 0.18f;
+                gray_warm[static_cast<size_t>(y) * W + x] =
+                    (p == 2) ? (v * asn_warm[0]) : ((p == 1) ? (v * asn_warm[2]) : (v * asn_warm[1]));
+            }
+        }
+        sm8650::HdrDevelopParams hp;
+        hp.width = W; hp.height = H; hp.cfa_id = 0;
+        std::memcpy(hp.as_shot_neutral, asn_warm, sizeof(asn_warm));
+        std::memcpy(hp.color_matrix1, cm1, sizeof(cm1));
+        std::memcpy(hp.color_matrix2, cm2, sizeof(cm2));
+        hp.hdr_headroom_stops = 2.3f;
+        hp.exposure_scale = 1.0f;
+        hp.local_shadow_lift = 0.0f;
+        hp.sat_boost_scale = 0.25f;
+        hp.scene_bv = 3.5f;
+
+        std::vector<uint8_t> rgba_rest(static_cast<size_t>(W) * H * 4), gm_rest(static_cast<size_t>(W / 2) * (H / 2));
+        std::vector<uint8_t> rgba_atmo(static_cast<size_t>(W) * H * 4), gm_atmo(static_cast<size_t>(W / 2) * (H / 2));
+        int ow = 0, oh = 0;
+        sm8650::HdrGainMapMeta m_rest, m_atmo;
+        hp.wb_mode = sm8650::WB_MODE_RESTORE;
+        sm8650::develop_stage3_hncs_hdr(gray_warm.data(), hp, rgba_rest.data(), ow, oh, gm_rest.data(), m_rest);
+        hp.wb_mode = sm8650::WB_MODE_ATMOSPHERE;
+        sm8650::develop_stage3_hncs_hdr(gray_warm.data(), hp, rgba_atmo.data(), ow, oh, gm_atmo.data(), m_atmo);
+
+        const size_t cidx = (static_cast<size_t>(H / 2) * W + (W / 2)) * 4;
+        int rr = rgba_rest[cidx + 0], rb = rgba_rest[cidx + 2];
+        int ar = rgba_atmo[cidx + 0], ag = rgba_atmo[cidx + 1], ab = rgba_atmo[cidx + 2];
+        std::printf("[TEST 22] P1 Mired WB: rt_err=(%.2fK,%.1e) | 3000K->face=%.0fK indoor=%.0fK sunset=%.0fK day=%.0fK | "
+                    "cool=%.0f->%.0fK | gray_RGB rest=(%d,%d) atmo=(%d,%d,%d)\n",
+                    max_cct_err, max_duv_err, wb_face.final_cct_k, wb_indoor.final_cct_k,
+                    wb_sunset.final_cct_k, wb_day.final_cct_k, wb_cool.awb_cct_k, wb_cool.final_cct_k,
+                    rr, rb, ar, ag, ab);
+        if (!(std::abs(rr - rb) <= 4 && (ar - ab) >= 8 && (ar - ag) >= 4)) {
+            std::fprintf(stderr, "[FAIL] TEST 22c Bradford warm amber retention failed: rest=(%d,%d) atmo=(%d,%d,%d)\n",
+                         rr, rb, ar, ag, ab);
+            return 73;
+        }
+    }
+
+    // 23. Test Performance Budget: Global ROI + Mired WB overhead << 5 ms
+    {
+        const int gw = 72, gh = 64;
+        std::vector<float> grid(static_cast<size_t>(gw) * gh, 0.11f);
+        const float roi[4] = {0.325f, 0.325f, 0.675f, 0.675f};
+        const float asn[3] = {0.48f, 1.0f, 0.72f};
+        const float cm1[9] = {0.75f, -0.22f, -0.05f, -0.38f, 1.22f, 0.18f, -0.06f, 0.18f, 0.65f};
+        const float cm2[9] = {0.82f, -0.26f, -0.04f, -0.32f, 1.18f, 0.16f, -0.05f, 0.22f, 0.60f};
+        auto t0 = std::chrono::steady_clock::now();
+        volatile float sink = 0.0f;
+        for (int it = 0; it < 100; ++it) {
+            auto wb = sm8650::resolve_atmosphere_wb(asn, cm1, cm2, sm8650::WB_MODE_ATMOSPHERE, 3.5f, false);
+            float ev = sm8650::compute_global_roi_ev(grid.data(), gw, gh, sm8650::ROI_CENTER, roi, 3.5f, -0.3f, 1.0f, 0.0f, true);
+            sink += wb.final_cct_k + ev;
+        }
+        double per_shot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 100.0;
+        std::printf("[TEST 23] Global ROI + Mired WB per-shot overhead: %.4f ms (budget < 5.0 ms)\n", per_shot_ms);
+        if (per_shot_ms >= 5.0) {
+            std::fprintf(stderr, "[FAIL] TEST 23 overhead %.3f ms >= 5.0 ms budget\n", per_shot_ms);
+            return 74;
+        }
+    }
+
     std::printf("\n[ALL HOST CORE TESTS PASSED]\n");
     return 0;
 }

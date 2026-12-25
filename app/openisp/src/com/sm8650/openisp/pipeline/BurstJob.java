@@ -31,6 +31,11 @@ public final class BurstJob {
     public final float alphaHighlight;
     public final float hdrHeadroomStops;
     public final float postRawBoost;
+    public final int wbMode;
+    public final int exposurePolicy;
+    public final int roiType;
+    public final float[] roiRect;
+    public final float sceneBv;
     public final boolean saveDng;
     public final boolean mfsr15x;
     public final byte[] dngTemplateBytes;
@@ -73,7 +78,8 @@ public final class BurstJob {
                 cfaId, iso, exposureNs, zoomRatio, displayZoom, iszActive, profileSlot, cameraId,
                 digitalCropZoom, asShotNeutral, colorMatrix1, colorMatrix2, colorCorrectionTransform,
                 lscMapBuf, lscW, lscH, orientationDeg, alphaShadow, alphaHighlight, hdrHeadroomStops,
-                postRawBoost, saveDng, true, dngTemplateBytes, captureTimeMs, null);
+                postRawBoost, 0, 0, 0, new float[]{0.325f, 0.325f, 0.675f, 0.675f}, 6.0f,
+                saveDng, true, dngTemplateBytes, captureTimeMs, null);
     }
 
     public BurstJob(
@@ -105,6 +111,11 @@ public final class BurstJob {
             float alphaHighlight,
             float hdrHeadroomStops,
             float postRawBoost,
+            int wbMode,
+            int exposurePolicy,
+            int roiType,
+            float[] roiRect,
+            float sceneBv,
             boolean saveDng,
             boolean mfsr15x,
             byte[] dngTemplateBytes,
@@ -138,6 +149,12 @@ public final class BurstJob {
         this.alphaHighlight = alphaHighlight;
         this.hdrHeadroomStops = hdrHeadroomStops;
         this.postRawBoost = postRawBoost;
+        this.wbMode = wbMode;
+        this.exposurePolicy = exposurePolicy;
+        this.roiType = roiType;
+        this.roiRect = (roiRect != null && roiRect.length >= 4)
+                ? roiRect : new float[]{0.325f, 0.325f, 0.675f, 0.675f};
+        this.sceneBv = sceneBv;
         this.saveDng = saveDng;
         this.mfsr15x = mfsr15x;
         this.dngTemplateBytes = dngTemplateBytes;

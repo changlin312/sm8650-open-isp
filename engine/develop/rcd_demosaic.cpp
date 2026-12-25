@@ -1017,7 +1017,10 @@ void rcd_demosaic_wb_band(const float* src_bayer,
 
     // L2-cache-friendly 2D horizontal tiling with thread-local scratch reuse
     // (cuts per-thread working set from ~25 MB to < 1 MB and eliminates ~750 malloc/free/shot)
-    thread_local RcdScratch scratch;
+#ifndef __MINGW32__
+    thread_local
+#endif
+    RcdScratch scratch;
     const int out_row_stride_floats = (x1 - x0) * 3;
     constexpr int kTileW = 256;
     for (int tx0 = x0; tx0 < x1; tx0 += kTileW) {

@@ -9,6 +9,15 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
   - Film simulation mode reusing **SpectraLab** (Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette, unified GLES preview & final pass).
   - Minimal Camera2 + `MediaRecorder` `VIDEO` slot.
 
+## [1.2.0] - 2026-12-25
+
+### Added & Improved
+- **Global Subject-Anchored Metering & Natural Human-Adaptation WB** (`docs/02-global-metering-atmosphere-wb.md`, `reports/global_metering_atmosphere_wb.md`):
+  - **Pure Global ROI Exposure (`compute_global_roi_ev`)**: Computes weighted median $L_{\text{roi}}$ (priority: Camera2 `STATISTICS_FACE_DETECT_MODE_SIMPLE` face ROI > 22% tap-to-focus window > 35% center Gaussian region) and `P99.0` highlight guard (`< 1%` spotlight immunity, `spot_diff = 0.0000 EV`), applying a single uniform global gain $\Delta\text{EV}_{\text{global}} \in [-0.3, +1.0]\text{ EV}$ with low-`BV` night attenuation and automatic bypass under Pro manual / EV-locked shooting.
+  - **Natural Restrained Look**: Disables Stage-3 `log2` local shadow lift (`local_shadow_lift = 0.0`) by default under global mode (cutting 27MP Stage-3 runtime by `~468 ms` on Meizu 21) and reins in extra midtone saturation boost (`sat_boost_scale = 0.25`) to preserve authentic light-shadow contrast and Hasselblad/film-like restraint.
+  - **CIE 1960 `tanh` Soft-Saturating Natural WB (`resolve_atmosphere_wb`)**: Exact `(CCT, Duv)` decoupling (`0.00 K` / `7.1e-15` round-trip), pre-ETTR metered `BV` branching, face protection (`0.72×`), sublinear `tanh` soft saturation under extreme warm tungsten (`2700K–3000K`), and anti-green warm-amber locus compensation (`+0.000075/mired`, cap `+0.0022`) so warm light renders cleanly without yellow-green tint.
+  - **App UI & Offline CLI**: Added persistent `WB:自然` (default) / `WB:还原` toggle in `MainActivity.java`, `--develop-dng` offline Stage-3 A/B mode in `raw_pipe_cli`, and 3 new unit tests (`[TEST 21–23]`, `0.033 ms` per-shot overhead; 23/23 PASS).
+
 ## [1.1.0] - 2026-12-25
 
 ### Added & Improved

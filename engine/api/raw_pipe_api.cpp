@@ -633,8 +633,32 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         hp.orientation_deg = cfg->orientation_deg;
         hp.hdr_headroom_stops = cfg->hdr_headroom_stops;
         const float boost = (cfg->post_raw_boost > 0.0f) ? cfg->post_raw_boost : 1.0f;
-        hp.exposure_scale = std::min(4.0f, std::max(1.0f, boost * 1.18f));
-        hp.local_shadow_lift = (cfg->hdr_headroom_stops > 0.01f) ? 1.0f : 0.45f;
+        if (cfg->exposure_policy == 1) {
+            // LEGACY_BASELINE: old fixed 1.18x + local shadow lift + full sat boost (for A/B)
+            hp.exposure_scale = std::min(4.0f, std::max(1.0f, boost * 1.18f));
+            hp.local_shadow_lift = (cfg->hdr_headroom_stops > 0.01f) ? 1.0f : 0.45f;
+            hp.enable_global_roi_exposure = false;
+            hp.sat_boost_scale = 1.0f;
+        } else if (cfg->exposure_policy == 2) {
+            // MANUAL_LOCK: honor user's explicit manual ISO+Shutter or manual EV
+            hp.exposure_scale = std::min(8.0f, std::max(0.5f, boost));
+            hp.local_shadow_lift = 0.0f;
+            hp.enable_global_roi_exposure = false;
+            hp.sat_boost_scale = 0.25f;
+        } else {
+            // GLOBAL_ROI (default): pure global subject-anchored exposure, zero local shadow lift, restrained color
+            hp.exposure_scale = std::min(8.0f, std::max(0.5f, boost));
+            hp.local_shadow_lift = 0.0f;
+            hp.enable_global_roi_exposure = true;
+            hp.sat_boost_scale = 0.25f;
+        }
+        hp.roi_type = cfg->roi_type;
+        if (cfg->roi_rect[2] > cfg->roi_rect[0] + 0.02f && cfg->roi_rect[3] > cfg->roi_rect[1] + 0.02f) {
+            std::memcpy(hp.roi_rect, cfg->roi_rect, sizeof(hp.roi_rect));
+        }
+        hp.scene_bv = (cfg->scene_bv > -90.0f) ? cfg->scene_bv : 6.0f;
+        hp.wb_mode = (cfg->wb_mode == 1) ? sm8650::WB_MODE_RESTORE
+                   : ((cfg->wb_mode == 2) ? sm8650::WB_MODE_DAYLIGHT : sm8650::WB_MODE_ATMOSPHERE);
         hp.iso = static_cast<float>(iso);
         hp.digital_zoom = eff_dz;
         if (use_isz || eff_dz >= 1.5f) {
@@ -677,6 +701,10 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         out->gm_offset_sdr = gm_meta.eps_sdr;
         out->gm_offset_hdr = gm_meta.eps_hdr;
         out->gm_headroom_stops = gm_meta.headroom_stops;
+        out->metered_roi_luma = gm_meta.metered_roi_luma;
+        out->applied_global_ev = gm_meta.applied_global_ev;
+        out->awb_cct_k = gm_meta.awb_cct_k;
+        out->final_cct_k = gm_meta.final_cct_k;
         ccm_mode_used = gm_meta.ccm_mode_used;
         std::memcpy(p3_mat_log, gm_meta.resolved_p3_matrix, sizeof(p3_mat_log));
         stage3_ms = ms_since(t_s3);
@@ -739,12 +767,14 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                          : ((ccm_mode_used == 2) ? "DNG_CM1_CM2_BRADFORD"
                          : ((ccm_mode_used == 0) ? "IDENTITY" : "N/A"));
     (void)ccm_name;
-    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s npu_model=%s slot=%d isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f mfsr15=%d(%.1fms) out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] s2_tiles=%zu/%zu n_eff=%.3f[%.2f..%.2f] ccm=%s p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
+    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s npu_model=%s slot=%d isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f mfsr15=%d(%.1fms) out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] s2_tiles=%zu/%zu n_eff=%.3f[%.2f..%.2f] ccm=%s wb_mode=%d exp_pol=%d roi=%d bv=%.2f l_roi=%.4f dEV=%+.2f cct=%.0f->%.0fK p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
                  "alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
                  img_w, img_h, num_frames, profile_tag, npu_model_tag, active_slot, cfg->isz_mode, cfg->zoom_ratio, eff_dz, fcs_log,
                  (!mfsr_out.detail_y_q14.empty()) ? 1 : 0, mfsr_out.mfsr_ms,
                  out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b,
                  ks_safe.ramp_start, ks_safe.ramp_end, s2_active_tiles, s2_total_tiles, n_eff, neff_min, neff_max, ccm_name,
+                 cfg->wb_mode, cfg->exposure_policy, cfg->roi_type, cfg->scene_bv,
+                 out->metered_roi_luma, out->applied_global_ev, out->awb_cct_k, out->final_cct_k,
                  p3_mat_log[0], p3_mat_log[1], p3_mat_log[2],
                  p3_mat_log[0], p3_mat_log[4], p3_mat_log[8],
                  mt.alloc_ms, mt.upload_ms, mt.align_ms, mt.wiener_ms, mt.download_ms,

@@ -55,6 +55,8 @@ public class MainActivity extends Activity {
     private static final int REQ_CAMERA = 1001;
     private static final String PREFS_NAME = "openisp_prefs";
     private static final String PREF_SAVE_DNG = "save_dng";
+    private static final String PREF_WB_MODE = "wb_mode";
+    private static final String[] WB_MODE_LABELS = {"WB:自然", "WB:还原"};
 
     private static final String[] LENS_IDS = {
             Camera2Controller.CAM_UW,
@@ -83,6 +85,8 @@ public class MainActivity extends Activity {
     private float currentHdrHeadroom = HDR_STOPS_OPTIONS[0];
     private boolean fullAiAlpha = false;
     private boolean saveDng = false;
+    private int wbMode = 0;         // 0=氛围 (default), 1=还原 (AWB), 2=日光 (5200K)
+    private int exposurePolicy = 0; // 0=全局ROI (default), 1=旧基线 (A/B via intent)
     private boolean mfsr15xEnabled = true;
     private int jpegQuality = 92;
     private String currentMode = "STANDARD";
@@ -124,6 +128,7 @@ public class MainActivity extends Activity {
 
     private Button rawBtn;
     private Button hdrBtn;
+    private Button wbBtn;
     private Button mfsrBtn;
     private Button frameBtn;
     private Button alphaBtn;
@@ -157,6 +162,8 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         saveDng = prefs.getBoolean(PREF_SAVE_DNG, false);
+        int savedWb = prefs.getInt(PREF_WB_MODE, 0);
+        wbMode = (savedWb == 1) ? 1 : 0; // 0=自然 (default), 1=还原 (AWB)
         parseIntent(getIntent());
         applyWindowColorMode();
         buildUi();
@@ -263,6 +270,21 @@ public class MainActivity extends Activity {
         if (intent.hasExtra("save_dng")) {
             saveDng = intent.getBooleanExtra("save_dng", saveDng);
         }
+        if (intent.hasExtra("wb_mode")) {
+            String wbStr = intent.getStringExtra("wb_mode");
+            if ("restore".equalsIgnoreCase(wbStr) || "awb".equalsIgnoreCase(wbStr)) {
+                wbMode = 1;
+            } else if ("daylight".equalsIgnoreCase(wbStr) || "5200k".equalsIgnoreCase(wbStr)) {
+                wbMode = 2;
+            } else if ("atmosphere".equalsIgnoreCase(wbStr)) {
+                wbMode = 0;
+            } else {
+                wbMode = Math.max(0, Math.min(2, intent.getIntExtra("wb_mode", wbMode)));
+            }
+        }
+        if (intent.hasExtra("exp_policy")) {
+            exposurePolicy = Math.max(0, Math.min(2, intent.getIntExtra("exp_policy", exposurePolicy)));
+        }
         if (intent.hasExtra("mfsr_1_5x")) {
             mfsr15xEnabled = intent.getBooleanExtra("mfsr_1_5x", mfsr15xEnabled);
         }
@@ -332,6 +354,11 @@ public class MainActivity extends Activity {
             currentHdrHeadroom = HDR_STOPS_OPTIONS[hdrOptionIdx];
             refreshAllUi();
         });
+        wbBtn = makeChip(WB_MODE_LABELS[0], v -> {
+            wbMode = (wbMode + 1) % WB_MODE_LABELS.length;
+            prefs.edit().putInt(PREF_WB_MODE, wbMode).apply();
+            refreshAllUi();
+        });
         mfsrBtn = makeChip("27M", v -> {
             mfsr15xEnabled = !mfsr15xEnabled;
             refreshAllUi();
@@ -360,12 +387,13 @@ public class MainActivity extends Activity {
             }
         });
 
-        utilRow.addView(rawBtn, chipLp(1.0f, 32));
-        utilRow.addView(hdrBtn, chipLp(1.05f, 32));
-        utilRow.addView(mfsrBtn, chipLp(0.65f, 32));
-        utilRow.addView(frameBtn, chipLp(0.6f, 32));
-        utilRow.addView(alphaBtn, chipLp(0.9f, 32));
-        utilRow.addView(modeBtn, chipLp(1.05f, 32));
+        utilRow.addView(rawBtn, chipLp(0.95f, 32));
+        utilRow.addView(hdrBtn, chipLp(0.95f, 32));
+        utilRow.addView(wbBtn, chipLp(1.0f, 32));
+        utilRow.addView(mfsrBtn, chipLp(0.6f, 32));
+        utilRow.addView(frameBtn, chipLp(0.55f, 32));
+        utilRow.addView(alphaBtn, chipLp(0.8f, 32));
+        utilRow.addView(modeBtn, chipLp(0.95f, 32));
         root.addView(utilRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -750,6 +778,14 @@ public class MainActivity extends Activity {
                 currentHdrHeadroom > 0.01f ? Color.parseColor("#E65100") : Color.parseColor("#212121"),
                 currentHdrHeadroom > 0.01f ? Color.parseColor("#FFB74D") : Color.parseColor("#37474F"), 8));
 
+        if (wbBtn != null) {
+            int wm = (wbMode == 1) ? 1 : 0;
+            wbBtn.setText(WB_MODE_LABELS[wm]);
+            int bg = (wm == 0) ? Color.parseColor("#BF360C") : Color.parseColor("#263238");
+            int stroke = (wm == 0) ? Color.parseColor("#FFAB91") : Color.parseColor("#78909C");
+            wbBtn.setBackground(pillBg(bg, stroke, 8));
+        }
+
         frameBtn.setText(currentFrames == 0 ? ("A:" + resolveBurstFrames() + "f") : (currentFrames + "f"));
         frameBtn.setBackground(pillBg(Color.parseColor("#1565C0"), Color.parseColor("#64B5F6"), 8));
 
@@ -949,7 +985,8 @@ public class MainActivity extends Activity {
         float aSh = fullAiAlpha ? 1.0f : 0.85f;
         float aHi = fullAiAlpha ? 1.0f : 0.15f;
         int framesToShoot = resolveBurstFrames();
-        if (camera.triggerBurstCapture(framesToShoot, aSh, aHi, currentHdrHeadroom, saveDng, isMfsr15xEffective())) {
+        if (camera.triggerBurstCapture(framesToShoot, aSh, aHi, currentHdrHeadroom, saveDng,
+                isMfsr15xEffective(), wbMode, exposurePolicy)) {
             updateShutterState();
         }
     }

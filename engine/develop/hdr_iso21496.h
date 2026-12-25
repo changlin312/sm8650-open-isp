@@ -4,6 +4,28 @@
 
 namespace sm8650 {
 
+enum SubjectRoiType : int {
+    ROI_CENTER = 0, // Default center 35% Gaussian-weighted region
+    ROI_TAP    = 1, // User tap-to-focus / meter window (~22%)
+    ROI_FACE   = 2, // Detected primary face (or multi-face weighted union)
+};
+
+enum WbAtmosphereMode : int {
+    WB_MODE_RESTORE    = 0, // 100% original AWB (legacy default for unit test compat)
+    WB_MODE_ATMOSPHERE = 1, // Mired incomplete chromatic adaptation + BV branching + 100% Tint preserve
+    WB_MODE_DAYLIGHT   = 2, // Fixed 5200K + 100% original Tint preserve
+};
+
+struct AtmosphereWbResult {
+    float awb_cct_k = 5200.0f;
+    float awb_duv = 0.0f;
+    float final_cct_k = 5200.0f;
+    float final_duv = 0.0f;
+    float beta_used = 0.0f;
+    float max_delta_mired = 0.0f;
+    float final_neutral[3] = {0.5f, 1.0f, 0.6f};
+};
+
 struct HdrDevelopParams {
     int width = 0;
     int height = 0;
@@ -17,13 +39,23 @@ struct HdrDevelopParams {
     int lsc_h = 0;
     int orientation_deg = 0;        // 0, 90, 180, 270 clockwise
     float hdr_headroom_stops = 2.3f; // 0.0f = SDR-only; default 2.3f (~4.92x max linear highlight)
-    float exposure_scale = 1.18f;   // clamp(post_raw_boost * 1.18f, 1.0f, 4.0f) — includes Auto-ETTR lift
+    float exposure_scale = 1.18f;   // Base ETTR / post-raw linear scale (1.0f..8.0f)
     float digital_zoom = 1.0f;      // > 1.01f applies centered native-pixel crop (multiple of 4)
     float fcs_strength = 0.0f;      // [0,1] post-RCD luma-invariant chroma false-color suppression
     float fcs_sigma_uv = 0.08f;     // relative chromaticity edge-preservation sigma in sqrt-WB space
     float defringe_strength = 0.75f; // [0,1] highlight-edge purple/CA defringe (luma-preserving)
-    float local_shadow_lift = 1.0f; // [0,1] adaptive halo-free local shadow recovery in high-DR scenes
+    float local_shadow_lift = 1.0f; // [0,1] legacy local shadow lift (0.0f under pure global mode)
     float iso = 0.0f;               // > 800 smoothly converges local_shadow_lift to protect night contrast
+    // Global subject-anchored metering & atmosphere WB
+    bool enable_global_roi_exposure = false;
+    int roi_type = ROI_CENTER;      // SubjectRoiType
+    float roi_rect[4] = {0.325f, 0.325f, 0.675f, 0.675f}; // normalized [left, top, right, bottom] in cropped frame
+    float scene_bv = 6.0f;          // Pre-ETTR metered Brightness Value: log2(N^2 / t) - log2(ISO / 100)
+    float global_ev_min = -0.3f;    // Safety clamp lower bound (EV)
+    float global_ev_max = 1.0f;     // Safety clamp upper bound (EV)
+    float roi_target_luma = 0.0f;   // 0.0f = auto (0.21 FACE, 0.18 TAP/CENTER)
+    int wb_mode = WB_MODE_RESTORE;  // WbAtmosphereMode
+    float sat_boost_scale = 1.0f;   // [0,1] scale on extra midtone saturation boost (0.25f = natural restrained)
     const int16_t* mfsr_detail_y_q14 = nullptr; // optional 1.5x [mfsr_h * mfsr_w] signed fixed-point (1/16384)
     const uint8_t* mfsr_gate_u8 = nullptr;      // optional 1.5x [mfsr_h * mfsr_w] SNR+robustness gate [0..255]
     int mfsr_w = 0;
@@ -41,7 +73,35 @@ struct HdrGainMapMeta {
     float headroom_stops = 0.0f;
     int ccm_mode_used = 0;          // 1=DYNAMIC_CCT, 2=DNG_CM1_CM2_BRADFORD, 0=IDENTITY
     float resolved_p3_matrix[9] = {};
+    float metered_roi_luma = 0.0f;
+    float applied_global_ev = 0.0f;
+    float awb_cct_k = 0.0f;
+    float awb_duv = 0.0f;
+    float final_cct_k = 0.0f;
+    float final_wb_neutral[3] = {0.0f, 0.0f, 0.0f};
 };
+
+// Pure helpers exposed for deterministic unit testing and offline diagnostics.
+void xyz_to_cct_duv(const double xyz[3], double& out_cct_k, double& out_duv);
+void cct_duv_to_xyz(double cct_k, double duv, double out_xyz[3]);
+AtmosphereWbResult resolve_atmosphere_wb(const float as_shot_neutral[3],
+                                         const float color_matrix1[9],
+                                         const float color_matrix2[9],
+                                         int wb_mode,
+                                         float scene_bv,
+                                         bool has_face);
+float compute_global_roi_ev(const float* x_grid,
+                            int grid_w,
+                            int grid_h,
+                            int roi_type,
+                            const float roi_rect[4],
+                            float scene_bv,
+                            float ev_min,
+                            float ev_max,
+                            float target_luma_override,
+                            bool hdr_on,
+                            float* out_roi_luma = nullptr,
+                            float* out_p99_luma = nullptr);
 
 // Stage 3A — Pure objective Linear Display P3 (D65) digital negative (zero look/tone curve).
 // Consumed directly by Phase 3C SpectraLab film simulation & offline grading pipelines.

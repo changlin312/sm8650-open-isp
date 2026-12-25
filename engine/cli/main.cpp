@@ -1,16 +1,19 @@
 #include "../core/bayer_tiler.h"
 #include "../core/dng_io.h"
 #include "../core/hp3_ksigma.h"
+#include "../develop/hdr_iso21496.h"
 #include "../gpu/hdrplus_opencl.h"
 #include "../npu/qnn_htp_runner.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -67,7 +70,32 @@ struct CliArgs {
     bool no_pipeline = false;
     bool cpu_merge = false;
     bool no_burst = false;
+
+    // Mode 4: Offline Stage-3 DNG develop for A/B evaluation
+    std::string develop_dng;
+    std::string out_ppm;
+    int wb_mode = 1;         // 0=RESTORE, 1=ATMOSPHERE, 2=DAYLIGHT
+    int exp_policy = 0;      // 0=GLOBAL_ROI, 1=LEGACY_BASELINE
+    int roi_type = 0;        // 0=CENTER, 1=TAP, 2=FACE
+    float roi_rect[4] = {0.325f, 0.325f, 0.675f, 0.675f};
+    float scene_bv = 6.0f;
+    float asn[3] = {0.5f, 1.0f, 0.6f};
+    float cm1[9] = {};
+    float cm2[9] = {};
+    float hdr_headroom = 2.3f;
+    float sat_scale = -1.0f; // <0 = policy default
+    float post_raw_boost = 1.0f;
 };
+
+bool parse_csv_floats(const std::string& s, float* out, int n) {
+    std::stringstream ss(s);
+    std::string tok;
+    int idx = 0;
+    while (std::getline(ss, tok, ',') && idx < n) {
+        out[idx++] = static_cast<float>(std::atof(tok.c_str()));
+    }
+    return idx == n;
+}
 
 bool parse_args(int argc, char** argv, CliArgs& a) {
     for (int i = 1; i < argc; ++i) {
@@ -102,6 +130,19 @@ bool parse_args(int argc, char** argv, CliArgs& a) {
         else if (k == "--no-pipeline") a.no_pipeline = true;
         else if (k == "--cpu-merge") a.cpu_merge = true;
         else if (k == "--no-burst") a.no_burst = true;
+        else if (k == "--develop-dng") a.develop_dng = next();
+        else if (k == "--out-ppm") a.out_ppm = next();
+        else if (k == "--wb-mode") a.wb_mode = std::atoi(next().c_str());
+        else if (k == "--exp-policy") a.exp_policy = std::atoi(next().c_str());
+        else if (k == "--roi-type") a.roi_type = std::atoi(next().c_str());
+        else if (k == "--roi") parse_csv_floats(next(), a.roi_rect, 4);
+        else if (k == "--bv") a.scene_bv = static_cast<float>(std::atof(next().c_str()));
+        else if (k == "--asn") parse_csv_floats(next(), a.asn, 3);
+        else if (k == "--cm1") parse_csv_floats(next(), a.cm1, 9);
+        else if (k == "--cm2") parse_csv_floats(next(), a.cm2, 9);
+        else if (k == "--hdr-headroom") a.hdr_headroom = static_cast<float>(std::atof(next().c_str()));
+        else if (k == "--sat-scale") a.sat_scale = static_cast<float>(std::atof(next().c_str()));
+        else if (k == "--post-raw-boost") a.post_raw_boost = static_cast<float>(std::atof(next().c_str()));
         else {
             std::fprintf(stderr, "Unknown argument: %s\n", k.c_str());
             return false;
@@ -479,6 +520,100 @@ int main(int argc, char** argv) {
                                   frames[0].height, frames[0].width, frames[0].meta.cfa,
                                   iso, ne, load_ms, mt.total_ms, mt.align_ms, mt.wiener_ms,
                                   neff_map.valid() ? &neff_map : nullptr);
+    }
+
+    if (!a.develop_dng.empty()) {
+        sm8650::RawImage img;
+        std::string err;
+        if (!sm8650::load_dng_frame(a.develop_dng, img, static_cast<int>(a.iso), &err)) {
+            std::fprintf(stderr, "ERR load_dng: %s\n", err.c_str());
+            return 1;
+        }
+        sm8650::HdrDevelopParams hp;
+        hp.width = img.width;
+        hp.height = img.height;
+        hp.cfa_id = (img.meta.cfa == "RGGB") ? 1 : ((img.meta.cfa == "GRBG") ? 2 : ((img.meta.cfa == "BGGR") ? 3 : 0));
+        std::memcpy(hp.as_shot_neutral, a.asn, sizeof(hp.as_shot_neutral));
+        std::memcpy(hp.color_matrix1, a.cm1, sizeof(hp.color_matrix1));
+        std::memcpy(hp.color_matrix2, a.cm2, sizeof(hp.color_matrix2));
+        hp.hdr_headroom_stops = a.hdr_headroom;
+        hp.iso = static_cast<float>((a.iso > 0.0) ? a.iso : img.meta.iso);
+        hp.scene_bv = a.scene_bv;
+        hp.roi_type = a.roi_type;
+        std::memcpy(hp.roi_rect, a.roi_rect, sizeof(hp.roi_rect));
+        hp.wb_mode = a.wb_mode;
+        if (a.exp_policy == 1) {
+            hp.exposure_scale = std::min(4.0f, std::max(1.0f, a.post_raw_boost * 1.18f));
+            hp.local_shadow_lift = (a.hdr_headroom > 0.01f) ? 1.0f : 0.45f;
+            hp.enable_global_roi_exposure = false;
+            hp.sat_boost_scale = (a.sat_scale >= 0.0f) ? a.sat_scale : 1.0f;
+        } else {
+            hp.exposure_scale = std::min(8.0f, std::max(0.5f, a.post_raw_boost));
+            hp.local_shadow_lift = 0.0f;
+            hp.enable_global_roi_exposure = true;
+            hp.sat_boost_scale = (a.sat_scale >= 0.0f) ? a.sat_scale : 0.25f;
+        }
+
+        std::vector<uint8_t> rgba(static_cast<size_t>(img.width) * img.height * 4);
+        std::vector<uint8_t> gm(static_cast<size_t>(img.width / 2) * (img.height / 2));
+        int ow = 0, oh = 0;
+        sm8650::HdrGainMapMeta gmm;
+        auto t0 = Clock::now();
+        if (!sm8650::develop_stage3_hncs_hdr(img.bayer.data(), hp, rgba.data(), ow, oh,
+                                             (a.hdr_headroom > 0.01f) ? gm.data() : nullptr, gmm)) {
+            std::fprintf(stderr, "ERR develop_stage3_hncs_hdr failed\n");
+            return 1;
+        }
+        double s3_ms = ms_since(t0);
+
+        // Compute sRGB luminance percentiles (P2, P50, P99) & mean R/G/B for objective A/B report
+        const size_t n_px = static_cast<size_t>(ow) * oh;
+        std::vector<uint8_t> lum_sub;
+        lum_sub.reserve(n_px / 16 + 1);
+        double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0;
+        size_t clipped = 0;
+        for (size_t i = 0; i < n_px; ++i) {
+            uint8_t r = rgba[i * 4 + 0];
+            uint8_t g = rgba[i * 4 + 1];
+            uint8_t b = rgba[i * 4 + 2];
+            sum_r += r; sum_g += g; sum_b += b;
+            if (r >= 254 && g >= 254 && b >= 254) clipped++;
+            if ((i & 15) == 0) {
+                uint8_t y = static_cast<uint8_t>(std::min(255.0, 0.229 * r + 0.692 * g + 0.079 * b));
+                lum_sub.push_back(y);
+            }
+        }
+        std::sort(lum_sub.begin(), lum_sub.end());
+        uint8_t p2 = lum_sub[static_cast<size_t>(lum_sub.size() * 0.02)];
+        uint8_t p50 = lum_sub[static_cast<size_t>(lum_sub.size() * 0.50)];
+        uint8_t p99 = lum_sub[static_cast<size_t>(lum_sub.size() * 0.99)];
+
+        std::printf("[DEVELOP_AB] policy=%d wb_mode=%d roi=%d bv=%.2f iso=%.0f l_roi=%.4f dEV=%+.3f "
+                    "cct=%.0f->%.0fK duv=%+.4f s3_ms=%.1f mean_rgb=(%.1f,%.1f,%.1f) "
+                    "p2=%u p50=%u p99=%u clip=%.2f%% hdr_rmax=%.2f\n",
+                    a.exp_policy, a.wb_mode, a.roi_type, a.scene_bv, hp.iso,
+                    gmm.metered_roi_luma, gmm.applied_global_ev,
+                    gmm.awb_cct_k, gmm.final_cct_k, gmm.awb_duv, s3_ms,
+                    sum_r / n_px, sum_g / n_px, sum_b / n_px,
+                    p2, p50, p99, 100.0 * static_cast<double>(clipped) / n_px, gmm.ratio_max);
+
+        if (!a.out_ppm.empty()) {
+            FILE* fp = std::fopen(a.out_ppm.c_str(), "wb");
+            if (!fp) {
+                std::fprintf(stderr, "ERR open out_ppm: %s\n", a.out_ppm.c_str());
+                return 1;
+            }
+            std::fprintf(fp, "P6\n%d %d\n255\n", ow, oh);
+            std::vector<uint8_t> rgb(n_px * 3);
+            for (size_t i = 0; i < n_px; ++i) {
+                rgb[i * 3 + 0] = rgba[i * 4 + 0];
+                rgb[i * 3 + 1] = rgba[i * 4 + 1];
+                rgb[i * 3 + 2] = rgba[i * 4 + 2];
+            }
+            std::fwrite(rgb.data(), 1, rgb.size(), fp);
+            std::fclose(fp);
+        }
+        return 0;
     }
 
     print_usage();

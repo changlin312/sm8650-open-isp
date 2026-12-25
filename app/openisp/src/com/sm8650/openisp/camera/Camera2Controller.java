@@ -16,6 +16,7 @@ import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.BlackLevelPattern;
 import android.hardware.camera2.params.ColorSpaceTransform;
 import android.hardware.camera2.params.DynamicRangeProfiles;
+import android.hardware.camera2.params.Face;
 import android.hardware.camera2.params.LensShadingMap;
 import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.OutputConfiguration;
@@ -107,6 +108,7 @@ public final class Camera2Controller {
     private boolean hwIsoPriority = false;
     private boolean hwShutterPriority = false;
     private boolean hasAutoFocus = true;
+    private int faceDetectMode = CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF;
 
     // Sensor static ranges/meta
     private int staticCfaId = 0; // OpenCL: 0=GBRG, 1=RGGB, 2=GRBG, 3=BGGR
@@ -141,9 +143,16 @@ public final class Camera2Controller {
     private boolean tapAfActive = false;
     private boolean waitingForAfLock = false;
     private int afFramesSinceTap = 0;
+    private volatile boolean hasActiveTapRoi = false;
+    private volatile float lastTapNormX = 0.5f;
+    private volatile float lastTapNormY = 0.5f;
+    private volatile long lastTapMs = 0L;
+    private volatile Face[] lastDetectedFaces = null;
+    private volatile long lastFacesMs = 0L;
     private final Runnable returnToCafRunnable = () -> {
         tapAfActive = false;
         waitingForAfLock = false;
+        hasActiveTapRoi = false;
         if (!isCapturingBurst && captureSession != null) {
             startPreviewRepeating();
         }
@@ -176,6 +185,11 @@ public final class Camera2Controller {
     private float burstPostRawBoost = 1.0f;
     private float burstEttrGain = 1.0f;
     private double burstMeteredProduct = 0.0;
+    private int burstWbMode = 0;
+    private int burstExposurePolicy = 0;
+    private int burstRoiType = 0;
+    private float[] burstRoiRect = new float[]{0.325f, 0.325f, 0.675f, 0.675f};
+    private float burstSceneBv = 6.0f;
     private boolean burstSaveDng = false;
     private boolean burstMfsr15x = true;
 
@@ -307,6 +321,8 @@ public final class Camera2Controller {
             camHandler.removeCallbacks(returnToCafRunnable);
             tapAfActive = false;
             waitingForAfLock = false;
+            hasActiveTapRoi = false;
+            lastDetectedFaces = null;
             activeMeteringAreas = null;
             lastPreviewResult = null;
             previewFrameCount = 0;
@@ -540,6 +556,19 @@ public final class Camera2Controller {
 
         Float minFd = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
         hasAutoFocus = (minFd != null && minFd > 0.0f);
+
+        faceDetectMode = CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF;
+        int[] fdModes = characteristics.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES);
+        if (fdModes != null) {
+            for (int m : fdModes) {
+                if (m == CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE) {
+                    faceDetectMode = m;
+                    break;
+                } else if (m == CameraMetadata.STATISTICS_FACE_DETECT_MODE_FULL) {
+                    faceDetectMode = m;
+                }
+            }
+        }
 
         Range<Integer> isoR = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
         if (isoR != null) {
@@ -846,6 +875,9 @@ public final class Camera2Controller {
             b.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
             b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
             b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
+            if (faceDetectMode != CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF) {
+                b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, faceDetectMode);
+            }
             applyExposureToBuilder(b, false, forceAePulse);
             captureSession.setRepeatingRequest(b.build(), previewCallback, camHandler);
         } catch (Exception e) {
@@ -866,6 +898,13 @@ public final class Camera2Controller {
             Integer afStateObj = result.get(CaptureResult.CONTROL_AF_STATE);
             Float resZoomObj = result.get(CaptureResult.CONTROL_ZOOM_RATIO);
             Rect cropObj = result.get(CaptureResult.SCALER_CROP_REGION);
+            Face[] faces = result.get(CaptureResult.STATISTICS_FACES);
+            if (faces != null && faces.length > 0) {
+                lastDetectedFaces = faces;
+                lastFacesMs = System.currentTimeMillis();
+            } else if (System.currentTimeMillis() - lastFacesMs > 800L) {
+                lastDetectedFaces = null;
+            }
 
             long expNs = expNsObj != null ? expNsObj : 10_000_000L;
             int iso = isoObj != null ? isoObj : 100;
@@ -987,6 +1026,10 @@ public final class Camera2Controller {
         activeMeteringAreas = new MeteringRectangle[]{
                 new MeteringRectangle(left, top, box, box, MeteringRectangle.METERING_WEIGHT_MAX)
         };
+        lastTapNormX = nx;
+        lastTapNormY = ny;
+        lastTapMs = System.currentTimeMillis();
+        hasActiveTapRoi = true;
         tapAfActive = hasAutoFocus;
         waitingForAfLock = hasAutoFocus;
         afFramesSinceTap = 0;
@@ -1020,6 +1063,9 @@ public final class Camera2Controller {
             b.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
             b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
             b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
+            if (faceDetectMode != CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF) {
+                b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, faceDetectMode);
+            }
             applyExposureToBuilder(b, false, needRemeterPulse);
             b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
             captureSession.capture(b.build(), previewCallback, camHandler);
@@ -1044,6 +1090,88 @@ public final class Camera2Controller {
             float hdrHeadroomStops,
             boolean saveDng,
             boolean mfsr15x) {
+        return triggerBurstCapture(frameCount, alphaShadow, alphaHighlight, hdrHeadroomStops,
+                saveDng, mfsr15x, 0, 0);
+    }
+
+    private int resolveSubjectRoi(TotalCaptureResult ref, float[] outRect4) {
+        outRect4[0] = 0.325f;
+        outRect4[1] = 0.325f;
+        outRect4[2] = 0.675f;
+        outRect4[3] = 0.675f;
+
+        final long now = System.currentTimeMillis();
+        // Priority 1: Detected face(s) in cropped sensor normalized coordinates
+        Face[] faces = lastDetectedFaces;
+        if (faces != null && faces.length > 0 && (now - lastFacesMs) < 1000L && characteristics != null) {
+            Rect active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            Rect crop = (ref != null && ref.get(CaptureResult.SCALER_CROP_REGION) != null)
+                    ? ref.get(CaptureResult.SCALER_CROP_REGION) : active;
+            if (crop != null && crop.width() > 0 && crop.height() > 0) {
+                float uL = 1.0f, uT = 1.0f, uR = 0.0f, uB = 0.0f;
+                float bestArea = 0.0f;
+                int validCount = 0;
+                float[] bestBox = new float[4];
+                for (Face f : faces) {
+                    if (f == null || f.getBounds() == null) continue;
+                    if (f.getScore() > 0 && f.getScore() < 30) continue;
+                    Rect b = f.getBounds();
+                    float l = clamp01((b.left - crop.left) / (float) crop.width());
+                    float t = clamp01((b.top - crop.top) / (float) crop.height());
+                    float r = clamp01((b.right - crop.left) / (float) crop.width());
+                    float bt = clamp01((b.bottom - crop.top) / (float) crop.height());
+                    float w = r - l;
+                    float h = bt - t;
+                    if (w < 0.025f || h < 0.025f) continue;
+                    float area = w * h;
+                    if (area > bestArea) {
+                        bestArea = area;
+                        bestBox[0] = l; bestBox[1] = t; bestBox[2] = r; bestBox[3] = bt;
+                    }
+                    uL = Math.min(uL, l);
+                    uT = Math.min(uT, t);
+                    uR = Math.max(uR, r);
+                    uB = Math.max(uB, bt);
+                    validCount++;
+                }
+                if (validCount == 1) {
+                    System.arraycopy(bestBox, 0, outRect4, 0, 4);
+                    return 2; // ROI_FACE
+                } else if (validCount > 1) {
+                    // Use union if compact (group portrait), else primary largest face
+                    if ((uR - uL) * (uB - uT) <= 0.50f) {
+                        outRect4[0] = uL; outRect4[1] = uT; outRect4[2] = uR; outRect4[3] = uB;
+                    } else {
+                        System.arraycopy(bestBox, 0, outRect4, 0, 4);
+                    }
+                    return 2; // ROI_FACE
+                }
+            }
+        }
+
+        // Priority 2: User tap-to-focus / meter window (~22% x 22%)
+        if (hasActiveTapRoi && (now - lastTapMs) < 6000L) {
+            float half = 0.11f;
+            outRect4[0] = clamp01(lastTapNormX - half);
+            outRect4[1] = clamp01(lastTapNormY - half);
+            outRect4[2] = clamp01(lastTapNormX + half);
+            outRect4[3] = clamp01(lastTapNormY + half);
+            return 1; // ROI_TAP
+        }
+
+        // Priority 3: Default center 35% Gaussian-weighted region
+        return 0; // ROI_CENTER
+    }
+
+    public boolean triggerBurstCapture(
+            int frameCount,
+            float alphaShadow,
+            float alphaHighlight,
+            float hdrHeadroomStops,
+            boolean saveDng,
+            boolean mfsr15x,
+            int wbMode,
+            int exposurePolicy) {
         if (isCapturingBurst || cameraDevice == null || captureSession == null || characteristics == null) {
             return false;
         }
@@ -1106,7 +1234,13 @@ public final class Camera2Controller {
         Float apertureObj = ref.get(CaptureResult.LENS_APERTURE);
         float aperture = (apertureObj != null && apertureObj > 0.5f) ? apertureObj : 1.7f;
         double expSec = Math.max(1e-6, expNs / 1e9);
+        // Pre-ETTR metered Brightness Value (BV == EV100): must be computed before Auto-ETTR underexposure!
         double ev100 = Math.log((aperture * aperture) / (expSec * (Math.max(50, iso) / 100.0))) / Math.log(2.0);
+        final float meteredBv = (float) ev100;
+        final int effectiveExpPolicy = (exposurePolicy == 0 && ((st.isoLocked && st.shutterLocked) || st.evLocked))
+                ? 2 : exposurePolicy;
+        final float[] resolvedRoiRect = new float[4];
+        final int resolvedRoiType = resolveSubjectRoi(ref, resolvedRoiRect);
         Integer aeStateObj = ref.get(CaptureResult.CONTROL_AE_STATE);
         boolean lowLightAe = (aeStateObj != null && aeStateObj == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED);
         float ettrEv = 0.0f;
@@ -1164,6 +1298,11 @@ public final class Camera2Controller {
             burstPostRawBoost = plannedEttrGain;
             burstEttrGain = plannedEttrGain;
             burstMeteredProduct = meteredProduct;
+            burstWbMode = wbMode;
+            burstExposurePolicy = effectiveExpPolicy;
+            burstRoiType = resolvedRoiType;
+            burstRoiRect = resolvedRoiRect;
+            burstSceneBv = meteredBv;
             burstSaveDng = saveDng;
             burstMfsr15x = mfsr15x;
 
@@ -1181,9 +1320,11 @@ public final class Camera2Controller {
 
         try {
             Log.i(TAG, String.format(Locale.US,
-                    "OPENISP_BURST_START frames=%d zoom=%.2fx iso=%d expNs=%d ev100=%.2f ettrEv=%.2f ettrGain=%.2fx dng=%s isoLock=%s shLock=%s evLock=%s",
-                    frameCount, zoom, iso, expNs, ev100, ettrEv, plannedEttrGain, saveDng,
-                    st.isoLocked, st.shutterLocked, st.evLocked));
+                    "OPENISP_BURST_START frames=%d zoom=%.2fx iso=%d expNs=%d ev100=%.2f ettrEv=%.2f ettrGain=%.2fx wb=%d expPol=%d roi=%d[%.2f,%.2f,%.2f,%.2f] dng=%s isoLock=%s shLock=%s evLock=%s",
+                    frameCount, zoom, iso, expNs, ev100, ettrEv, plannedEttrGain,
+                    wbMode, effectiveExpPolicy, resolvedRoiType,
+                    resolvedRoiRect[0], resolvedRoiRect[1], resolvedRoiRect[2], resolvedRoiRect[3],
+                    saveDng, st.isoLocked, st.shutterLocked, st.evLocked));
             listener.onStatus(String.format(Locale.US, "Capturing %df @ %.1fx ISO%d %s...",
                     frameCount, zoom, iso, ExposureControlState.formatShutter(expNs)));
 
@@ -1492,6 +1633,11 @@ public final class Camera2Controller {
                         burstAlphaHighlight,
                         burstHdrHeadroomStops,
                         burstPostRawBoost,
+                        burstWbMode,
+                        burstExposurePolicy,
+                        burstRoiType,
+                        burstRoiRect != null ? burstRoiRect.clone() : new float[]{0.325f, 0.325f, 0.675f, 0.675f},
+                        burstSceneBv,
                         burstSaveDng && burstDngTemplate != null,
                         burstMfsr15x,
                         burstDngTemplate,
