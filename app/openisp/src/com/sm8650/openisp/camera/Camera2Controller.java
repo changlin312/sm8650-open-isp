@@ -1098,22 +1098,30 @@ public final class Camera2Controller {
         Float focusDist = ref.get(CaptureResult.LENS_FOCUS_DISTANCE);
         float zoom = clampZoom(currentZoom);
 
-        // Google HDR+ Auto-ETTR (Uniform Underexposure-to-Protect-Highlights):
-        // In Auto Exposure + HDR mode, uniformly underexpose all burst frames by up to -1.25 EV
-        // in bright/moderate light (ISO <= 800, tapering to 0 EV at ISO >= 1600) so highlights
-        // stay physically unclipped with zero cross-exposure ghosting or flicker seams.
-        // Stage 3 linearly restores exposure via burstEttrGain + halo-free local shadow lift.
+        // Google HDR+ Auto-ETTR (Uniform Underexposure-to-Protect-Highlights, P1 adaptive):
+        // - Low ISO + high scene EV_100 (strong backlit / highlight clipping risk): relax up to -1.50 EV.
+        // - Moderate daylight (ISO <= 250): -1.25 EV; indoor/dusk (250..800): -1.25 -> -0.30 EV.
+        // - High-ISO night (800..1200): timely recovery -0.30 -> 0.00 EV; ISO >= 1200: 0.00 EV.
         final double meteredProduct = (double) iso * (double) expNs;
+        Float apertureObj = ref.get(CaptureResult.LENS_APERTURE);
+        float aperture = (apertureObj != null && apertureObj > 0.5f) ? apertureObj : 1.7f;
+        double expSec = Math.max(1e-6, expNs / 1e9);
+        double ev100 = Math.log((aperture * aperture) / (expSec * (Math.max(50, iso) / 100.0))) / Math.log(2.0);
+        Integer aeStateObj = ref.get(CaptureResult.CONTROL_AE_STATE);
+        boolean lowLightAe = (aeStateObj != null && aeStateObj == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED);
         float ettrEv = 0.0f;
         if (!st.isoLocked && !st.shutterLocked && !st.evLocked && hdrHeadroomStops > 0.01f) {
-            if (iso <= 200) {
+            if (!lowLightAe && iso <= 160 && ev100 >= 10.5) {
+                float hiT = (float) Math.max(0.0, Math.min(1.0, (ev100 - 10.5) / 1.5));
+                ettrEv = -1.25f - 0.25f * hiT;  // -1.25 -> -1.50 EV under bright/backlit risk
+            } else if (iso <= 250) {
                 ettrEv = -1.25f;
             } else if (iso <= 800) {
-                float t = (iso - 200.0f) / 600.0f;
-                ettrEv = -1.25f + 0.75f * t;  // -1.25 -> -0.50 EV
-            } else if (iso < 1600) {
-                float t = (iso - 800.0f) / 800.0f;
-                ettrEv = -0.50f * (1.0f - t); // -0.50 -> 0.00 EV
+                float t = (iso - 250.0f) / 550.0f;
+                ettrEv = -1.25f + 0.95f * t;    // -1.25 -> -0.30 EV
+            } else if (iso < 1200 && !lowLightAe) {
+                float t = (iso - 800.0f) / 400.0f;
+                ettrEv = -0.30f * (1.0f - t);   // -0.30 -> 0.00 EV timely night recovery
             }
         }
         float plannedEttrGain = 1.0f;
@@ -1125,7 +1133,7 @@ public final class Camera2Controller {
             expNs = newExp;
             iso = newIso;
             double actualProd = Math.max(1.0, (double) iso * (double) expNs);
-            plannedEttrGain = (float) Math.max(1.0, Math.min(3.0, meteredProduct / actualProd));
+            plannedEttrGain = (float) Math.max(1.0, Math.min(3.5, meteredProduct / actualProd));
         }
 
         isCapturingBurst = true;
@@ -1173,8 +1181,8 @@ public final class Camera2Controller {
 
         try {
             Log.i(TAG, String.format(Locale.US,
-                    "OPENISP_BURST_START frames=%d zoom=%.2fx iso=%d expNs=%d ettrEv=%.2f ettrGain=%.2fx dng=%s isoLock=%s shLock=%s evLock=%s",
-                    frameCount, zoom, iso, expNs, ettrEv, plannedEttrGain, saveDng,
+                    "OPENISP_BURST_START frames=%d zoom=%.2fx iso=%d expNs=%d ev100=%.2f ettrEv=%.2f ettrGain=%.2fx dng=%s isoLock=%s shLock=%s evLock=%s",
+                    frameCount, zoom, iso, expNs, ev100, ettrEv, plannedEttrGain, saveDng,
                     st.isoLocked, st.shutterLocked, st.evLocked));
             listener.onStatus(String.format(Locale.US, "Capturing %df @ %.1fx ISO%d %s...",
                     frameCount, zoom, iso, ExposureControlState.formatShutter(expNs)));
@@ -1365,7 +1373,7 @@ public final class Camera2Controller {
                         Integer aIso = res.get(CaptureResult.SENSOR_SENSITIVITY);
                         Long aExp = res.get(CaptureResult.SENSOR_EXPOSURE_TIME);
                         if (aIso != null && aIso > 0 && aExp != null && aExp > 0) {
-                            actualEttr = (float) Math.max(1.0, Math.min(3.0,
+                            actualEttr = (float) Math.max(1.0, Math.min(3.5,
                                     burstMeteredProduct / ((double) aIso * (double) aExp)));
                             lockedIso = aIso;
                             lockedExpNs = aExp;

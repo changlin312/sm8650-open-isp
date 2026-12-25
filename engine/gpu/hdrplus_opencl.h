@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../core/bayer_tiler.h"
 #include "../core/dng_io.h"
 #include "opencl_dyn.h"
 
@@ -16,6 +17,7 @@ struct HdrPlusConfig {
     float wiener_c = 8.0f;
     int max_shift = 64;
     bool enable_subpixel_mfsr = true;  // Q4: parabolic sub-pixel align + Fourier phase-shift fusion
+    bool enable_dpc = true;            // P1: pre-alignment same-color 8-neighbor hot/dead pixel removal
     bool enable_mfsr_1_5x = false;     // 1.5x (27MP, 6000x4500) SNR-gated MFSR detail output
     float mfsr_asn[3] = {0.5f, 1.0f, 0.6f};
 };
@@ -68,7 +70,8 @@ public:
                       std::vector<float>& merged_bayer,
                       float& out_n_eff,
                       MergeTimings& timings,
-                      std::string* err = nullptr);
+                      std::string* err = nullptr,
+                      SpatialNeffMap* out_neff_map = nullptr);
 
     // Run HDR+ merge on Adreno 750 OpenCL GPU directly from uint16 RAW_SENSOR memory pointers.
     // Halves host->GPU bandwidth (24 MB vs 48 MB/frame) and eliminates CPU float conversion.
@@ -79,7 +82,8 @@ public:
                           float& out_n_eff,
                           MergeTimings& timings,
                           std::string* err = nullptr,
-                          Mfsr15xDetailOutput* out_mfsr = nullptr);
+                          Mfsr15xDetailOutput* out_mfsr = nullptr,
+                          SpatialNeffMap* out_neff_map = nullptr);
 
     // Exact CPU reference implementation (used for host unit tests & fallback).
     static bool merge_cpu(const std::vector<RawImage>& frames,
@@ -87,7 +91,8 @@ public:
                           std::vector<float>& merged_bayer,
                           float& out_n_eff,
                           MergeTimings& timings,
-                          std::string* err = nullptr);
+                          std::string* err = nullptr,
+                          SpatialNeffMap* out_neff_map = nullptr);
 
     static bool merge_cpu_u16(const RawU16FrameDesc* frames,
                               int n_frames,
@@ -95,7 +100,8 @@ public:
                               std::vector<float>& merged_bayer,
                               float& out_n_eff,
                               MergeTimings& timings,
-                              std::string* err = nullptr);
+                              std::string* err = nullptr,
+                              SpatialNeffMap* out_neff_map = nullptr);
 
     // Public helper for unit testing 32x32 2D radix-2 FFT round-trip error.
     static void cpu_fft2d_32x32(float* re, float* im, bool inverse);

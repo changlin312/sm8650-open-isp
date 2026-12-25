@@ -423,14 +423,14 @@ inline void set_bg_thread_priority() {
 #endif
 }
 
-// HNCS-inspired C1 continuous photographic S-curve:
+// HNCS-inspired C1 continuous photographic S-curve (P2 soft-shoulder tuned):
 //   - Grounded power-law toe/midtone contrast around x_ref=0.22 (gamma_s=1.20)
-//   - Exact C1-matched rational shoulder above knee k=0.50 (soft highlight roll-off)
+//   - Exact C1-matched rational shoulder above knee k=0.46 (gentler bright cloud roll-off)
 inline float hncs_sdr_curve_exact(float x) {
     constexpr float x_ref = 0.22f;
     constexpr float gamma_s = 1.20f;
-    constexpr float k = 0.50f;
-    constexpr float head = 1.0f - k; // 0.50
+    constexpr float k = 0.46f;
+    constexpr float head = 1.0f - k; // 0.54
     if (x <= 0.0f) return 0.0f;
     const float x_s = x_ref * std::pow(x / x_ref, gamma_s);
     if (x_s <= k) return x_s;
@@ -469,15 +469,15 @@ float compute_min_lsc_gain(const HdrDevelopParams& p) {
     return std::max(0.25f, mn);
 }
 
-// HDR highlight extension curve (zero fake midtone/shadow lift):
-// Smooth C1 physical-linear highlight release above k_hdr=0.62 with soft-knee rolloff
-// u / sqrt(1 + u^2) so Auto-ETTR preserved highlights shine naturally on HDR OLED displays.
+// HDR highlight extension curve (zero fake midtone/shadow lift; keeps 2.3 EV total headroom):
+// Smooth C1 physical-linear highlight release above k_hdr=0.58 with gentler soft-knee rolloff
+// u / sqrt(1 + u^2) so Auto-ETTR preserved highlights transition organically on HDR OLED displays.
 inline float hncs_hdr_curve(float x, float y_sdr, float max_hdr) {
-    constexpr float k_hdr = 0.62f;
+    constexpr float k_hdr = 0.58f;
     if (x <= k_hdr || max_hdr <= 1.01f) return y_sdr;
     const float y0 = hncs_sdr_curve(k_hdr);
     const float span = std::max(0.05f, max_hdr - y0);
-    const float u = 1.35f * (x - k_hdr) / span;
+    const float u = 1.22f * (x - k_hdr) / span;
     return y0 + span * (u / std::sqrt(1.0f + u * u));
 }
 
@@ -764,8 +764,13 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     const float dr_stops = std::log2(x_p98 / x_p10);
     const float dr_gate = smoothstep(3.0f, 5.2f, dr_stops);
     const float ettr_gate = smoothstep(1.30f, 2.20f, exp_scale);
+    // P2: High-ISO night contrast protection — gently converge local shadow lift to prevent milky blacks
+    const float night_iso_damp = (p.iso > 800.0f)
+        ? lerpf(1.0f, 0.45f, smoothstep(800.0f, 3200.0f, p.iso))
+        : 1.0f;
     const float shadow_lift_strength = clamp01(p.local_shadow_lift) *
-                                       std::max(dr_gate, 0.65f * ettr_gate);
+                                       std::max(dr_gate, 0.65f * ettr_gate) *
+                                       night_iso_damp;
     // Max shadow gain ~ +0.54 EV (1.45x) in deep shadows, 1.0x in midtones/highlights
     const float shadow_lift_max_gain = 1.0f + 0.45f * shadow_lift_strength;
 
@@ -949,7 +954,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
             b = lerpf(b, y_sdr, desat);
         }
 
-        if (hdr_on && xv > 0.62f) {
+        if (hdr_on && xv > 0.58f) {
             const float y_hdr = hncs_hdr_curve(xv, y_sdr, max_hdr);
             const float ratio = (y_hdr + kEpsHdr) / (y_sdr + kEpsSdr);
             out_gnorm = (ratio > 1.0f) ? clamp01(std::log2(ratio) * inv_log2_rmax) : 0.0f;

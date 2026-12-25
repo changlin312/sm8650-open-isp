@@ -6,6 +6,7 @@
 #include "../develop/rcd_demosaic.h"
 #include "../gpu/hdrplus_opencl.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1295,6 +1296,314 @@ int main(int argc, char** argv) {
         if (seam_diff > 2 || var_tex <= var_flat * 4.0) {
             std::fprintf(stderr, "[FAIL] TEST 17 1.5x MFSR strip seam or texture check failed\n");
             return 53;
+        }
+    }
+
+    // 18. Test P0: Spatial N_eff(x, y) Map + ELD SNR_eff(x, y) -> alpha(x, y) Adaptive Blend
+    {
+        // 18a. build_smoothed_neff_map range & smoothing check on a step discontinuity
+        const int ny_t = 12, nx_t = 16, max_f = 8;
+        std::vector<float> ch_neff(static_cast<size_t>(ny_t) * nx_t * 4, 0.0f);
+        for (int r = 0; r < ny_t; ++r) {
+            for (int c = 0; c < nx_t; ++c) {
+                float az = (c < nx_t / 2) ? 6.0f : 0.2f;  // left static (N_eff=7), right moving (N_eff=1.2)
+                for (int ch = 0; ch < 4; ++ch) {
+                    ch_neff[(static_cast<size_t>(r) * nx_t + c) * 4 + ch] = az;
+                }
+            }
+        }
+        sm8650::SpatialNeffMap smap;
+        sm8650::build_smoothed_neff_map(ch_neff.data(), ny_t, nx_t, 32, 16, max_f, smap);
+        if (!smap.valid() || smap.ny != ny_t || smap.nx != nx_t) {
+            std::fprintf(stderr, "[FAIL] TEST 18a SpatialNeffMap invalid\n");
+            return 54;
+        }
+        float min_ne = 1e9f, max_ne = -1e9f, max_step = 0.0f;
+        for (int r = 0; r < ny_t; ++r) {
+            for (int c = 0; c < nx_t; ++c) {
+                float v = smap.grid[static_cast<size_t>(r) * nx_t + c];
+                if (v < min_ne) min_ne = v;
+                if (v > max_ne) max_ne = v;
+                if (c + 1 < nx_t) {
+                    max_step = std::max(max_step, std::fabs(v - smap.grid[static_cast<size_t>(r) * nx_t + c + 1]));
+                }
+            }
+        }
+        // Raw step was 5.8; 5-tap Gaussian [1,4,6,4,1]/16 reduces max adjacent step to 5.8 * 6/16 = 2.175
+        if (min_ne < 1.0f - 1e-5f || max_ne > static_cast<float>(max_f) + 1e-5f || max_step >= 2.5f) {
+            std::fprintf(stderr, "[FAIL] TEST 18a range/smoothness check failed: min=%.3f max=%.3f max_step=%.3f\n",
+                         min_ne, max_ne, max_step);
+            return 55;
+        }
+
+        // 18b. Stage-1 merge_cpu spatial N_eff map on static-left / moving-right 4-frame burst
+        const int W = 256, H = 256;
+        std::vector<sm8650::RawImage> m_burst(4);
+        for (int f = 0; f < 4; ++f) {
+            m_burst[f].width = W;
+            m_burst[f].height = H;
+            m_burst[f].meta.cfa = "GBRG";
+            m_burst[f].meta.noise_profile[0] = 2e-4f; m_burst[f].meta.noise_profile[1] = 1e-6f;
+            m_burst[f].meta.noise_profile[2] = 2e-4f; m_burst[f].meta.noise_profile[3] = 1e-6f;
+            m_burst[f].meta.noise_profile[4] = 2e-4f; m_burst[f].meta.noise_profile[5] = 1e-6f;
+            m_burst[f].bayer.resize(static_cast<size_t>(W) * H);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    float v = 0.20f + 0.05f * std::sin(x * 0.15f) * std::cos(y * 0.15f);
+                    if (x >= W / 2) {
+                        if (f == 0) {
+                            v = 0.55f + 0.08f * std::sin(x * 0.22f) * std::cos(y * 0.19f);
+                        } else {
+                            // Broadband non-rigid motion / occlusion in right half (rejects across FFT spectrum)
+                            uint32_t h = static_cast<uint32_t>((y + f * 37) * 73856093u ^ (x + f * 53) * 19349663u ^ (f * 83492791u));
+                            v = 0.05f + 0.70f * static_cast<float>(h & 0xFFu) / 255.0f;
+                        }
+                    }
+                    m_burst[f].bayer[static_cast<size_t>(y) * W + x] = std::min(1.0f, std::max(0.0f, v));
+                }
+            }
+        }
+        std::vector<float> m_out;
+        float m_neff = 0.0f;
+        sm8650::MergeTimings m_mt;
+        sm8650::SpatialNeffMap m_neff_map;
+        sm8650::HdrPlusConfig m_hcfg;
+        if (!sm8650::HdrPlusMerger::merge_cpu(m_burst, m_hcfg, m_out, m_neff, m_mt, &err, &m_neff_map)) {
+            std::fprintf(stderr, "[FAIL] TEST 18b merge_cpu failed: %s\n", err.c_str());
+            return 56;
+        }
+        const float ne_left = sm8650::sample_spatial_neff(m_neff_map, H / 4, W / 8);
+        const float ne_right = sm8650::sample_spatial_neff(m_neff_map, H / 4, (W * 3) / 8);
+        if (!m_neff_map.valid() || ne_left < 1.0f || ne_left > 4.0f || ne_right < 1.0f || ne_right > 4.0f ||
+            ne_left <= ne_right + 0.5f) {
+            std::fprintf(stderr, "[FAIL] TEST 18b spatial N_eff separation failed: left=%.3f right=%.3f\n",
+                         ne_left, ne_right);
+            return 57;
+        }
+
+        // 18c. SNR_eff -> alpha strict monotonicity & 4-regime reference bands (HP3 1.0x @ ISO 1600)
+        const sm8650::SnrBlendConfig scfg = sm8650::make_snr_blend_config(prof, 1600.0, nullptr, 6.5f, 0.0f);
+        float prev_a_luma = 2.0f;
+        for (int i = 0; i <= 50; ++i) {
+            float luma = 0.002f * std::pow(200.0f, i / 50.0f);
+            float a = sm8650::compute_snr_adaptive_alpha(luma, 4.0f, scfg);
+            if (a > prev_a_luma + 1e-6f || a < scfg.alpha_min - 1e-6f || a > scfg.alpha_max + 1e-6f) {
+                std::fprintf(stderr, "[FAIL] TEST 18c luma monotonicity failed at luma=%.5f a=%.5f prev=%.5f\n",
+                             luma, a, prev_a_luma);
+                return 58;
+            }
+            prev_a_luma = a;
+        }
+        float prev_a_ne = 2.0f;
+        for (int i = 0; i <= 28; ++i) {
+            float ne = 1.0f + 0.25f * i;
+            float a = sm8650::compute_snr_adaptive_alpha(0.03f, ne, scfg);
+            if (a > prev_a_ne + 1e-6f) {
+                std::fprintf(stderr, "[FAIL] TEST 18c N_eff monotonicity failed at ne=%.2f a=%.5f prev=%.5f\n",
+                             ne, a, prev_a_ne);
+                return 59;
+            }
+            prev_a_ne = a;
+        }
+        const float a_bright_static = sm8650::compute_snr_adaptive_alpha(0.35f, 6.5f, scfg);
+        const float a_bright_moving = sm8650::compute_snr_adaptive_alpha(0.35f, 1.2f, scfg);
+        const float a_dark_static   = sm8650::compute_snr_adaptive_alpha(0.02f, 6.5f, scfg);
+        const float a_dark_moving   = sm8650::compute_snr_adaptive_alpha(0.008f, 1.2f, scfg);
+        const sm8650::SnrBlendConfig scfg_lift = sm8650::make_snr_blend_config(prof, 1600.0, nullptr, 6.5f, 0.8f);
+        const float a_dark_lifted = sm8650::compute_snr_adaptive_alpha(0.02f, 6.5f, scfg_lift);
+        if (!(a_bright_static >= 0.10f && a_bright_static <= 0.25f) ||
+            !(a_bright_moving >= 0.25f && a_bright_moving <= 0.45f) ||
+            !(a_dark_static   >= 0.45f && a_dark_static   <= 0.70f) ||
+            !(a_dark_moving   >= 0.85f && a_dark_moving   <= 1.00f) ||
+            !(a_dark_lifted > a_dark_static + 0.02f)) {
+            std::fprintf(stderr, "[FAIL] TEST 18c 4-regime alpha bands failed: bs=%.3f bm=%.3f ds=%.3f dm=%.3f ds_lift=%.3f\n",
+                         a_bright_static, a_bright_moving, a_dark_static, a_dark_moving, a_dark_lifted);
+            return 60;
+        }
+
+        // 18d. Multi-thread finalize_and_blend_bayer vs single-thread residual_blend_bayer exact parity
+        const sm8650::TileGrid g18 = sm8650::build_bayer_tile_grid(H, W, 128, 0);
+        std::vector<float> acc18(static_cast<size_t>(g18.padded_h) * g18.padded_w, 0.0f);
+        std::vector<float> wsum18(static_cast<size_t>(g18.padded_h) * g18.padded_w, 1.0f);
+        std::vector<float> den18(static_cast<size_t>(H) * W, 0.15f);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                float d = 0.15f + 0.02f * std::cos(x * 0.1f);
+                den18[static_cast<size_t>(y) * W + x] = d;
+                acc18[static_cast<size_t>(y) * g18.padded_w + x] = d;
+            }
+        }
+        sm8650::SnrBlendConfig scfg_map = sm8650::make_snr_blend_config(prof, 1600.0, &m_neff_map, m_neff, 0.0f);
+        std::vector<float> out_mt(static_cast<size_t>(H) * W, 0.0f);
+        std::vector<float> out_st(static_cast<size_t>(H) * W, 0.0f);
+        sm8650::finalize_and_blend_bayer(g18, acc18, wsum18, m_out.data(),
+                                         0.85f, 0.15f, 0.04f, 0.35f, out_mt.data(), nullptr, &scfg_map);
+        sm8650::residual_blend_bayer(m_out.data(), den18.data(), H, W,
+                                     0.85f, 0.15f, 0.04f, 0.35f, out_st.data(), nullptr, &scfg_map);
+        float max_mt_diff = 0.0f;
+        for (size_t i = 0; i < out_mt.size(); ++i) {
+            max_mt_diff = std::max(max_mt_diff, std::fabs(out_mt[i] - out_st[i]));
+        }
+        if (max_mt_diff > 1e-6f) {
+            std::fprintf(stderr, "[FAIL] TEST 18d MT vs ST SNR blend parity mismatch: max_diff=%.3e\n", max_mt_diff);
+            return 61;
+        }
+
+        // 18e. 12MP (4000x3000) incremental timing check (< 50 ms budget)
+        const int W12 = 4000, H12 = 3000;
+        const sm8650::TileGrid g12 = sm8650::build_bayer_tile_grid(H12, W12, 512, 32);
+        std::vector<float> mrg12(static_cast<size_t>(H12) * W12, 0.12f);
+        std::vector<float> acc12(static_cast<size_t>(g12.padded_h) * g12.padded_w, 0.11f);
+        std::vector<float> wsum12(static_cast<size_t>(g12.padded_h) * g12.padded_w, 1.0f);
+        std::vector<float> out12(static_cast<size_t>(H12) * W12, 0.0f);
+        std::vector<float> ch12(static_cast<size_t>(93) * 124 * 4, 5.5f);
+        sm8650::SpatialNeffMap map12;
+        auto t_sm0 = std::chrono::steady_clock::now();
+        sm8650::build_smoothed_neff_map(ch12.data(), 93, 124, 32, 16, 8, map12);
+        double smooth_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sm0).count();
+        sm8650::SnrBlendConfig scfg12 = sm8650::make_snr_blend_config(prof, 1600.0, &map12, 6.5f, 0.0f);
+
+        auto t_leg0 = std::chrono::steady_clock::now();
+        sm8650::finalize_and_blend_bayer(g12, acc12, wsum12, mrg12.data(),
+                                         0.85f, 0.15f, 0.04f, 0.35f, out12.data(), nullptr, nullptr);
+        double legacy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_leg0).count();
+
+        auto t_snr0 = std::chrono::steady_clock::now();
+        sm8650::finalize_and_blend_bayer(g12, acc12, wsum12, mrg12.data(),
+                                         0.85f, 0.15f, 0.04f, 0.35f, out12.data(), nullptr, &scfg12);
+        double snr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_snr0).count();
+        double delta_ms = (snr_ms - legacy_ms) + smooth_ms;
+
+        std::printf("[TEST 18] P0 Spatial N_eff + ELD SNR blend: step=%.3f left/right=%.2f/%.2f | "
+                    "alpha(bs/bm/ds/dm/lift)=%.3f/%.3f/%.3f/%.3f/%.3f | mt_diff=%.2e | "
+                    "12MP smooth=%.2fms legacy=%.1fms snr=%.1fms delta=%.1fms\n",
+                    max_step, ne_left, ne_right,
+                    a_bright_static, a_bright_moving, a_dark_static, a_dark_moving, a_dark_lifted,
+                    max_mt_diff, smooth_ms, legacy_ms, snr_ms, delta_ms);
+        if (delta_ms >= 50.0) {
+            std::fprintf(stderr, "[FAIL] TEST 18e 12MP incremental overhead %.1f ms >= 50 ms budget\n", delta_ms);
+            return 62;
+        }
+    }
+
+    // 19. Test P1: Pre-alignment Same-Color 8-Neighbor DPC (Hot/Dead Pixel Removal + Texture Safety)
+    {
+        const int W = 128, H = 128;
+        // 19a. Isolated hot & dead pixels inside smooth background
+        std::vector<sm8650::RawImage> dpc_burst(2);
+        for (int f = 0; f < 2; ++f) {
+            dpc_burst[f].width = W;
+            dpc_burst[f].height = H;
+            dpc_burst[f].meta.cfa = "GBRG";
+            dpc_burst[f].bayer.assign(static_cast<size_t>(W) * H, 0.30f);
+            // Inject isolated hot pixel at (32, 32) and isolated dead pixel at (64, 64)
+            dpc_burst[f].bayer[static_cast<size_t>(32) * W + 32] = 0.98f;
+            dpc_burst[f].bayer[static_cast<size_t>(64) * W + 64] = 0.00f;
+        }
+        sm8650::HdrPlusConfig cfg_no_dpc; cfg_no_dpc.enable_dpc = false;
+        sm8650::HdrPlusConfig cfg_dpc;    cfg_dpc.enable_dpc = true;
+        std::vector<float> out_nodpc, out_dpc;
+        float ne0 = 0.0f, ne1 = 0.0f;
+        sm8650::MergeTimings mt0, mt1;
+        if (!sm8650::HdrPlusMerger::merge_cpu(dpc_burst, cfg_no_dpc, out_nodpc, ne0, mt0, &err) ||
+            !sm8650::HdrPlusMerger::merge_cpu(dpc_burst, cfg_dpc, out_dpc, ne1, mt1, &err)) {
+            std::fprintf(stderr, "[FAIL] TEST 19a merge_cpu failed: %s\n", err.c_str());
+            return 63;
+        }
+        const float hot_err = std::fabs(out_dpc[static_cast<size_t>(32) * W + 32] - 0.30f);
+        const float dead_err = std::fabs(out_dpc[static_cast<size_t>(64) * W + 64] - 0.30f);
+        if (hot_err > 0.005f || dead_err > 0.005f ||
+            out_nodpc[static_cast<size_t>(32) * W + 32] < 0.90f) {
+            std::fprintf(stderr, "[FAIL] TEST 19a DPC failed to remove isolated hot/dead pixels: hot_err=%.4f dead_err=%.4f\n",
+                         hot_err, dead_err);
+            return 64;
+        }
+
+        // 19b. High-frequency texture safety: sharp vertical edge + 45-deg edge + 2D Nyquist checkerboard
+        std::vector<sm8650::RawImage> tex_burst(2);
+        for (int f = 0; f < 2; ++f) {
+            tex_burst[f].width = W;
+            tex_burst[f].height = H;
+            tex_burst[f].meta.cfa = "GBRG";
+            tex_burst[f].bayer.resize(static_cast<size_t>(W) * H);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    float v = 0.20f;
+                    if (y < H / 2 && x < W / 2) {
+                        // Sharp 2px vertical line
+                        v = ((x / 2) == 16) ? 0.85f : 0.15f;
+                    } else if (y < H / 2 && x >= W / 2) {
+                        // Sharp 45-deg diagonal edge
+                        v = (((x - W / 2) / 2) >= (y / 2)) ? 0.80f : 0.15f;
+                    } else {
+                        // 2D same-color Nyquist checkerboard
+                        v = ((((x / 2) + (y / 2)) & 1) == 0) ? 0.75f : 0.15f;
+                    }
+                    tex_burst[f].bayer[static_cast<size_t>(y) * W + x] = v;
+                }
+            }
+        }
+        std::vector<float> tex_nodpc, tex_dpc;
+        sm8650::HdrPlusMerger::merge_cpu(tex_burst, cfg_no_dpc, tex_nodpc, ne0, mt0, &err);
+        sm8650::HdrPlusMerger::merge_cpu(tex_burst, cfg_dpc, tex_dpc, ne1, mt1, &err);
+        float max_tex_diff = 0.0f;
+        for (int y = 8; y < H - 8; ++y) {
+            for (int x = 8; x < W - 8; ++x) {
+                max_tex_diff = std::max(max_tex_diff, std::fabs(tex_dpc[static_cast<size_t>(y) * W + x] -
+                                                                tex_nodpc[static_cast<size_t>(y) * W + x]));
+            }
+        }
+        std::printf("[TEST 19] P1 8-nb DPC: hot_err=%.2e dead_err=%.2e | HF texture max_diff=%.2e\n",
+                    hot_err, dead_err, max_tex_diff);
+        if (max_tex_diff > 1e-5f) {
+            std::fprintf(stderr, "[FAIL] TEST 19b DPC altered high-frequency texture! max_diff=%.3e\n", max_tex_diff);
+            return 65;
+        }
+    }
+
+    // 20. Test P2: Stage-3 2.3 EV Soft-Shoulder & High-ISO Night Contrast Protection
+    {
+        const int W = 128, H = 96;
+        const float asn[3] = {0.5f, 1.0f, 0.6f};
+        std::vector<float> scene(static_cast<size_t>(W) * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                // Top-left: deep shadow (0.025), top-right: midtone (0.18), bottom: bright highlight (1.8)
+                float lvl = (y < H / 2) ? ((x < W / 2) ? 0.025f : 0.18f) : 1.80f;
+                int p = ((y & 1) << 1) | (x & 1);
+                scene[static_cast<size_t>(y) * W + x] = (p == 2) ? (lvl * asn[0]) : ((p == 1) ? (lvl * asn[2]) : (lvl * asn[1]));
+            }
+        }
+        sm8650::HdrDevelopParams hp;
+        hp.width = W;
+        hp.height = H;
+        hp.cfa_id = 0;
+        hp.as_shot_neutral[0] = asn[0]; hp.as_shot_neutral[1] = asn[1]; hp.as_shot_neutral[2] = asn[2];
+        hp.hdr_headroom_stops = 2.3f;
+        hp.exposure_scale = 1.18f;
+        hp.local_shadow_lift = 1.0f;
+        std::memset(hp.color_matrix1, 0, sizeof(hp.color_matrix1));
+        std::memset(hp.color_matrix2, 0, sizeof(hp.color_matrix2));
+        std::memset(hp.color_correction_transform, 0, sizeof(hp.color_correction_transform));
+
+        std::vector<uint8_t> rgba_day(static_cast<size_t>(W) * H * 4), gm_day(static_cast<size_t>(W / 2) * (H / 2));
+        std::vector<uint8_t> rgba_night(static_cast<size_t>(W) * H * 4), gm_night(static_cast<size_t>(W / 2) * (H / 2));
+        int ow = 0, oh = 0;
+        sm8650::HdrGainMapMeta m_day, m_night;
+        hp.iso = 100.0f;
+        sm8650::develop_stage3_hncs_hdr(scene.data(), hp, rgba_day.data(), ow, oh, gm_day.data(), m_day);
+        hp.iso = 3200.0f;
+        sm8650::develop_stage3_hncs_hdr(scene.data(), hp, rgba_night.data(), ow, oh, gm_night.data(), m_night);
+
+        int sh_day = rgba_day[(24 * ow + 32) * 4 + 1];
+        int sh_night = rgba_night[(24 * ow + 32) * 4 + 1];
+        int mid_day = rgba_day[(24 * ow + 96) * 4 + 1];
+        int mid_night = rgba_night[(24 * ow + 96) * 4 + 1];
+        std::printf("[TEST 20] P2 Stage-3 night contrast: sh(ISO100=%d -> ISO3200=%d) mid(%d -> %d) rmax=%.3f headroom=%.2fEV\n",
+                    sh_day, sh_night, mid_day, mid_night, m_day.ratio_max, m_day.headroom_stops);
+        if (sh_night >= sh_day || std::abs(mid_day - mid_night) > 2 || m_day.headroom_stops < 1.2f) {
+            std::fprintf(stderr, "[FAIL] TEST 20 Stage-3 night contrast / headroom check failed\n");
+            return 66;
         }
     }
 

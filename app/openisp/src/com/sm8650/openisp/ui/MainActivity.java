@@ -84,6 +84,7 @@ public class MainActivity extends Activity {
     private boolean fullAiAlpha = false;
     private boolean saveDng = false;
     private boolean mfsr15xEnabled = true;
+    private int jpegQuality = 92;
     private String currentMode = "STANDARD";
     private int modeIdx = 0;
     private boolean autoCapturePending = false;
@@ -162,6 +163,7 @@ public class MainActivity extends Activity {
         setupGestures();
 
         captureQueue = new CaptureQueue(this, queueListener);
+        captureQueue.setJpegQuality(jpegQuality);
         camera = new Camera2Controller(this, surfaceView, cameraListener);
         camera.switchCamera(activeCameraId, currentZoom);
         camera.applyExposureState(exposureState);
@@ -198,6 +200,9 @@ public class MainActivity extends Activity {
             if (autoCapturePending && captureQueue.isEngineReady()) {
                 camera.setWantAutoCapture(true);
             }
+        }
+        if (captureQueue != null) {
+            captureQueue.setJpegQuality(jpegQuality);
         }
         if (pendingSelfTest && captureQueue != null) {
             pendingSelfTest = false;
@@ -260,6 +265,9 @@ public class MainActivity extends Activity {
         }
         if (intent.hasExtra("mfsr_1_5x")) {
             mfsr15xEnabled = intent.getBooleanExtra("mfsr_1_5x", mfsr15xEnabled);
+        }
+        if (intent.hasExtra("jpeg_quality")) {
+            jpegQuality = Math.max(70, Math.min(100, intent.getIntExtra("jpeg_quality", jpegQuality)));
         }
         if (intent.hasExtra("full_ai")) fullAiAlpha = intent.getBooleanExtra("full_ai", fullAiAlpha);
         if (intent.getBooleanExtra("auto_capture", false)) autoCapturePending = true;
@@ -920,6 +928,13 @@ public class MainActivity extends Activity {
     private int resolveBurstFrames() {
         if (currentFrames > 0) return currentFrames;
         int iso = exposureState.isoLocked ? exposureState.manualIso : liveIso;
+        // P1: 0.7x UW extreme low-light adaptive 10-12 frames (safe under rawReader maxImages=14 & pool=16)
+        if (Camera2Controller.CAM_UW.equals(activeCameraId)) {
+            if (iso >= 1200) return 12;
+            if (iso >= 800) return 10;
+            if (iso <= 250) return 4;
+            return 6;
+        }
         if (iso <= 250) return 4;
         if (iso <= 800) return 6;
         return 8;

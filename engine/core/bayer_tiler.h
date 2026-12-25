@@ -89,8 +89,64 @@ bool tile_needs_npu_under_ks_safe(const float* bayer_01,
                                   int tile_size,
                                   const KSigmaSafeRange& safe_range);
 
-// Fused multi-threaded normalize (acc/wsum) + 2x2 quad luma-adaptive residual blend.
+// Smoothed per-tile effective frame count map N_eff(r, c) in [1.0, max_frames]
+// produced by Stage 1 HDR+ Wiener merge (in 4ch half-resolution tile coordinates).
+struct SpatialNeffMap {
+    int ny = 0;
+    int nx = 0;
+    int tile_size = 32;
+    int tile_stride = 16;
+    int max_frames = 1;
+    float mean_n_eff = 1.0f;
+    std::vector<float> grid;  // [ny * nx], smoothed N_eff in [1.0, max_frames]
+
+    bool valid() const {
+        return ny > 0 && nx > 0 && grid.size() == static_cast<size_t>(ny) * nx;
+    }
+};
+
+// Build a spatially smoothed SpatialNeffMap from per-tile 4ch Wiener alpha_z sums
+// (ch_neff layout: [ny * nx * 4], each entry in [0, max_frames - 1]).
+void build_smoothed_neff_map(const float* ch_neff,
+                             int ny,
+                             int nx,
+                             int tile_size,
+                             int tile_stride,
+                             int max_frames,
+                             SpatialNeffMap& out_map);
+
+// Bilinearly sample smoothed N_eff at 4ch half-resolution quad coordinate (y2, x2).
+float sample_spatial_neff(const SpatialNeffMap& map, int y2, int x2);
+
+// ELD-calibrated SNR_eff(x, y) -> alpha(x, y) adaptive blending parameters.
+// Noise terms (k_shot, var_read) are strictly in pre-G_ettr linear [0, 1] domain.
+struct SnrBlendConfig {
+    bool enabled = false;
+    float k_shot = 0.0f;            // K_dn / scale_dn (linear [0, 1] shot noise gain)
+    float var_read = 0.0f;          // (sigma_read_dn / scale_dn)^2 (linear [0, 1] read variance)
+    float log2_snr_mid = 4.6f;      // logistic midpoint in log2(SNR_eff)
+    float sigmoid_slope = 1.15f;    // logistic steepness
+    float alpha_min = 0.12f;        // high-SNR floor (bright static: 0.10-0.25)
+    float alpha_max = 0.96f;        // low-SNR ceiling (dark moving: 0.85-1.00)
+    float shadow_lift_bias = 0.0f;  // [0, 1] optional coupling with Stage 3 local shadow lift / ETTR
+    const SpatialNeffMap* neff_map = nullptr;  // optional spatial N_eff(x, y)
+    float scalar_n_eff = 1.0f;      // fallback when neff_map is null/invalid
+};
+
+// Build SnrBlendConfig from calibrated ELD profile & ISO (strictly pre-G_ettr linear [0, 1] domain).
+SnrBlendConfig make_snr_blend_config(const HP3NoiseProfile& prof,
+                                     double iso,
+                                     const SpatialNeffMap* neff_map,
+                                     float scalar_n_eff,
+                                     float shadow_lift_bias = 0.0f);
+
+// Evaluate SNR_eff(luma_01, n_eff) -> alpha in [cfg.alpha_min, cfg.alpha_max].
+float compute_snr_adaptive_alpha(float luma_01, float n_eff, const SnrBlendConfig& cfg);
+
+// Fused multi-threaded normalize (acc/wsum) + 2x2 quad adaptive residual blend.
 // Eliminates the intermediate 48 MB denoised buffer and halves memory bandwidth.
+// When snr_cfg is non-NULL and enabled (and alpha_shadow != alpha_highlight), uses
+// 3x3-guided 2x2 quad luma + spatial N_eff(x, y) + ELD SNR_eff sigmoid mapping.
 // When safe_range is non-NULL and enabled, smoothly attenuates alpha to 0 per 2x2 quad
 // as quad_max approaches the uFxp_16 quantization ceiling (zero chroma shift).
 void finalize_and_blend_bayer(const TileGrid& grid,
@@ -102,10 +158,11 @@ void finalize_and_blend_bayer(const TileGrid& grid,
                               float luma_low,
                               float luma_high,
                               float* out_01,
-                              const KSigmaSafeRange* safe_range = nullptr);
+                              const KSigmaSafeRange* safe_range = nullptr,
+                              const SnrBlendConfig* snr_cfg = nullptr);
 
-// Anti-plastic luma-adaptive residual blending (AGENTS.md Pitfall #5).
-// Uses 2x2 quad mean luma so all 4 Bayer pixels inside a quad share the same alpha.
+// Anti-plastic adaptive residual blending (AGENTS.md Pitfall #5).
+// Uses 2x2 quad luma so all 4 Bayer pixels inside a quad share the same alpha.
 void residual_blend_bayer(const float* merged_01,
                           const float* denoised_01,
                           int img_h,
@@ -115,6 +172,7 @@ void residual_blend_bayer(const float* merged_01,
                           float luma_low,
                           float luma_high,
                           float* out_01,
-                          const KSigmaSafeRange* safe_range = nullptr);
+                          const KSigmaSafeRange* safe_range = nullptr,
+                          const SnrBlendConfig* snr_cfg = nullptr);
 
 }  // namespace sm8650

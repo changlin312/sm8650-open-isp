@@ -48,6 +48,62 @@ __kernel void zero_float_buf(__global float* buf, int count) {
     if (i < count) buf[i] = 0.0f;
 }
 
+// Lightweight same-color 8-neighbor hot/dead pixel removal (texture-safe: preserves
+// 1px edges, corners, and Nyquist checkerboards because all 8 same-color neighbors are checked).
+inline float dpc_8nb(float c,
+                     float n, float s, float w, float e,
+                     float nw, float ne, float sw, float se) {
+    float mn4 = min(min(n, s), min(w, e));
+    float mx4 = max(max(n, s), max(w, e));
+    float mn8 = min(mn4, min(min(nw, ne), min(sw, se)));
+    float mx8 = max(mx4, max(max(nw, ne), max(sw, se)));
+    float med4 = 0.5f * ((n + s + w + e) - mn4 - mx4);
+    float thr = max(0.05f, 0.85f * (mx8 - mn8) + 0.15f * med4);
+    if (c > mx8 + thr || c < mn8 - thr) return med4;
+    return c;
+}
+
+inline float sample_bayer_f32_dpc(__global const float* bayer, int img_h, int img_w, int by, int bx, int enable_dpc) {
+    float c = bayer[by * img_w + bx];
+    if (!enable_dpc) return c;
+    int py0 = by & 1;
+    int px0 = bx & 1;
+    int ym = max(py0, by - 2);
+    int yp = min(img_h - 2 + py0, by + 2);
+    int xm = max(px0, bx - 2);
+    int xp = min(img_w - 2 + px0, bx + 2);
+    return dpc_8nb(
+        c,
+        bayer[ym * img_w + bx], bayer[yp * img_w + bx],
+        bayer[by * img_w + xm], bayer[by * img_w + xp],
+        bayer[ym * img_w + xm], bayer[ym * img_w + xp],
+        bayer[yp * img_w + xm], bayer[yp * img_w + xp]);
+}
+
+inline float sample_bayer_u16_dpc(__global const ushort* raw_u16, int img_h, int img_w, int row_stride_u16,
+                                  int by, int bx, float bl, float inv_denom, int enable_dpc) {
+    float c = clamp(((float)raw_u16[(size_t)by * (size_t)row_stride_u16 + bx] - bl) * inv_denom, 0.0f, 1.0f);
+    if (!enable_dpc) return c;
+    int py0 = by & 1;
+    int px0 = bx & 1;
+    int ym = max(py0, by - 2);
+    int yp = min(img_h - 2 + py0, by + 2);
+    int xm = max(px0, bx - 2);
+    int xp = min(img_w - 2 + px0, bx + 2);
+    size_t rm = (size_t)ym * (size_t)row_stride_u16;
+    size_t rc = (size_t)by * (size_t)row_stride_u16;
+    size_t rp = (size_t)yp * (size_t)row_stride_u16;
+    float n  = clamp(((float)raw_u16[rm + bx] - bl) * inv_denom, 0.0f, 1.0f);
+    float s  = clamp(((float)raw_u16[rp + bx] - bl) * inv_denom, 0.0f, 1.0f);
+    float w  = clamp(((float)raw_u16[rc + xm] - bl) * inv_denom, 0.0f, 1.0f);
+    float e  = clamp(((float)raw_u16[rc + xp] - bl) * inv_denom, 0.0f, 1.0f);
+    float nw = clamp(((float)raw_u16[rm + xm] - bl) * inv_denom, 0.0f, 1.0f);
+    float ne = clamp(((float)raw_u16[rm + xp] - bl) * inv_denom, 0.0f, 1.0f);
+    float sw = clamp(((float)raw_u16[rp + xm] - bl) * inv_denom, 0.0f, 1.0f);
+    float se = clamp(((float)raw_u16[rp + xp] - bl) * inv_denom, 0.0f, 1.0f);
+    return dpc_8nb(c, n, s, w, e, nw, ne, sw, se);
+}
+
 // Convert normalized linear Bayer (H, W) into reflect-padded 4ch (4, hp, wp) [R, Gr, Gb, B]
 // directly at frame_slot (eliminates alt_stack host round-trip!) and compute level-0 luma.
 // cfa_id: 0=GBRG, 1=RGGB, 2=GRBG, 3=BGGR
@@ -62,7 +118,8 @@ __kernel void pack_4ch_and_luma(
     int hp,
     int wp,
     int cfa_id,
-    int frame_slot)
+    int frame_slot,
+    int enable_dpc)
 {
     int x = get_global_id(0);
     int y = get_global_id(1);
@@ -72,10 +129,10 @@ __kernel void pack_4ch_and_luma(
     int sx = reflect_idx(x, w2);
     int by = sy * 2;
     int bx = sx * 2;
-    float p00 = bayer[by * img_w + bx];
-    float p01 = bayer[by * img_w + bx + 1];
-    float p10 = bayer[(by + 1) * img_w + bx];
-    float p11 = bayer[(by + 1) * img_w + bx + 1];
+    float p00 = sample_bayer_f32_dpc(bayer, img_h, img_w, by,     bx,     enable_dpc);
+    float p01 = sample_bayer_f32_dpc(bayer, img_h, img_w, by,     bx + 1, enable_dpc);
+    float p10 = sample_bayer_f32_dpc(bayer, img_h, img_w, by + 1, bx,     enable_dpc);
+    float p11 = sample_bayer_f32_dpc(bayer, img_h, img_w, by + 1, bx + 1, enable_dpc);
 
     float r, gr, gb, b;
     if (cfa_id == 0) { r = p10; gr = p00; gb = p11; b = p01; }       // GBRG
@@ -94,8 +151,8 @@ __kernel void pack_4ch_and_luma(
 }
 
 // Direct uint16 RAW_SENSOR upload kernel: subtracts per-position dynamic black level,
-// normalizes to [0, 1], reflect-pads, packs canonical 4ch [R, Gr, Gb, B] directly into
-// frame_slot, and computes level-0 luma. Halves host->GPU bandwidth (24 MB vs 48 MB/frame).
+// normalizes to [0, 1], applies optional pre-alignment DPC, reflect-pads, packs canonical
+// 4ch [R, Gr, Gb, B] directly into frame_slot, and computes level-0 luma.
 __kernel void pack_u16_4ch_and_luma(
     __global const ushort* raw_u16,
     __global float* out_4ch_base,
@@ -113,7 +170,8 @@ __kernel void pack_u16_4ch_and_luma(
     float bl1,
     float bl2,
     float bl3,
-    float inv_denom)
+    float inv_denom,
+    int enable_dpc)
 {
     int x = get_global_id(0);
     int y = get_global_id(1);
@@ -123,12 +181,10 @@ __kernel void pack_u16_4ch_and_luma(
     int sx = reflect_idx(x, w2);
     int by = sy * 2;
     int bx = sx * 2;
-    size_t row0 = (size_t)by * (size_t)row_stride_u16;
-    size_t row1 = row0 + (size_t)row_stride_u16;
-    float p00 = clamp(((float)raw_u16[row0 + bx]     - bl0) * inv_denom, 0.0f, 1.0f);
-    float p01 = clamp(((float)raw_u16[row0 + bx + 1] - bl1) * inv_denom, 0.0f, 1.0f);
-    float p10 = clamp(((float)raw_u16[row1 + bx]     - bl2) * inv_denom, 0.0f, 1.0f);
-    float p11 = clamp(((float)raw_u16[row1 + bx + 1] - bl3) * inv_denom, 0.0f, 1.0f);
+    float p00 = sample_bayer_u16_dpc(raw_u16, img_h, img_w, row_stride_u16, by,     bx,     bl0, inv_denom, enable_dpc);
+    float p01 = sample_bayer_u16_dpc(raw_u16, img_h, img_w, row_stride_u16, by,     bx + 1, bl1, inv_denom, enable_dpc);
+    float p10 = sample_bayer_u16_dpc(raw_u16, img_h, img_w, row_stride_u16, by + 1, bx,     bl2, inv_denom, enable_dpc);
+    float p11 = sample_bayer_u16_dpc(raw_u16, img_h, img_w, row_stride_u16, by + 1, bx + 1, bl3, inv_denom, enable_dpc);
 
     float r, gr, gb, b;
     if (cfa_id == 0) { r = p10; gr = p00; gb = p11; b = p01; }       // GBRG
