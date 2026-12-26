@@ -1078,7 +1078,7 @@ public final class RawVideoRecorderController {
             float chromaNr = Math.max(0.20f, Math.min(0.75f, 0.20f + 0.11f * isoLog));
             // BT.2408 HLG10 OLED-tuned anchor: 18% mid-gray -> ~0.084 linear (HLG 50%), diffuse white -> ~0.30 (HLG 77%)
             float exposureGain = 0.56f;
-            float satScale = 0.96f;
+            float satScale = 1.00f;
 
             boolean accepted = glPipeline.submitRawFrame(
                     planes[0].getBuffer(),

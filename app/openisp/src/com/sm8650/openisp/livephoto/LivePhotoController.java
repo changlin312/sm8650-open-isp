@@ -1463,7 +1463,7 @@ public final class LivePhotoController {
             float isoLog = (float) (Math.log(Math.max(100.0, iso) / 100.0) / Math.log(2.0));
             float chromaNr = Math.max(0.20f, Math.min(0.75f, 0.20f + 0.11f * isoLog));
             float exposureGain = 0.56f; // BT.2408 HLG10 OLED-tuned anchor (matches Mode 2 RawVideo)
-            float satScale = 0.96f;
+            float satScale = 1.00f;
 
             boolean accepted = glPipeline.submitRawFrame(
                     rawPlaneBuf, rawRowStride, img.getTimestamp(),

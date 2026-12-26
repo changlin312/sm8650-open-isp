@@ -284,15 +284,22 @@ public final class LiveVideoGlPipeline {
             "    float yMapped = hncsRawToHlgLinear(yLin);\n" +
             "    vec3 rgbLum = c0 * (yMapped / yLin);\n" +
             "    vec3 rgbCh = vec3(hncsRawToHlgLinear(c0.r), hncsRawToHlgLinear(c0.g), hncsRawToHlgLinear(c0.b));\n" +
-            "    vec3 rgb = mix(rgbLum, rgbCh, 0.15);\n" +
+            "    vec3 rgb = mix(rgbLum, rgbCh, 0.26);\n" +
             "\n" +
+            "    // Match Photo Stage-3 base midtone saturation + skin-tone restraint\n" +
             "    float yCur = max(dot(rgb, BT2020_Y), 1e-6);\n" +
             "    float mx = max(rgb.r, max(rgb.g, rgb.b));\n" +
             "    float mn = min(rgb.r, min(rgb.g, rgb.b));\n" +
             "    float chroma = (mx > 1e-4) ? ((mx - mn) / mx) : 0.0;\n" +
+            "    float baseTone = smoothstep(0.015, 0.07, yCur) * (1.0 - smoothstep(0.30, 0.65, yCur));\n" +
+            "    float baseBoost = (0.035 + 0.035 * (1.0 - smoothstep(0.45, 0.88, chroma))) * baseTone;\n" +
+            "    if (rgb.r > rgb.g && rgb.g > rgb.b && chroma < 0.55) {\n" +
+            "        float hRg = (rgb.r - rgb.g) / max(1e-4, rgb.r - rgb.b);\n" +
+            "        if (hRg >= 0.25 && hRg <= 0.55) baseBoost *= 0.78;\n" +
+            "    }\n" +
             "    float highSatDamp = 1.0 - 0.10 * smoothstep(0.55, 0.95, chroma);\n" +
-            "    float hiDesat = 1.0 - 0.22 * smoothstep(0.26, 0.78, yCur);\n" +
-            "    float effSat = uSatScale * highSatDamp * hiDesat;\n" +
+            "    float hiDesat = 1.0 - 0.22 * smoothstep(0.28, 0.80, yCur);\n" +
+            "    float effSat = (uSatScale + baseBoost) * highSatDamp * hiDesat;\n" +
             "    rgb = max(vec3(0.0), vec3(yCur) + (rgb - vec3(yCur)) * effSat);\n" +
             "\n" +
             "    if (uVibrance > 0.001) {\n" +

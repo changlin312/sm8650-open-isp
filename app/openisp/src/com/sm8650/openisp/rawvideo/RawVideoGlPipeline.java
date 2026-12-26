@@ -300,7 +300,7 @@ public final class RawVideoGlPipeline {
             "        c0 = pClean * pClean;\n" +
             "    }\n" +
             "\n" +
-            "    // 2. HNCS Soft-Shoulder Tone Mapping: 85% luma-preserving + 15% per-channel filmic\n" +
+            "    // 2. HNCS Soft-Shoulder Tone Mapping: 74% luma-preserving + 26% per-channel filmic (matches Photo Stage-3)\n" +
             "    float yLin = max(dot(c0, BT2020_Y), 1e-6);\n" +
             "    float yMapped = hncsRawToHlgLinear(yLin);\n" +
             "    vec3 rgbLum = c0 * (yMapped / yLin);\n" +
@@ -309,16 +309,22 @@ public final class RawVideoGlPipeline {
             "        hncsRawToHlgLinear(c0.g),\n" +
             "        hncsRawToHlgLinear(c0.b)\n" +
             "    );\n" +
-            "    vec3 rgb = mix(rgbLum, rgbCh, 0.15);\n" +
+            "    vec3 rgb = mix(rgbLum, rgbCh, 0.26);\n" +
             "\n" +
-            "    // 3. Natural saturation convergence & gentle highlight desaturation (matches hdr_iso21496.cpp)\n" +
+            "    // 3. Natural saturation parity with Photo Stage-3 & gentle highlight desaturation\n" +
             "    float yCur = max(dot(rgb, BT2020_Y), 1e-6);\n" +
             "    float mx = max(rgb.r, max(rgb.g, rgb.b));\n" +
             "    float mn = min(rgb.r, min(rgb.g, rgb.b));\n" +
             "    float chroma = (mx > 1e-4) ? ((mx - mn) / mx) : 0.0;\n" +
+            "    float baseTone = smoothstep(0.015, 0.07, yCur) * (1.0 - smoothstep(0.30, 0.65, yCur));\n" +
+            "    float baseBoost = (0.035 + 0.035 * (1.0 - smoothstep(0.45, 0.88, chroma))) * baseTone;\n" +
+            "    if (rgb.r > rgb.g && rgb.g > rgb.b && chroma < 0.55) {\n" +
+            "        float hRg = (rgb.r - rgb.g) / max(1e-4, rgb.r - rgb.b);\n" +
+            "        if (hRg >= 0.25 && hRg <= 0.55) baseBoost *= 0.78;\n" +
+            "    }\n" +
             "    float highSatDamp = 1.0 - 0.10 * smoothstep(0.55, 0.95, chroma);\n" +
-            "    float hiDesat = 1.0 - 0.22 * smoothstep(0.26, 0.78, yCur);\n" +
-            "    float effSat = uSatScale * highSatDamp * hiDesat;\n" +
+            "    float hiDesat = 1.0 - 0.22 * smoothstep(0.28, 0.80, yCur);\n" +
+            "    float effSat = (uSatScale + baseBoost) * highSatDamp * hiDesat;\n" +
             "    rgb = max(vec3(0.0), vec3(yCur) + (rgb - vec3(yCur)) * effSat);\n" +
             "\n" +
             "    // 3b. Hue-preserving, gamut-safe Natural Vibrance ([0..1])\n" +

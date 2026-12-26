@@ -1245,7 +1245,7 @@ public final class Camera2Controller {
                     blRggb, staticWhiteLevel,
                     previewColorParams.wbGains, previewColorParams.camToBt2020,
                     lscBuf, lscW, lscH,
-                    0.56f, chromaNr, 0.96f,
+                    0.56f, chromaNr, 1.00f,
                     img::close);
             if (!accepted) {
                 img.close();
