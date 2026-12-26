@@ -16,6 +16,8 @@ import android.hardware.camera2.TotalCaptureResult;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Log;
 import android.view.GestureDetector;
@@ -55,6 +57,43 @@ public class MainActivity extends ComponentActivity {
     private static final int DRAWER_ISO = 1;
     private static final int DRAWER_SHUTTER = 2;
     private static final int DRAWER_EV = 3;
+
+    private static final int LED_IDLE = 0;
+    private static final int LED_CAPTURING = 1;
+    private static final int LED_PROCESSING = 2;
+    private static final int LED_RECORDING = 3;
+    private static final int LED_SAVED = 4;
+    private static final int LED_ERROR = 5;
+
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Runnable resetLedRunnable = this::resetLedToSteadyState;
+
+    private void resetLedToSteadyState() {
+        boolean rec = (currentMode == 1 && videoController != null && videoController.isRecording())
+                || (currentMode == 2 && rawVideoController != null && rawVideoController.isRecording());
+        if (rec) {
+            uiState.setIndicatorState(LED_RECORDING);
+        } else if (captureQueue != null && captureQueue.getInFlight() > 0) {
+            uiState.setIndicatorState(LED_PROCESSING);
+        } else {
+            uiState.setIndicatorState(LED_IDLE);
+        }
+    }
+
+    private void setLedState(int state) {
+        runOnUiThread(() -> {
+            uiHandler.removeCallbacks(resetLedRunnable);
+            uiState.setIndicatorState(state);
+        });
+    }
+
+    private void flashLedState(int state, long durationMs) {
+        runOnUiThread(() -> {
+            uiHandler.removeCallbacks(resetLedRunnable);
+            uiState.setIndicatorState(state);
+            uiHandler.postDelayed(resetLedRunnable, durationMs);
+        });
+    }
 
     private SharedPreferences prefs;
 
@@ -849,6 +888,7 @@ public class MainActivity extends ComponentActivity {
         int framesToShoot = resolveBurstFrames();
         if (camera.triggerBurstCapture(framesToShoot, aSh, aHi, currentHdrHeadroom, saveDng,
                 isMfsr15xEffective(), wbMode, wbStrength, exposurePolicy)) {
+            setLedState(LED_CAPTURING);
             updateShutterState();
         }
     }
@@ -969,13 +1009,16 @@ public class MainActivity extends ComponentActivity {
                 if (photoUri != null) lastPhotoUri = photoUri;
                 if (thumbnail != null) setThumbnailBitmap(thumbnail);
                 setStatus(summary);
-                Toast.makeText(MainActivity.this, summary, Toast.LENGTH_SHORT).show();
+                flashLedState(LED_SAVED, 1800L);
             });
         }
 
         @Override
         public void onShotFailed(String error) {
-            runOnUiThread(() -> setStatus("Shot failed: " + error));
+            runOnUiThread(() -> {
+                setStatus("Shot failed: " + error);
+                flashLedState(LED_ERROR, 2000L);
+            });
         }
     };
 
@@ -1056,6 +1099,7 @@ public class MainActivity extends ComponentActivity {
         @Override
         public void onBurstReady(BurstJob job) {
             captureQueue.enqueue(job);
+            setLedState(LED_PROCESSING);
             runOnUiThread(() -> {
                 setStatus("Processing " + job.frameBuffers.length + "f in background...");
                 updateShutterState();
@@ -1064,6 +1108,7 @@ public class MainActivity extends ComponentActivity {
 
         @Override
         public void onBurstCaptureFailed(String reason) {
+            flashLedState(LED_ERROR, 2000L);
             runOnUiThread(() -> {
                 setStatus(reason);
                 updateShutterState();
@@ -1080,6 +1125,11 @@ public class MainActivity extends ComponentActivity {
         @Override
         public void onVideoStateChanged(boolean recording, String badge) {
             previewBadge = badge;
+            if (recording) {
+                setLedState(LED_RECORDING);
+            } else if (uiState.getIndicatorState() == LED_RECORDING) {
+                setLedState(LED_IDLE);
+            }
             runOnUiThread(() -> {
                 uiState.setVideoRecording(recording);
                 if (!recording) uiState.setVideoRecElapsedMs(0L);
@@ -1152,7 +1202,7 @@ public class MainActivity extends ComponentActivity {
             }
             runOnUiThread(() -> {
                 setStatus(summary);
-                Toast.makeText(MainActivity.this, summary, Toast.LENGTH_SHORT).show();
+                flashLedState(LED_SAVED, 1800L);
             });
         }
     };
@@ -1166,6 +1216,11 @@ public class MainActivity extends ComponentActivity {
         @Override
         public void onRawVideoStateChanged(boolean recording, String badge) {
             previewBadge = badge;
+            if (recording) {
+                setLedState(LED_RECORDING);
+            } else if (uiState.getIndicatorState() == LED_RECORDING) {
+                setLedState(LED_IDLE);
+            }
             runOnUiThread(() -> {
                 uiState.setVideoRecording(recording);
                 if (!recording) uiState.setVideoRecElapsedMs(0L);
@@ -1242,7 +1297,7 @@ public class MainActivity extends ComponentActivity {
             }
             runOnUiThread(() -> {
                 setStatus(summary);
-                Toast.makeText(MainActivity.this, summary, Toast.LENGTH_SHORT).show();
+                flashLedState(LED_SAVED, 1800L);
             });
         }
     };

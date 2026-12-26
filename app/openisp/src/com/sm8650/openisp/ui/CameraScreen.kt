@@ -5,9 +5,14 @@ import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -121,6 +126,7 @@ class CameraUiState {
     var videoBitrateMbps by mutableIntStateOf(180)
     var rawVideoFps by mutableIntStateOf(30)
     var rawOpenGate by mutableStateOf(true)
+    var indicatorState by mutableIntStateOf(0) // 0=IDLE, 1=CAPTURING_RAW, 2=PROCESSING, 3=RECORDING, 4=SAVED, 5=ERROR
 }
 
 interface CameraUiCallbacks {
@@ -526,13 +532,60 @@ private fun TelemetryStrip(state: CameraUiState) {
         val q = if (state.inFlight > 0) " · Q${state.inFlight}/${state.maxInFlight}" else ""
         "$focal$isz  ·  ${ExposureControlState.formatShutter(exp)}  ·  ISO $iso$q"
     }
-    Box(
+
+    val pulse = rememberInfiniteTransition(label = "ledPulse")
+    val pulseAlpha by pulse.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 520),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "ledAlpha",
+    )
+
+    val (ledColor, ledLabel, isPulsing) = when (state.indicatorState) {
+        1 -> Triple(OpenIspPalette.HasselbladOrange, "RAW", true)    // Capturing RAW frames
+        2 -> Triple(Color(0xFF38BDF8), "PROC", true)                 // Background GPU+NPU processing
+        3 -> Triple(Color(0xFFEF4444), "REC", true)                  // Recording video
+        4 -> Triple(Color(0xFF22C55E), "SAVED", false)               // Saved to gallery
+        5 -> Triple(Color(0xFFF43F5E), "ERR", true)                  // Error
+        else -> Triple(Color(0xFF3A3B42), "", false)                 // Idle / Ready
+    }
+    val dotAlpha = if (isPulsing) pulseAlpha else 1.0f
+
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(Color(0xFF0E0E10))
             .padding(horizontal = 12.dp, vertical = 5.dp),
-        contentAlignment = Alignment.Center,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
     ) {
+        // Non-blocking camera-body status LED indicator
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(ledColor.copy(alpha = dotAlpha)),
+            )
+            if (ledLabel.isNotEmpty()) {
+                BasicText(
+                    text = ledLabel,
+                    style = TextStyle(
+                        color = ledColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                    ),
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(8.dp))
         BasicText(
             text = text,
             maxLines = 1,

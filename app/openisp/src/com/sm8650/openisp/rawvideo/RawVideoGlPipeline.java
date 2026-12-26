@@ -254,15 +254,15 @@ public final class RawVideoGlPipeline {
             "}\n" +
             "\n" +
             "// HNCS Linear BT.2020 -> ITU-R BT.2408 HLG Scene-Linear [0..1] Soft-Shoulder Curve\n" +
-            "// Anchored to HLG reference levels: 18% mid-gray ~0.063 (HLG 43%), diffuse white ~0.25 (HLG 75%),\n" +
-            "// specular HDR headroom 0.25..1.0 (HLG 75%..100%) — matches Photo-mode SDR base + HDR headroom.\n" +
+            "// Calibrated for OLED viewing parity with Photo mode: 18% mid-gray ~0.084 (HLG 50%),\n" +
+            "// diffuse white ~0.30 (HLG 77%), specular HDR headroom 0.30..1.0 (HLG 77%..100%).\n" +
             "float hncsRawToHlgLinear(float x) {\n" +
             "    if (x <= 0.0) return 0.0;\n" +
-            "    const float xPivot = 0.065;\n" +
+            "    const float xPivot = 0.082;\n" +
             "    const float gammaS = 1.12;\n" +
             "    float xs = xPivot * pow(max(x, 1e-6) / xPivot, gammaS);\n" +
-            "    // Smooth C1 rational shoulder above diffuse white k=0.24 (HLG ~74%)\n" +
-            "    const float k = 0.24;\n" +
+            "    // Smooth C1 rational shoulder above diffuse white k=0.25 (HLG ~74%)\n" +
+            "    const float k = 0.25;\n" +
             "    if (xs <= k) return xs;\n" +
             "    float head = 1.0 - k;\n" +
             "    float t = xs - k;\n" +
@@ -288,7 +288,7 @@ public final class RawVideoGlPipeline {
             "        float yR = dot(pR, BT2020_Y);\n" +
             "        float yU = dot(pU, BT2020_Y);\n" +
             "        float yD = dot(pD, BT2020_Y);\n" +
-            "        float invSig = 1.0 / (0.030 * 0.030);\n" +
+            "        float invSig = 1.0 / (0.035 * 0.035);\n" +
             "        float wL = exp(-(yL - y0) * (yL - y0) * invSig);\n" +
             "        float wR = exp(-(yR - y0) * (yR - y0) * invSig);\n" +
             "        float wU = exp(-(yU - y0) * (yU - y0) * invSig);\n" +
