@@ -186,6 +186,10 @@ public final class RawVideoRecorderController {
     private final FloatBuffer[] lscPingPong = new FloatBuffer[2];
     private int lscPingPongIdx = 0;
     private int reusableLscCap = 0;
+    private float[] frameLscTmp = null;
+    private final float[] frameBl = new float[4];
+    private final float[] frameAsn = new float[3];
+    private final float[] frameDynCct = new float[9];
 
     private volatile boolean started = false;
     private volatile boolean surfaceReady = false;
@@ -1014,28 +1018,27 @@ public final class RawVideoRecorderController {
                 return;
             }
 
-            // 1. Dynamic black level -> [R, Gr, Gb, B]
-            float[] bl = staticBlackLevel.clone();
+            // 1. Dynamic black level -> [R, Gr, Gb, B] (zero per-frame alloc)
+            System.arraycopy(staticBlackLevel, 0, frameBl, 0, 4);
             float[] dynBl = res.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL);
             if (dynBl != null && dynBl.length >= 4) {
-                mapRaw2x2ToRggb(dynBl, cfaId, bl);
+                mapRaw2x2ToRggb(dynBl, cfaId, frameBl);
             }
 
             // 2. As-shot neutral from COLOR_CORRECTION_GAINS
-            float[] asn = {0.5f, 1.0f, 0.6f};
+            frameAsn[0] = 0.5f; frameAsn[1] = 1.0f; frameAsn[2] = 0.6f;
             RggbChannelVector gains = res.get(CaptureResult.COLOR_CORRECTION_GAINS);
             if (gains != null) {
                 float gr = Math.max(0.1f, gains.getRed());
                 float gg = Math.max(0.1f, 0.5f * (gains.getGreenEven() + gains.getGreenOdd()));
                 float gb = Math.max(0.1f, gains.getBlue());
-                asn[0] = gg / gr;
-                asn[1] = 1.0f;
-                asn[2] = gg / gb;
+                frameAsn[0] = gg / gr;
+                frameAsn[1] = 1.0f;
+                frameAsn[2] = gg / gb;
             }
 
             // 3. Dynamic COLOR_CORRECTION_TRANSFORM
-            float[] dynCct = new float[9];
-            extractColorTransform(res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM), dynCct);
+            extractColorTransform(res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM), frameDynCct);
 
             // 4. Scene BV & ISO-adaptive chroma-only NR
             Integer isoObj = res.get(CaptureResult.SENSOR_SENSITIVITY);
@@ -1047,7 +1050,7 @@ public final class RawVideoRecorderController {
                     - Math.log(Math.max(1.0, iso / 100.0)) / Math.log(2.0));
 
             // 5. Resolve HNCS Atmosphere WB + WB_Cam -> Linear BT.2020 with EMA smoothing
-            colorScience.resolveFrameColor(asn, colorMatrix1, colorMatrix2, dynCct,
+            colorScience.resolveFrameColor(frameAsn, colorMatrix1, colorMatrix2, frameDynCct,
                     wbMode, wbNaturalStrength, sceneBv, 0.14f, colorParams);
 
             // 6. Optional 17x13 LSC GainMap (2-slot ping-pong buffer safe for 2 in-flight frames)
@@ -1063,12 +1066,14 @@ public final class RawVideoRecorderController {
                     lscPingPong[1] = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
                     reusableLscCap = count;
                 }
+                if (frameLscTmp == null || frameLscTmp.length < count) {
+                    frameLscTmp = new float[count];
+                }
                 FloatBuffer dst = lscPingPong[lscPingPongIdx];
                 lscPingPongIdx = (lscPingPongIdx + 1) & 1;
-                float[] tmp = new float[count];
-                lscMap.copyGainFactors(tmp, 0);
+                lscMap.copyGainFactors(frameLscTmp, 0);
                 dst.position(0);
-                dst.put(tmp, 0, count);
+                dst.put(frameLscTmp, 0, count);
                 dst.position(0);
                 lscBuf = dst;
             }
@@ -1084,7 +1089,7 @@ public final class RawVideoRecorderController {
                     planes[0].getBuffer(),
                     planes[0].getRowStride(),
                     img.getTimestamp(),
-                    bl, whiteLevel,
+                    frameBl, whiteLevel,
                     colorParams.wbGains,
                     colorParams.camToBt2020,
                     lscBuf, lscW, lscH,

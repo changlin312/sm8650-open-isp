@@ -1,10 +1,12 @@
 #include "hdrplus_opencl.h"
 
 #include "hdrplus_kernels.cl.h"
+#include "stage3_kernels.cl.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace sm8650 {
@@ -167,6 +169,8 @@ void HdrPlusMerger::release_buffers() {
         rel(d_shifts_sub_dy_); rel(d_shifts_sub_dx_);
         rel(d_mfsr_y_); rel(d_mfsr_gw_);
         rel(d_mfsr_detail_i16_); rel(d_mfsr_gate_u8_);
+        rel(d_s3_rcd_h4_); rel(d_s3_rgba_out_); rel(d_s3_gm_out_);
+        rel(d_s3_lsc_); rel(d_s3_base_x_);
         for (auto& m : ref_pyr_) rel(m);
         for (auto& m : alt_pyr_) rel(m);
     }
@@ -178,6 +182,8 @@ void HdrPlusMerger::release_buffers() {
     buf_ny_ = buf_nx_ = buf_levels_ = 0;
     buf_mfsr_h_ = buf_mfsr_w_ = 0;
     buf_bayer_in_bytes_ = 0;
+    buf_s3_rcd_bytes_ = buf_s3_rgba_bytes_ = buf_s3_gm_bytes_ = 0;
+    buf_s3_lsc_bytes_ = buf_s3_bx_bytes_ = 0;
 }
 
 bool HdrPlusMerger::ensure_buffers(int n_frames, int img_h, int img_w, int hp, int wp,
@@ -260,14 +266,19 @@ void HdrPlusMerger::shutdown_opencl() {
         if (k_npow_) cl_.clReleaseKernel(k_npow_);
         if (k_wiener_) cl_.clReleaseKernel(k_wiener_);
         if (k_unpack_) cl_.clReleaseKernel(k_unpack_);
+        if (k_mfsr_tensor_) cl_.clReleaseKernel(k_mfsr_tensor_);
         if (k_mfsr_splat_) cl_.clReleaseKernel(k_mfsr_splat_);
         if (k_mfsr_detail_) cl_.clReleaseKernel(k_mfsr_detail_);
+        if (k_s3_catmull_) cl_.clReleaseKernel(k_s3_catmull_);
+        if (k_s3_develop_) cl_.clReleaseKernel(k_s3_develop_);
         if (program_) cl_.clReleaseProgram(program_);
         if (queue_) cl_.clReleaseCommandQueue(queue_);
         if (ctx_) cl_.clReleaseContext(ctx_);
         cl_.unload();
     }
     k_zero_ = k_pack_ = k_pack_u16_ = k_down_ = k_align_ = k_npow_ = k_wiener_ = k_unpack_ = nullptr;
+    k_mfsr_tensor_ = k_mfsr_splat_ = k_mfsr_detail_ = nullptr;
+    k_s3_catmull_ = k_s3_develop_ = nullptr;
     program_ = nullptr;
     queue_ = nullptr;
     ctx_ = nullptr;
@@ -275,7 +286,9 @@ void HdrPlusMerger::shutdown_opencl() {
     cl_ready_ = false;
 }
 
-bool HdrPlusMerger::init_opencl(std::string* device_name, std::string* err) {
+bool HdrPlusMerger::init_opencl(std::string* device_name,
+                                std::string* err,
+                                const std::string& binary_cache_path) {
     if (cl_ready_) {
         if (device_name) *device_name = device_name_;
         return true;
@@ -331,29 +344,103 @@ bool HdrPlusMerger::init_opencl(std::string* device_name, std::string* err) {
         return false;
     }
 
-    const char* src_ptrs[2] = {kHdrPlusOpenCLKernels, kHdrPlusOpenCLMfsrKernels};
-    const size_t src_lens[2] = {std::strlen(kHdrPlusOpenCLKernels), std::strlen(kHdrPlusOpenCLMfsrKernels)};
-    program_ = cl_.clCreateProgramWithSource(ctx_, 2, src_ptrs, src_lens, &rc);
-    if (rc != CL_SUCCESS || !program_) {
-        if (err) *err = "clCreateProgramWithSource failed (rc=" + std::to_string(rc) + ")";
-        shutdown_opencl();
-        return false;
+    const char* src_ptrs[3] = {kHdrPlusOpenCLKernels, kHdrPlusOpenCLMfsrKernels, kStage3PostRcdOpenCLKernels};
+    const size_t src_lens[3] = {
+        std::strlen(kHdrPlusOpenCLKernels),
+        std::strlen(kHdrPlusOpenCLMfsrKernels),
+        std::strlen(kStage3PostRcdOpenCLKernels)
+    };
+    const char* kBuildOpts = "-cl-mad-enable -cl-no-signed-zeros -cl-denorms-are-zero";
+
+    // Compute 64-bit FNV-1a cache key over kernel sources + device name + build options
+    uint64_t cache_hash = 14695981039346656037ULL;
+    auto fnv_mix = [&](const void* data, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            cache_hash ^= p[i];
+            cache_hash *= 1099511628211ULL;
+        }
+    };
+    for (int i = 0; i < 3; ++i) fnv_mix(src_ptrs[i], src_lens[i]);
+    fnv_mix(device_name_.data(), device_name_.size());
+    fnv_mix(kBuildOpts, std::strlen(kBuildOpts));
+
+    bool loaded_from_cache = false;
+    if (!binary_cache_path.empty() && cl_.clCreateProgramWithBinary) {
+        FILE* fp = std::fopen(binary_cache_path.c_str(), "rb");
+        if (fp) {
+            uint64_t file_hash = 0;
+            uint64_t bin_len = 0;
+            if (std::fread(&file_hash, sizeof(file_hash), 1, fp) == 1 &&
+                std::fread(&bin_len, sizeof(bin_len), 1, fp) == 1 &&
+                file_hash == cache_hash && bin_len > 0 && bin_len < 64ULL * 1024 * 1024) {
+                std::vector<unsigned char> bin(static_cast<size_t>(bin_len));
+                if (std::fread(bin.data(), 1, bin.size(), fp) == bin.size()) {
+                    const size_t bsz = bin.size();
+                    const unsigned char* bptr = bin.data();
+                    cl_int bstat = CL_SUCCESS;
+                    cl_program p_cached = cl_.clCreateProgramWithBinary(
+                        ctx_, 1, &device_, &bsz, &bptr, &bstat, &rc);
+                    if (p_cached && rc == CL_SUCCESS && bstat == CL_SUCCESS) {
+                        if (cl_.clBuildProgram(p_cached, 1, &device_, kBuildOpts, nullptr, nullptr) == CL_SUCCESS) {
+                            program_ = p_cached;
+                            loaded_from_cache = true;
+                        } else {
+                            cl_.clReleaseProgram(p_cached);
+                        }
+                    }
+                }
+            }
+            std::fclose(fp);
+        }
     }
 
-    rc = cl_.clBuildProgram(program_, 1, &device_, "-cl-mad-enable -cl-no-signed-zeros -cl-denorms-are-zero", nullptr, nullptr);
-    if (rc != CL_SUCCESS) {
-        std::string log_str;
-        if (cl_.clGetProgramBuildInfo) {
-            size_t log_sz = 0;
-            cl_.clGetProgramBuildInfo(program_, device_, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_sz);
-            if (log_sz > 1) {
-                log_str.resize(log_sz);
-                cl_.clGetProgramBuildInfo(program_, device_, CL_PROGRAM_BUILD_LOG, log_sz, log_str.data(), nullptr);
+    if (!loaded_from_cache) {
+        program_ = cl_.clCreateProgramWithSource(ctx_, 3, src_ptrs, src_lens, &rc);
+        if (rc != CL_SUCCESS || !program_) {
+            if (err) *err = "clCreateProgramWithSource failed (rc=" + std::to_string(rc) + ")";
+            shutdown_opencl();
+            return false;
+        }
+
+        rc = cl_.clBuildProgram(program_, 1, &device_, kBuildOpts, nullptr, nullptr);
+        if (rc != CL_SUCCESS) {
+            std::string log_str;
+            if (cl_.clGetProgramBuildInfo) {
+                size_t log_sz = 0;
+                cl_.clGetProgramBuildInfo(program_, device_, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_sz);
+                if (log_sz > 1) {
+                    log_str.resize(log_sz);
+                    cl_.clGetProgramBuildInfo(program_, device_, CL_PROGRAM_BUILD_LOG, log_sz, log_str.data(), nullptr);
+                }
+            }
+            if (err) *err = "clBuildProgram failed (rc=" + std::to_string(rc) + "):\n" + log_str;
+            shutdown_opencl();
+            return false;
+        }
+
+        // Save compiled OpenCL binary to disk for near-instant future cold starts
+        if (!binary_cache_path.empty() && cl_.clGetProgramInfo) {
+            size_t bsz = 0;
+            if (cl_.clGetProgramInfo(program_, CL_PROGRAM_BINARY_SIZES, sizeof(bsz), &bsz, nullptr) == CL_SUCCESS &&
+                bsz > 0 && bsz < 64ULL * 1024 * 1024) {
+                std::vector<unsigned char> bin(bsz);
+                unsigned char* ptrs[1] = {bin.data()};
+                if (cl_.clGetProgramInfo(program_, CL_PROGRAM_BINARIES, sizeof(ptrs), ptrs, nullptr) == CL_SUCCESS) {
+                    std::string tmp_path = binary_cache_path + ".tmp";
+                    FILE* fp = std::fopen(tmp_path.c_str(), "wb");
+                    if (fp) {
+                        uint64_t blen = static_cast<uint64_t>(bsz);
+                        bool ok_w = (std::fwrite(&cache_hash, sizeof(cache_hash), 1, fp) == 1 &&
+                                     std::fwrite(&blen, sizeof(blen), 1, fp) == 1 &&
+                                     std::fwrite(bin.data(), 1, bsz, fp) == bsz);
+                        std::fclose(fp);
+                        if (ok_w) std::rename(tmp_path.c_str(), binary_cache_path.c_str());
+                        else std::remove(tmp_path.c_str());
+                    }
+                }
             }
         }
-        if (err) *err = "clBuildProgram failed (rc=" + std::to_string(rc) + "):\n" + log_str;
-        shutdown_opencl();
-        return false;
     }
 
     k_zero_ = cl_.clCreateKernel(program_, "zero_float_buf", &rc);
@@ -364,11 +451,15 @@ bool HdrPlusMerger::init_opencl(std::string* device_name, std::string* err) {
     k_npow_ = cl_.clCreateKernel(program_, "compute_tile_noise_pow", &rc);
     k_wiener_ = cl_.clCreateKernel(program_, "wiener_merge_32x32_fast", &rc);
     k_unpack_ = cl_.clCreateKernel(program_, "normalize_and_unpack_bayer", &rc);
+    k_mfsr_tensor_ = cl_.clCreateKernel(program_, "mfsr_structure_tensor_1_5x", &rc);
     k_mfsr_splat_ = cl_.clCreateKernel(program_, "mfsr_splat_1_5x", &rc);
     k_mfsr_detail_ = cl_.clCreateKernel(program_, "mfsr_detail_gate_1_5x", &rc);
+    k_s3_catmull_ = cl_.clCreateKernel(program_, "s3_catmull_1_5x", &rc);
+    k_s3_develop_ = cl_.clCreateKernel(program_, "s3_develop_hncs_hdr", &rc);
     if (!k_zero_ || !k_pack_ || !k_pack_u16_ || !k_down_ || !k_align_ || !k_npow_ ||
-        !k_wiener_ || !k_unpack_ || !k_mfsr_splat_ || !k_mfsr_detail_) {
-        if (err) *err = "clCreateKernel failed for one or more HDR+ kernels";
+        !k_wiener_ || !k_unpack_ || !k_mfsr_tensor_ || !k_mfsr_splat_ || !k_mfsr_detail_ ||
+        !k_s3_catmull_ || !k_s3_develop_) {
+        if (err) *err = "clCreateKernel failed for one or more HDR+/Stage-3 kernels";
         shutdown_opencl();
         return false;
     }
@@ -981,10 +1072,23 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
         const float wb_g = 1.0f / std::max(1e-4f, cfg.mfsr_asn[1]);
         const float wb_b = 1.0f / std::max(1e-4f, cfg.mfsr_asn[2]);
 
+        // Precompute structure tensor at half-res (hp x wp) reusing dead d_acc_ (4*hp*wp floats == hp*wp float4)
+        cl_uint targ = 0;
+        cl_.clSetKernelArg(k_mfsr_tensor_, targ++, sizeof(cl_mem), &ref_pyr_[0]);
+        cl_.clSetKernelArg(k_mfsr_tensor_, targ++, sizeof(int), &hp);
+        cl_.clSetKernelArg(k_mfsr_tensor_, targ++, sizeof(int), &wp);
+        cl_.clSetKernelArg(k_mfsr_tensor_, targ++, sizeof(cl_mem), &d_acc_);
+        size_t tgs[2] = {static_cast<size_t>(wp), static_cast<size_t>(hp)};
+        rc = cl_.clEnqueueNDRangeKernel(queue_, k_mfsr_tensor_, 2, nullptr, tgs, nullptr, 0, nullptr, nullptr);
+        if (rc != CL_SUCCESS) {
+            if (err) *err = "mfsr_structure_tensor_1_5x failed (rc=" + std::to_string(rc) + ")";
+            return false;
+        }
+
         cl_uint marg = 0;
         cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_ref_4ch_);
         cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_alt_stack_);
-        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &ref_pyr_[0]);
+        cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_acc_);
         cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_shifts_dy_);
         cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_shifts_dx_);
         cl_.clSetKernelArg(k_mfsr_splat_, marg++, sizeof(cl_mem), &d_shifts_sub_dy_);
@@ -1023,7 +1127,12 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
         cl_.clSetKernelArg(k_mfsr_detail_, darg++, sizeof(float), &b_avg);
         cl_.clSetKernelArg(k_mfsr_detail_, darg++, sizeof(cl_mem), &d_mfsr_detail_i16_);
         cl_.clSetKernelArg(k_mfsr_detail_, darg++, sizeof(cl_mem), &d_mfsr_gate_u8_);
-        rc = cl_.clEnqueueNDRangeKernel(queue_, k_mfsr_detail_, 2, nullptr, mgs, nullptr, 0, nullptr, nullptr);
+        size_t dls[2] = {16, 16};
+        size_t dgs[2] = {
+            static_cast<size_t>(((out_w + 15) / 16) * 16),
+            static_cast<size_t>(((out_h + 15) / 16) * 16)
+        };
+        rc = cl_.clEnqueueNDRangeKernel(queue_, k_mfsr_detail_, 2, nullptr, dgs, dls, 0, nullptr, nullptr);
         if (rc != CL_SUCCESS) {
             if (err) *err = "mfsr_detail_gate_1_5x failed (rc=" + std::to_string(rc) + ")";
             return false;
@@ -1032,16 +1141,180 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
         const size_t n_out = static_cast<size_t>(out_w) * out_h;
         out_mfsr->out_w = out_w;
         out_mfsr->out_h = out_h;
-        out_mfsr->detail_y_q14.resize(n_out);
-        out_mfsr->gate_u8.resize(n_out);
-        cl_.clEnqueueReadBuffer(queue_, d_mfsr_detail_i16_, CL_TRUE, 0, n_out * sizeof(int16_t),
-                                out_mfsr->detail_y_q14.data(), 0, nullptr, nullptr);
-        cl_.clEnqueueReadBuffer(queue_, d_mfsr_gate_u8_, CL_TRUE, 0, n_out * sizeof(uint8_t),
-                                out_mfsr->gate_u8.data(), 0, nullptr, nullptr);
+        if (cfg.mfsr_keep_on_gpu) {
+            cl_.clFinish(queue_);
+            out_mfsr->gpu_resident = true;
+            out_mfsr->detail_y_q14.clear();
+            out_mfsr->gate_u8.clear();
+        } else {
+            out_mfsr->gpu_resident = false;
+            out_mfsr->detail_y_q14.resize(n_out);
+            out_mfsr->gate_u8.resize(n_out);
+            cl_.clEnqueueReadBuffer(queue_, d_mfsr_detail_i16_, CL_TRUE, 0, n_out * sizeof(int16_t),
+                                    out_mfsr->detail_y_q14.data(), 0, nullptr, nullptr);
+            cl_.clEnqueueReadBuffer(queue_, d_mfsr_gate_u8_, CL_TRUE, 0, n_out * sizeof(uint8_t),
+                                    out_mfsr->gate_u8.data(), 0, nullptr, nullptr);
+        }
         out_mfsr->mfsr_ms = ms_since(t_mfsr0);
     }
 
     timings.total_ms = ms_since(t_total0);
+    return true;
+}
+
+bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, std::string* err) {
+    if (!cl_ready_ || !k_s3_catmull_ || !k_s3_develop_ || !a.rcd_rgb_h4 || !a.out_rgba8 || !a.ccm9) {
+        if (err) *err = "run_stage3_post_rcd_opencl: OpenCL not ready or null args";
+        return false;
+    }
+    if (a.use_mfsr_1_5x) {
+        if (!d_mfsr_y_ || !d_mfsr_gw_ || !d_mfsr_detail_i16_ || !d_mfsr_gate_u8_ ||
+            buf_mfsr_w_ != a.mfsr_w || buf_mfsr_h_ != a.mfsr_h) {
+            if (err) *err = "run_stage3_post_rcd_opencl: MFSR GPU buffers unavailable";
+            return false;
+        }
+    }
+
+    auto ensure_buf = [&](cl_mem& m, size_t& cap, size_t need, cl_mem_flags flags, const char* tag) -> bool {
+        if (need == 0) need = 16;
+        if (m && cap >= need) return true;
+        if (m) { cl_.clReleaseMemObject(m); m = nullptr; cap = 0; }
+        cl_int rc = CL_SUCCESS;
+        m = cl_.clCreateBuffer(ctx_, flags, need, nullptr, &rc);
+        if (rc != CL_SUCCESS || !m) {
+            if (err) *err = std::string("Stage-3 clCreateBuffer(") + tag + ") rc=" + std::to_string(rc);
+            return false;
+        }
+        cap = need;
+        return true;
+    };
+
+    const size_t rcd_bytes = static_cast<size_t>(a.cw) * static_cast<size_t>(a.ch) * 4 * sizeof(uint16_t);
+    const size_t rgba_bytes = static_cast<size_t>(a.out_w) * static_cast<size_t>(a.out_h) * 4;
+    const size_t gm_bytes = a.hdr_on ? (static_cast<size_t>(a.out_w / 2) * static_cast<size_t>(a.out_h / 2)) : 16;
+    const size_t lsc_bytes = (a.lsc_map && a.lsc_w >= 2 && a.lsc_h >= 2)
+        ? (static_cast<size_t>(a.lsc_w) * static_cast<size_t>(a.lsc_h) * 4 * sizeof(float)) : 16;
+    const size_t bx_bytes = (a.base_x_grid && a.grid_w >= 4 && a.grid_h >= 4)
+        ? (static_cast<size_t>(a.grid_w) * static_cast<size_t>(a.grid_h) * sizeof(float)) : 16;
+
+    // Reuse dead Stage-1 d_alt_stack_ for rcd_rgb_h4 when large enough (saves 96 MB GPU DRAM!)
+    const size_t alt_stack_bytes = (d_alt_stack_ && buf_max_frames_ >= 2)
+        ? (static_cast<size_t>(buf_max_frames_ - 1) * 4 * static_cast<size_t>(buf_hp_) * static_cast<size_t>(buf_wp_) * sizeof(float))
+        : 0;
+    cl_mem d_rcd = nullptr;
+    if (alt_stack_bytes >= rcd_bytes) {
+        d_rcd = d_alt_stack_;
+    } else {
+        if (!ensure_buf(d_s3_rcd_h4_, buf_s3_rcd_bytes_, rcd_bytes, CL_MEM_READ_ONLY, "s3_rcd")) return false;
+        d_rcd = d_s3_rcd_h4_;
+    }
+
+    if (!ensure_buf(d_s3_rgba_out_, buf_s3_rgba_bytes_, rgba_bytes, CL_MEM_WRITE_ONLY, "s3_rgba")) return false;
+    if (!ensure_buf(d_s3_gm_out_, buf_s3_gm_bytes_, gm_bytes, CL_MEM_WRITE_ONLY, "s3_gm")) return false;
+    if (!ensure_buf(d_s3_lsc_, buf_s3_lsc_bytes_, lsc_bytes, CL_MEM_READ_ONLY, "s3_lsc")) return false;
+    if (!ensure_buf(d_s3_base_x_, buf_s3_bx_bytes_, bx_bytes, CL_MEM_READ_ONLY, "s3_bx")) return false;
+
+    cl_int rc = cl_.clEnqueueWriteBuffer(queue_, d_rcd, CL_FALSE, 0, rcd_bytes, a.rcd_rgb_h4, 0, nullptr, nullptr);
+    if (rc != CL_SUCCESS) { if (err) *err = "s3 upload rcd failed"; return false; }
+    if (a.lsc_map && a.lsc_w >= 2 && a.lsc_h >= 2) {
+        cl_.clEnqueueWriteBuffer(queue_, d_s3_lsc_, CL_FALSE, 0, lsc_bytes, a.lsc_map, 0, nullptr, nullptr);
+    }
+    if (a.base_x_grid && a.grid_w >= 4 && a.grid_h >= 4) {
+        cl_.clEnqueueWriteBuffer(queue_, d_s3_base_x_, CL_FALSE, 0, bx_bytes, a.base_x_grid, 0, nullptr, nullptr);
+    }
+
+    cl_mem dev_in_rgb = d_rcd;
+    cl_mem dev_up_y = d_s3_lsc_;       // dummy non-null binding when use_mfsr == 0
+    cl_mem dev_mfsr_det = d_s3_lsc_;   // dummy non-null binding when use_mfsr == 0
+    cl_mem dev_mfsr_gate = d_s3_gm_out_;
+
+    if (a.use_mfsr_1_5x) {
+        // Reuse dead d_mfsr_gw_ (216 MB) as half4 upsampled RGB & d_mfsr_y_ (108 MB) as float upsampled luma!
+        cl_uint carg = 0;
+        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(cl_mem), &d_rcd);
+        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(int), &a.cw);
+        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(int), &a.ch);
+        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(int), &a.dev_w);
+        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(int), &a.dev_h);
+        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(cl_mem), &d_mfsr_gw_);
+        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(cl_mem), &d_mfsr_y_);
+        size_t cgs[2] = {static_cast<size_t>(a.dev_w), static_cast<size_t>(a.dev_h)};
+        rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_catmull_, 2, nullptr, cgs, nullptr, 0, nullptr, nullptr);
+        if (rc != CL_SUCCESS) { if (err) *err = "s3_catmull_1_5x failed"; return false; }
+
+        dev_in_rgb = d_mfsr_gw_;
+        dev_up_y = d_mfsr_y_;
+        dev_mfsr_det = d_mfsr_detail_i16_;
+        dev_mfsr_gate = d_mfsr_gate_u8_;
+    }
+
+    const int use_mfsr_i = a.use_mfsr_1_5x ? 1 : 0;
+    const int hdr_on_i = a.hdr_on ? 1 : 0;
+    const int lsc_w_i = (a.lsc_map && a.lsc_w >= 2 && a.lsc_h >= 2) ? a.lsc_w : 0;
+    const int lsc_h_i = (a.lsc_map && a.lsc_w >= 2 && a.lsc_h >= 2) ? a.lsc_h : 0;
+    const int grid_w_i = (a.base_x_grid && a.grid_w >= 4 && a.grid_h >= 4) ? a.grid_w : 0;
+    const int grid_h_i = (a.base_x_grid && a.grid_w >= 4 && a.grid_h >= 4) ? a.grid_h : 0;
+
+    cl_uint darg = 0;
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(cl_mem), &dev_in_rgb);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(cl_mem), &dev_up_y);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(cl_mem), &dev_mfsr_det);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(cl_mem), &dev_mfsr_gate);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(cl_mem), &d_s3_lsc_);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(cl_mem), &d_s3_base_x_);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.W);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.H);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.cx0);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.cy0);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.cw);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.ch);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.dev_w);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.dev_h);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.out_w);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.out_h);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.rot);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &use_mfsr_i);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.mfsr_cx0);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.mfsr_cy0);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.mfsr_w);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &a.mfsr_h);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &lsc_w_i);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &lsc_h_i);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &grid_w_i);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &grid_h_i);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.inv_wb_r);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.inv_wb_g);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.inv_wb_b);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.hl_pre_thresh);
+    for (int i = 0; i < 9; ++i) {
+        cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.ccm9[i]);
+    }
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.black_floor);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.inv_bf);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.exp_scale);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.shadow_lift_max_gain);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.sat_boost_scale);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.vibrance);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &hdr_on_i);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.max_hdr);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.inv_log2_rmax);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(cl_mem), &d_s3_rgba_out_);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(cl_mem), &d_s3_gm_out_);
+
+    size_t dls[2] = {16, 16};
+    size_t dgs[2] = {
+        static_cast<size_t>(((a.dev_w + 15) / 16) * 16),
+        static_cast<size_t>(((a.dev_h + 15) / 16) * 16)
+    };
+    rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_develop_, 2, nullptr, dgs, dls, 0, nullptr, nullptr);
+    if (rc != CL_SUCCESS) { if (err) *err = "s3_develop_hncs_hdr failed"; return false; }
+
+    rc = cl_.clEnqueueReadBuffer(queue_, d_s3_rgba_out_, CL_TRUE, 0, rgba_bytes, a.out_rgba8, 0, nullptr, nullptr);
+    if (rc != CL_SUCCESS) { if (err) *err = "s3 read rgba failed"; return false; }
+    if (a.hdr_on && a.out_gainmap_r8) {
+        rc = cl_.clEnqueueReadBuffer(queue_, d_s3_gm_out_, CL_TRUE, 0, gm_bytes, a.out_gainmap_r8, 0, nullptr, nullptr);
+        if (rc != CL_SUCCESS) { if (err) *err = "s3 read gainmap failed"; return false; }
+    }
     return true;
 }
 

@@ -163,10 +163,19 @@ RawPipeHandle* raw_pipe_create(const RawPipeInitConfig* cfg, char* err_buf, int 
 
     if (cfg->enable_opencl) {
         std::string dev_name;
-        if (h->merger.init_opencl(&dev_name, &err)) {
+        std::string cl_cache_path;
+        if (cfg->model_bin_path && cfg->model_bin_path[0] != '\0') {
+            std::string mp(cfg->model_bin_path);
+            size_t slash = mp.find_last_of("/\\");
+            if (slash != std::string::npos) {
+                cl_cache_path = mp.substr(0, slash + 1) + "opencl_hdrplus_s3.bin";
+            }
+        }
+        if (h->merger.init_opencl(&dev_name, &err, cl_cache_path)) {
             h->opencl_ok = true;
             h->opencl_device = dev_name;
-            OPENISP_LOGI("OpenCL initialized: %s", dev_name.c_str());
+            OPENISP_LOGI("OpenCL initialized: %s (cache=%s)", dev_name.c_str(),
+                         cl_cache_path.empty() ? "none" : cl_cache_path.c_str());
         } else {
             h->opencl_ok = false;
             h->opencl_device = "FAILED: " + err;
@@ -369,6 +378,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     const bool want_mfsr_1_5x = (cfg->mfsr_1_5x != 0 && cfg->mode == RAW_PIPE_MODE_STANDARD_HDR &&
                                  num_frames >= 2 && handle->opencl_ok);
     hcfg.enable_mfsr_1_5x = want_mfsr_1_5x;
+    hcfg.mfsr_keep_on_gpu = want_mfsr_1_5x && handle->opencl_ok;
     std::memcpy(hcfg.mfsr_asn, cfg->as_shot_neutral, sizeof(hcfg.mfsr_asn));
     sm8650::Mfsr15xDetailOutput mfsr_out;
     sm8650::SpatialNeffMap neff_map;
@@ -590,8 +600,8 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     if (cfg->mode == RAW_PIPE_MODE_STANDARD_HDR) {
         auto t_s3 = Clock::now();
         const bool mfsr_active = (want_mfsr_1_5x &&
-                                  !mfsr_out.detail_y_q14.empty() &&
-                                  !mfsr_out.gate_u8.empty() &&
+                                  (mfsr_out.gpu_resident ||
+                                   (!mfsr_out.detail_y_q14.empty() && !mfsr_out.gate_u8.empty())) &&
                                   mfsr_out.out_w == (((img_w * 3) / 2) & ~1) &&
                                   mfsr_out.out_h == (((img_h * 3) / 2) & ~1));
         const int max_dev_w = mfsr_active ? mfsr_out.out_w : img_w;
@@ -676,10 +686,23 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         }
         fcs_log = hp.fcs_strength;
         if (mfsr_active) {
-            hp.mfsr_detail_y_q14 = mfsr_out.detail_y_q14.data();
-            hp.mfsr_gate_u8 = mfsr_out.gate_u8.data();
+            hp.mfsr_detail_y_q14 = mfsr_out.detail_y_q14.empty() ? nullptr : mfsr_out.detail_y_q14.data();
+            hp.mfsr_gate_u8 = mfsr_out.gate_u8.empty() ? nullptr : mfsr_out.gate_u8.data();
             hp.mfsr_w = mfsr_out.out_w;
             hp.mfsr_h = mfsr_out.out_h;
+            hp.mfsr_on_gpu_only = mfsr_out.gpu_resident;
+        }
+        if (handle->opencl_ok) {
+            hp.gpu_post_rcd_fn = [](const sm8650::Stage3PostRcdGpuArgs& gargs, void* ctx) -> bool {
+                auto* m = static_cast<sm8650::HdrPlusMerger*>(ctx);
+                std::string gerr;
+                if (!m->run_stage3_post_rcd_opencl(gargs, &gerr)) {
+                    OPENISP_LOGW("Stage-3 OpenCL post-RCD failed (%s); falling back to CPU", gerr.c_str());
+                    return false;
+                }
+                return true;
+            };
+            hp.gpu_post_rcd_ctx = &handle->merger;
         }
 
         int ow = 0, oh = 0;
@@ -774,7 +797,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s npu_model=%s slot=%d isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f mfsr15=%d(%.1fms) out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] s2_tiles=%zu/%zu n_eff=%.3f[%.2f..%.2f] ccm=%s wb_mode=%d wb_str=%.2f exp_pol=%d roi=%d bv=%.2f l_roi=%.4f dEV=%+.2f cct=%.0f->%.0fK p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
                  "alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
                  img_w, img_h, num_frames, profile_tag, npu_model_tag, active_slot, cfg->isz_mode, cfg->zoom_ratio, eff_dz, fcs_log,
-                 (!mfsr_out.detail_y_q14.empty()) ? 1 : 0, mfsr_out.mfsr_ms,
+                 (mfsr_out.gpu_resident || !mfsr_out.detail_y_q14.empty()) ? 1 : 0, mfsr_out.mfsr_ms,
                  out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b,
                  ks_safe.ramp_start, ks_safe.ramp_end, s2_active_tiles, s2_total_tiles, n_eff, neff_min, neff_max, ccm_name,
                  cfg->wb_mode, cfg->has_wb_strength ? cfg->wb_natural_strength : 0.50f,

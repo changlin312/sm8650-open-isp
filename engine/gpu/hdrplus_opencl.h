@@ -2,6 +2,7 @@
 
 #include "../core/bayer_tiler.h"
 #include "../core/dng_io.h"
+#include "../develop/hdr_iso21496.h"
 #include "opencl_dyn.h"
 
 #include <string>
@@ -19,12 +20,14 @@ struct HdrPlusConfig {
     bool enable_subpixel_mfsr = true;  // Q4: parabolic sub-pixel align + Fourier phase-shift fusion
     bool enable_dpc = true;            // P1: pre-alignment same-color 8-neighbor hot/dead pixel removal
     bool enable_mfsr_1_5x = false;     // 1.5x (27MP, 6000x4500) SNR-gated MFSR detail output
+    bool mfsr_keep_on_gpu = false;     // Skip 81MB GPU->CPU readback when Stage-3 Post-RCD runs on OpenCL
     float mfsr_asn[3] = {0.5f, 1.0f, 0.6f};
 };
 
 struct Mfsr15xDetailOutput {
     int out_w = 0;
     int out_h = 0;
+    bool gpu_resident = false;
     std::vector<int16_t> detail_y_q14; // signed fixed-point (scale 1/16384)
     std::vector<uint8_t> gate_u8;      // SNR + robustness gate [0..255]
     double mfsr_ms = 0.0;
@@ -59,10 +62,15 @@ public:
     HdrPlusMerger(const HdrPlusMerger&) = delete;
     HdrPlusMerger& operator=(const HdrPlusMerger&) = delete;
 
-    // Initialize dynamic OpenCL backend & compile HDR+ kernels (Adreno 750 on device).
-    bool init_opencl(std::string* device_name = nullptr, std::string* err = nullptr);
+    // Initialize dynamic OpenCL backend & compile HDR+ + Stage-3 kernels (with optional binary disk cache).
+    bool init_opencl(std::string* device_name = nullptr,
+                     std::string* err = nullptr,
+                     const std::string& binary_cache_path = "");
     void shutdown_opencl();
     bool is_opencl_ready() const { return cl_ready_; }
+
+    // Execute Stage-3 Post-RCD (Catmull-Rom 1.5x + MFSR Detail + HNCS Display P3 + GainMap + Rotate) on Adreno 750.
+    bool run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& args, std::string* err = nullptr);
 
     // Run HDR+ merge on Adreno 750 OpenCL GPU.
     bool merge_opencl(const std::vector<RawImage>& frames,
@@ -125,8 +133,11 @@ private:
     cl_kernel k_npow_ = nullptr;
     cl_kernel k_wiener_ = nullptr;
     cl_kernel k_unpack_ = nullptr;
+    cl_kernel k_mfsr_tensor_ = nullptr;
     cl_kernel k_mfsr_splat_ = nullptr;
     cl_kernel k_mfsr_detail_ = nullptr;
+    cl_kernel k_s3_catmull_ = nullptr;
+    cl_kernel k_s3_develop_ = nullptr;
     bool cl_ready_ = false;
     std::string device_name_;
 
@@ -151,6 +162,17 @@ private:
     cl_mem d_mfsr_gw_ = nullptr;
     cl_mem d_mfsr_detail_i16_ = nullptr;
     cl_mem d_mfsr_gate_u8_ = nullptr;
+    // Stage-3 Post-RCD reusable GPU output & tiny metadata buffers
+    size_t buf_s3_rcd_bytes_ = 0;
+    size_t buf_s3_rgba_bytes_ = 0;
+    size_t buf_s3_gm_bytes_ = 0;
+    size_t buf_s3_lsc_bytes_ = 0;
+    size_t buf_s3_bx_bytes_ = 0;
+    cl_mem d_s3_rcd_h4_ = nullptr;
+    cl_mem d_s3_rgba_out_ = nullptr;
+    cl_mem d_s3_gm_out_ = nullptr;
+    cl_mem d_s3_lsc_ = nullptr;
+    cl_mem d_s3_base_x_ = nullptr;
     std::vector<cl_mem> ref_pyr_;
     std::vector<cl_mem> alt_pyr_;
     std::vector<int> pyr_h_;

@@ -43,6 +43,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 
+import com.sm8650.openisp.jni.RawPipeNative;
 import com.sm8650.openisp.livephoto.LiveVideoGlPipeline;
 import com.sm8650.openisp.pipeline.BurstJob;
 import com.sm8650.openisp.rawvideo.RawColorScience;
@@ -101,6 +102,11 @@ public final class Camera2Controller {
     private final FloatBuffer[] previewLscPingPong = new FloatBuffer[2];
     private int previewLscIdx = 0;
     private int previewLscCap = 0;
+    private float[] previewLscTmp = null;
+    private final float[] previewBlRaw = new float[4];
+    private final float[] previewBlRggb = new float[4];
+    private final float[] previewAsn = new float[3];
+    private final float[] previewDynCct = new float[9];
     private volatile int previewWbMode = RawColorScience.WB_MODE_ATMOSPHERE;
     private volatile float previewWbStrength = 0.50f;
     private volatile float globalVibrance = 0.0f;
@@ -120,6 +126,8 @@ public final class Camera2Controller {
     private volatile float currentZoom = 1.0f;
     private volatile float displayZoom = 1.0f;
     private volatile boolean isSwitchingCamera = false;
+    private volatile boolean isOpeningCamera = false;
+    private volatile boolean isStarted = false;
     private volatile boolean isCapturingBurst = false;
     private volatile boolean wantAutoCapture = false;
     private volatile TotalCaptureResult lastPreviewResult;
@@ -228,8 +236,8 @@ public final class Camera2Controller {
     private final Map<Long, Image> pendingImages = new ConcurrentHashMap<>();
     private final Map<Long, TotalCaptureResult> pendingResults = new ConcurrentHashMap<>();
 
-    // Reusable DirectByteBuffer pool for burst RAW frames (eliminates 192 MB native alloc/GC per shot)
-    private static final int MAX_POOLED_RAW_BUFS = 16;
+    // Reusable native off-heap DirectByteBuffer pool for burst RAW frames (eliminates 192 MB alloc/GC per shot)
+    private static final int MAX_POOLED_RAW_BUFS = 12;
     private final Object rawPoolLock = new Object();
     private final ArrayDeque<ByteBuffer> rawBufPool = new ArrayDeque<>();
     private int rawBufPoolCap = 0;
@@ -237,7 +245,9 @@ public final class Camera2Controller {
     private ByteBuffer acquireRawBuffer(int totalBytes) {
         synchronized (rawPoolLock) {
             if (rawBufPoolCap != totalBytes) {
-                rawBufPool.clear();
+                while (!rawBufPool.isEmpty()) {
+                    RawPipeNative.nativeFreeDirect(rawBufPool.pollFirst());
+                }
                 rawBufPoolCap = totalBytes;
             }
             ByteBuffer reused = rawBufPool.pollFirst();
@@ -246,18 +256,31 @@ public final class Camera2Controller {
                 return reused;
             }
         }
-        return ByteBuffer.allocateDirect(totalBytes);
+        ByteBuffer nb = RawPipeNative.nativeAllocDirect(totalBytes);
+        return (nb != null) ? nb : ByteBuffer.allocateDirect(totalBytes);
     }
 
     private void releaseRawBuffers(ByteBuffer[] bufs) {
         if (bufs == null) return;
         synchronized (rawPoolLock) {
             for (ByteBuffer b : bufs) {
-                if (b != null && b.capacity() == rawBufPoolCap && rawBufPool.size() < MAX_POOLED_RAW_BUFS) {
+                if (b == null) continue;
+                if (isStarted && b.capacity() == rawBufPoolCap && rawBufPool.size() < MAX_POOLED_RAW_BUFS) {
                     b.clear();
                     rawBufPool.offerLast(b);
+                } else {
+                    RawPipeNative.nativeFreeDirect(b);
                 }
             }
+        }
+    }
+
+    private void clearRawBufPool() {
+        synchronized (rawPoolLock) {
+            while (!rawBufPool.isEmpty()) {
+                RawPipeNative.nativeFreeDirect(rawBufPool.pollFirst());
+            }
+            rawBufPoolCap = 0;
         }
     }
 
@@ -378,6 +401,8 @@ public final class Camera2Controller {
                 try { cameraDevice.close(); } catch (Exception ignored) {}
                 cameraDevice = null;
             }
+            isOpeningCamera = false;
+            clearRawBufPool();
             if (rawReader != null) {
                 try { rawReader.close(); } catch (Exception ignored) {}
                 rawReader = null;
@@ -435,6 +460,8 @@ public final class Camera2Controller {
 
     public void start() {
         if (camThread != null) return;
+        isStarted = true;
+        isOpeningCamera = false;
         camThread = new HandlerThread("OpenISP-Cam", Process.THREAD_PRIORITY_MORE_FAVORABLE);
         camThread.start();
         camHandler = new Handler(camThread.getLooper());
@@ -457,6 +484,8 @@ public final class Camera2Controller {
     }
 
     public void stop() {
+        isStarted = false;
+        isOpeningCamera = false;
         if (camHandler != null) {
             camHandler.removeCallbacks(returnToCafRunnable);
         }
@@ -494,10 +523,7 @@ public final class Camera2Controller {
             pendingResults.clear();
         }
         isCapturingBurst = false;
-        synchronized (rawPoolLock) {
-            rawBufPool.clear();
-            rawBufPoolCap = 0;
-        }
+        clearRawBufPool();
 
         if (camThread != null) {
             camThread.quitSafely();
@@ -568,7 +594,8 @@ public final class Camera2Controller {
     };
 
     private void openCamera() {
-        if (cameraDevice != null || camHandler == null) return;
+        if (!isStarted || cameraDevice != null || isOpeningCamera || camHandler == null) return;
+        isOpeningCamera = true;
         try {
             characteristics = cameraManager.getCameraCharacteristics(cameraId);
             cacheStaticCharacteristics();
@@ -609,6 +636,7 @@ public final class Camera2Controller {
                     minZoom, maxZoom, minAeComp, maxAeComp, aeStepEv);
             cameraManager.openCamera(cameraId, stateCallback, camHandler);
         } catch (Exception e) {
+            isOpeningCamera = false;
             isSwitchingCamera = false;
             Log.e(TAG, "openCamera failed", e);
             listener.onStatus("openCamera failed: " + e.getMessage());
@@ -758,18 +786,25 @@ public final class Camera2Controller {
     private final CameraDevice.StateCallback stateCallback = new CameraDevice.StateCallback() {
         @Override
         public void onOpened(CameraDevice camera) {
+            isOpeningCamera = false;
+            if (!isStarted) {
+                try { camera.close(); } catch (Exception ignored) {}
+                return;
+            }
             cameraDevice = camera;
             createSession();
         }
 
         @Override
         public void onDisconnected(CameraDevice camera) {
+            isOpeningCamera = false;
             camera.close();
             cameraDevice = null;
         }
 
         @Override
         public void onError(CameraDevice camera, int error) {
+            isOpeningCamera = false;
             camera.close();
             cameraDevice = null;
             isSwitchingCamera = false;
@@ -1159,21 +1194,20 @@ public final class Camera2Controller {
                 return;
             }
 
-            // 1. Dynamic black level -> [R, Gr, Gb, B]
-            float[] blRaw = staticBlackLevel.clone();
+            // 1. Dynamic black level -> [R, Gr, Gb, B] (zero per-frame alloc)
+            System.arraycopy(staticBlackLevel, 0, previewBlRaw, 0, 4);
             float[] dynBl = res.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL);
             if (dynBl != null && dynBl.length >= 4) {
-                System.arraycopy(dynBl, 0, blRaw, 0, 4);
+                System.arraycopy(dynBl, 0, previewBlRaw, 0, 4);
             }
-            float[] blRggb = new float[4];
-            mapRaw2x2ToRggb(blRaw, staticCfaId, blRggb);
+            mapRaw2x2ToRggb(previewBlRaw, staticCfaId, previewBlRggb);
 
             // 2. As-shot neutral
-            float[] asn = {0.5f, 1.0f, 0.6f};
+            previewAsn[0] = 0.5f; previewAsn[1] = 1.0f; previewAsn[2] = 0.6f;
             Rational[] ncp = res.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
             if (ncp != null && ncp.length >= 3) {
                 for (int c = 0; c < 3; c++) {
-                    asn[c] = (ncp[c] != null && ncp[c].getDenominator() != 0) ? ncp[c].floatValue() : 1.0f;
+                    previewAsn[c] = (ncp[c] != null && ncp[c].getDenominator() != 0) ? ncp[c].floatValue() : 1.0f;
                 }
             } else {
                 RggbChannelVector gains = res.get(CaptureResult.COLOR_CORRECTION_GAINS);
@@ -1181,13 +1215,12 @@ public final class Camera2Controller {
                     float gr = Math.max(0.1f, gains.getRed());
                     float gg = Math.max(0.1f, 0.5f * (gains.getGreenEven() + gains.getGreenOdd()));
                     float gb = Math.max(0.1f, gains.getBlue());
-                    asn[0] = gg / gr; asn[1] = 1.0f; asn[2] = gg / gb;
+                    previewAsn[0] = gg / gr; previewAsn[1] = 1.0f; previewAsn[2] = gg / gb;
                 }
             }
 
             // 3. Dynamic CCT
-            float[] dynCct = new float[9];
-            readTransformToFloat9(res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM), dynCct);
+            readTransformToFloat9(res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM), previewDynCct);
 
             // 4. Scene BV & ISO
             Integer isoObj = res.get(CaptureResult.SENSOR_SENSITIVITY);
@@ -1198,7 +1231,7 @@ public final class Camera2Controller {
             float sceneBv = (float) (Math.log((apertureF * apertureF) / expSec) / Math.log(2.0)
                     - Math.log(Math.max(1.0, iso / 100.0)) / Math.log(2.0));
 
-            previewColorScience.resolveFrameColor(asn, colorMatrix1, colorMatrix2, dynCct,
+            previewColorScience.resolveFrameColor(previewAsn, colorMatrix1, colorMatrix2, previewDynCct,
                     previewWbMode, previewWbStrength, sceneBv, 0.14f, previewColorParams);
 
             // 5. Optional 17x13 LSC
@@ -1214,12 +1247,14 @@ public final class Camera2Controller {
                     previewLscPingPong[1] = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
                     previewLscCap = count;
                 }
-                float[] tmp = new float[count];
-                lscMap.copyGainFactors(tmp, 0);
+                if (previewLscTmp == null || previewLscTmp.length < count) {
+                    previewLscTmp = new float[count];
+                }
+                lscMap.copyGainFactors(previewLscTmp, 0);
                 FloatBuffer dst = previewLscPingPong[previewLscIdx];
                 previewLscIdx = (previewLscIdx + 1) & 1;
                 dst.position(0);
-                dst.put(tmp, 0, count);
+                dst.put(previewLscTmp, 0, count);
                 dst.position(0);
                 lscBuf = dst;
             }
@@ -1242,7 +1277,7 @@ public final class Camera2Controller {
             float chromaNr = Math.max(0.20f, Math.min(0.75f, 0.20f + 0.11f * isoLog));
             boolean accepted = previewGl.submitRawFrame(
                     planes[0].getBuffer(), planes[0].getRowStride(), img.getTimestamp(),
-                    blRggb, staticWhiteLevel,
+                    previewBlRggb, staticWhiteLevel,
                     previewColorParams.wbGains, previewColorParams.camToBt2020,
                     lscBuf, lscW, lscH,
                     0.56f, chromaNr, 1.00f,
@@ -1672,10 +1707,6 @@ public final class Camera2Controller {
         } catch (Exception e) {
             Log.e(TAG, "captureBurst failed", e);
             isCapturingBurst = false;
-            synchronized (rawPoolLock) {
-                rawBufPool.clear();
-                rawBufPoolCap = 0;
-            }
             startPreviewRepeating();
             listener.onBurstCaptureFailed("captureBurst failed: " + e.getMessage());
             return false;
@@ -1970,10 +2001,6 @@ public final class Camera2Controller {
             burstBuffers = null;
             burstDngTemplate = null;
             isCapturingBurst = false;
-        synchronized (rawPoolLock) {
-            rawBufPool.clear();
-            rawBufPoolCap = 0;
-        }
         }
 
         if (job != null) {

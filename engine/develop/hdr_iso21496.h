@@ -26,6 +26,29 @@ struct AtmosphereWbResult {
     float final_neutral[3] = {0.5f, 1.0f, 0.6f};
 };
 
+struct Stage3PostRcdGpuArgs {
+    const uint16_t* rcd_rgb_h4 = nullptr; // [ch * cw * 4] IEEE-754 FP16 RGBA (A=0)
+    int W = 0, H = 0, cx0 = 0, cy0 = 0, cw = 0, ch = 0;
+    int dev_w = 0, dev_h = 0, out_w = 0, out_h = 0, rot = 0;
+    bool use_mfsr_1_5x = false;
+    int mfsr_cx0 = 0, mfsr_cy0 = 0, mfsr_w = 0, mfsr_h = 0;
+    const float* lsc_map = nullptr;
+    int lsc_w = 0, lsc_h = 0;
+    float inv_wb_r = 1.0f, inv_wb_g = 1.0f, inv_wb_b = 1.0f, hl_pre_thresh = 0.92f;
+    const float* ccm9 = nullptr;
+    float black_floor = 0.0f, inv_bf = 1.0f, exp_scale = 1.0f;
+    const float* base_x_grid = nullptr;
+    int grid_w = 0, grid_h = 0;
+    float shadow_lift_max_gain = 1.0f;
+    float sat_boost_scale = 0.25f, vibrance = 0.0f;
+    bool hdr_on = false;
+    float max_hdr = 1.0f, inv_log2_rmax = 0.0f;
+    uint8_t* out_rgba8 = nullptr;
+    uint8_t* out_gainmap_r8 = nullptr;
+};
+
+using Stage3PostRcdGpuFn = bool (*)(const Stage3PostRcdGpuArgs& args, void* ctx);
+
 struct HdrDevelopParams {
     int width = 0;
     int height = 0;
@@ -62,6 +85,9 @@ struct HdrDevelopParams {
     const uint8_t* mfsr_gate_u8 = nullptr;      // optional 1.5x [mfsr_h * mfsr_w] SNR+robustness gate [0..255]
     int mfsr_w = 0;
     int mfsr_h = 0;
+    bool mfsr_on_gpu_only = false;              // true when MFSR buffers stay resident on GPU (zero 81MB readback)
+    Stage3PostRcdGpuFn gpu_post_rcd_fn = nullptr;
+    void* gpu_post_rcd_ctx = nullptr;
 };
 
 struct HdrGainMapMeta {

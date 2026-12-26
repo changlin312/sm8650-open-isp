@@ -18,6 +18,7 @@ typedef cl_bitfield cl_command_queue_properties;
 typedef uint32_t cl_bool;
 typedef cl_uint cl_platform_info;
 typedef cl_uint cl_device_info;
+typedef cl_uint cl_program_info;
 typedef cl_uint cl_program_build_info;
 typedef intptr_t cl_context_properties;
 
@@ -44,6 +45,8 @@ static constexpr cl_mem_flags CL_MEM_READ_WRITE = (1ULL << 0);
 static constexpr cl_mem_flags CL_MEM_WRITE_ONLY = (1ULL << 1);
 static constexpr cl_mem_flags CL_MEM_READ_ONLY = (1ULL << 2);
 static constexpr cl_mem_flags CL_MEM_COPY_HOST_PTR = (1ULL << 5);
+static constexpr cl_program_info CL_PROGRAM_BINARY_SIZES = 0x1165;
+static constexpr cl_program_info CL_PROGRAM_BINARIES = 0x1166;
 static constexpr cl_program_build_info CL_PROGRAM_BUILD_LOG = 0x1183;
 
 }  // extern "C"
@@ -69,6 +72,9 @@ struct OpenCLApi {
     cl_int (*clEnqueueReadBuffer)(cl_command_queue, cl_mem, cl_bool, size_t, size_t, void*,
                                   cl_uint, const cl_event*, cl_event*) = nullptr;
     cl_program (*clCreateProgramWithSource)(cl_context, cl_uint, const char**, const size_t*, cl_int*) = nullptr;
+    cl_program (*clCreateProgramWithBinary)(cl_context, cl_uint, const cl_device_id*, const size_t*,
+                                            const unsigned char**, cl_int*, cl_int*) = nullptr;
+    cl_int (*clGetProgramInfo)(cl_program, cl_program_info, size_t, void*, size_t*) = nullptr;
     cl_int (*clBuildProgram)(cl_program, cl_uint, const cl_device_id*, const char*,
                              void (*)(cl_program, void*), void*) = nullptr;
     cl_int (*clGetProgramBuildInfo)(cl_program, cl_device_id, cl_program_build_info, size_t, void*, size_t*) = nullptr;

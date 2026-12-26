@@ -40,6 +40,8 @@ bool OpenCLApi::load(std::string* err) {
     clEnqueueWriteBuffer = reinterpret_cast<decltype(clEnqueueWriteBuffer)>(sym("clEnqueueWriteBuffer"));
     clEnqueueReadBuffer = reinterpret_cast<decltype(clEnqueueReadBuffer)>(sym("clEnqueueReadBuffer"));
     clCreateProgramWithSource = reinterpret_cast<decltype(clCreateProgramWithSource)>(sym("clCreateProgramWithSource"));
+    clCreateProgramWithBinary = reinterpret_cast<decltype(clCreateProgramWithBinary)>(sym("clCreateProgramWithBinary"));
+    clGetProgramInfo = reinterpret_cast<decltype(clGetProgramInfo)>(sym("clGetProgramInfo"));
     clBuildProgram = reinterpret_cast<decltype(clBuildProgram)>(sym("clBuildProgram"));
     clGetProgramBuildInfo = reinterpret_cast<decltype(clGetProgramBuildInfo)>(sym("clGetProgramBuildInfo"));
     clReleaseProgram = reinterpret_cast<decltype(clReleaseProgram)>(sym("clReleaseProgram"));

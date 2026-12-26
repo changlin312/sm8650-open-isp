@@ -253,6 +253,12 @@ public final class LivePhotoController {
     private final FloatBuffer[] lscPingPong = new FloatBuffer[2];
     private int lscPingPongIdx = 0;
     private int reusableLscCap = 0;
+    private float[] frameLscTmp = null;
+    private final float[] frameBlRaw2x2 = new float[4];
+    private final float[] frameBlRggb = new float[4];
+    private final float[] frameAsn = new float[3];
+    private final float[] frameDynCct = new float[9];
+    private final float[] frameNp6 = new float[6];
 
     // Unpacked uint16 DirectByteBuffer pool for BurstJob (up to 8 frames = 2 concurrent shots)
     private final Object u16PoolLock = new Object();
@@ -1363,20 +1369,19 @@ public final class LivePhotoController {
             if (planes == null || planes.length == 0) { img.close(); return; }
 
             // 1. Dynamic black level (both raw 2x2 for BurstJob and canonical [R,Gr,Gb,B] for GL)
-            float[] blRaw2x2 = staticBlackLevelRaw2x2.clone();
+            System.arraycopy(staticBlackLevelRaw2x2, 0, frameBlRaw2x2, 0, 4);
             float[] dynBl = res.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL);
             if (dynBl != null && dynBl.length >= 4) {
-                System.arraycopy(dynBl, 0, blRaw2x2, 0, 4);
+                System.arraycopy(dynBl, 0, frameBlRaw2x2, 0, 4);
             }
-            float[] blRggb = staticBlackLevelRggb.clone();
-            mapRaw2x2ToRggb(blRaw2x2, cfaId, blRggb);
+            mapRaw2x2ToRggb(frameBlRaw2x2, cfaId, frameBlRggb);
 
             // 2. As-shot neutral
-            float[] asn = {0.5f, 1.0f, 0.6f};
+            frameAsn[0] = 0.5f; frameAsn[1] = 1.0f; frameAsn[2] = 0.6f;
             Rational[] ncp = res.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
             if (ncp != null && ncp.length >= 3) {
                 for (int c = 0; c < 3; c++) {
-                    asn[c] = (ncp[c] != null && ncp[c].getDenominator() != 0) ? ncp[c].floatValue() : 1.0f;
+                    frameAsn[c] = (ncp[c] != null && ncp[c].getDenominator() != 0) ? ncp[c].floatValue() : 1.0f;
                 }
             } else {
                 RggbChannelVector gains = res.get(CaptureResult.COLOR_CORRECTION_GAINS);
@@ -1384,21 +1389,21 @@ public final class LivePhotoController {
                     float gr = Math.max(0.1f, gains.getRed());
                     float gg = Math.max(0.1f, 0.5f * (gains.getGreenEven() + gains.getGreenOdd()));
                     float gb = Math.max(0.1f, gains.getBlue());
-                    asn[0] = gg / gr; asn[1] = 1.0f; asn[2] = gg / gb;
+                    frameAsn[0] = gg / gr; frameAsn[1] = 1.0f; frameAsn[2] = gg / gb;
                 }
             }
 
             // 3. Dynamic CCT
-            float[] dynCct = new float[9];
-            extractColorTransform(res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM), dynCct);
+            extractColorTransform(res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM), frameDynCct);
 
             // 4. Noise profile & exposure metadata
-            float[] np6 = {1e-4f, 1e-6f, 1e-4f, 1e-6f, 1e-4f, 1e-6f};
+            frameNp6[0] = 1e-4f; frameNp6[1] = 1e-6f; frameNp6[2] = 1e-4f;
+            frameNp6[3] = 1e-6f; frameNp6[4] = 1e-4f; frameNp6[5] = 1e-6f;
             Pair<Double, Double>[] np = res.get(CaptureResult.SENSOR_NOISE_PROFILE);
             if (np != null && np.length >= 3) {
                 for (int c = 0; c < 3; c++) {
-                    np6[c * 2] = np[c].first.floatValue();
-                    np6[c * 2 + 1] = np[c].second.floatValue();
+                    frameNp6[c * 2] = np[c].first.floatValue();
+                    frameNp6[c * 2 + 1] = np[c].second.floatValue();
                 }
             }
             Integer isoObj = res.get(CaptureResult.SENSOR_SENSITIVITY);
@@ -1412,10 +1417,10 @@ public final class LivePhotoController {
                     - Math.log(Math.max(1.0, iso / 100.0)) / Math.log(2.0));
 
             // 5. Color science (Atmosphere WB + EMA)
-            colorScience.resolveFrameColor(asn, colorMatrix1, colorMatrix2, dynCct,
+            colorScience.resolveFrameColor(frameAsn, colorMatrix1, colorMatrix2, frameDynCct,
                     wbMode, wbNaturalStrength, sceneBv, 0.14f, colorParams);
 
-            // 6. Optional 17x13 LSC GainMap
+            // 6. Optional 17x13 LSC GainMap (zero per-frame alloc)
             LensShadingMap lscMap = res.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP);
             int lscW = 0, lscH = 0;
             float[] lscArr = null;
@@ -1429,7 +1434,10 @@ public final class LivePhotoController {
                     lscPingPong[1] = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
                     reusableLscCap = count;
                 }
-                lscArr = new float[count];
+                if (frameLscTmp == null || frameLscTmp.length != count) {
+                    frameLscTmp = new float[count];
+                }
+                lscArr = frameLscTmp;
                 lscMap.copyGainFactors(lscArr, 0);
                 FloatBuffer dst = lscPingPong[lscPingPongIdx];
                 lscPingPongIdx = (lscPingPongIdx + 1) & 1;
@@ -1439,14 +1447,14 @@ public final class LivePhotoController {
                 lscBuf = dst;
             }
 
-            // 7. Push RAW10 frame into 10-slot ref-counted ring pool (~0.6ms memcpy)
+            // 7. Push RAW10 frame into 6-slot ref-counted ring pool (~0.6ms memcpy)
             ByteBuffer rawPlaneBuf = planes[0].getBuffer();
             int rawRowStride = planes[0].getRowStride();
             if (rawRingPool != null) {
                 rawRingPool.pushFrame(
                         rawPlaneBuf, rawRowStride, img.getTimestamp(),
                         iso, expNs, postRawBoost, sceneBv,
-                        blRaw2x2, np6, asn, dynCct, lscArr, lscW, lscH);
+                        frameBlRaw2x2, frameNp6, frameAsn, frameDynCct, lscArr, lscW, lscH);
             }
 
             // 8. Request IDR keyframe every 15 frames (0.5s) for tight ring-buffer slicing
@@ -1467,7 +1475,7 @@ public final class LivePhotoController {
 
             boolean accepted = glPipeline.submitRawFrame(
                     rawPlaneBuf, rawRowStride, img.getTimestamp(),
-                    blRggb, whiteLevel,
+                    frameBlRggb, whiteLevel,
                     colorParams.wbGains, colorParams.camToBt2020,
                     lscBuf, lscW, lscH,
                     exposureGain, chromaNr, satScale,
@@ -1524,7 +1532,17 @@ public final class LivePhotoController {
         closeSessionInternal();
         if (glPipeline != null) { glPipeline.release(); glPipeline = null; }
         if (rawRingPool != null) { rawRingPool.release(); rawRingPool = null; }
+        clearU16Pool();
         if (cameraDevice != null) { try { cameraDevice.close(); } catch (Exception ignored) {} cameraDevice = null; }
+    }
+
+    private void clearU16Pool() {
+        synchronized (u16PoolLock) {
+            while (!u16Pool.isEmpty()) {
+                RawPipeNative.nativeFreeDirect(u16Pool.pollFirst());
+            }
+            u16PoolCap = 0;
+        }
     }
 
     private ByteBuffer acquireU16Buffer(int totalBytes) {
@@ -1547,7 +1565,7 @@ public final class LivePhotoController {
         synchronized (u16PoolLock) {
             for (ByteBuffer b : bufs) {
                 if (b == null) continue;
-                if (b.capacity() == u16PoolCap && u16Pool.size() < 8) {
+                if (started && b.capacity() == u16PoolCap && u16Pool.size() < 8) {
                     b.clear();
                     u16Pool.offerLast(b);
                 } else {

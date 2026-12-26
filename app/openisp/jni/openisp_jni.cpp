@@ -8,6 +8,13 @@
 #include <string>
 #include <vector>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define JNI_USE_NEON 1
+#else
+#define JNI_USE_NEON 0
+#endif
+
 #define JNI_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "OpenISP", __VA_ARGS__)
 #define JNI_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "OpenISP", __VA_ARGS__)
 
@@ -357,7 +364,38 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeUnpackRaw10ToU16(
     for (int y = 0; y < height; ++y) {
         const uint8_t* s = src + static_cast<size_t>(y) * src_row_stride_bytes;
         uint16_t* d = dst + static_cast<size_t>(y) * width;
-        for (int g = 0; g < groups; ++g) {
+        int g = 0;
+#if JNI_USE_NEON
+        // Process 32 pixels (8 groups of 5 bytes = 40 bytes -> 32 uint16) per iteration with ARM NEON
+        const uint8x8_t v_mask3 = vdup_n_u8(0x03u);
+        for (; g + 8 <= groups; g += 8) {
+            uint8_t hi0[8] = {s[0], s[5], s[10], s[15], s[20], s[25], s[30], s[35]};
+            uint8_t hi1[8] = {s[1], s[6], s[11], s[16], s[21], s[26], s[31], s[36]};
+            uint8_t hi2[8] = {s[2], s[7], s[12], s[17], s[22], s[27], s[32], s[37]};
+            uint8_t hi3[8] = {s[3], s[8], s[13], s[18], s[23], s[28], s[33], s[38]};
+            uint8_t lo[8]  = {s[4], s[9], s[14], s[19], s[24], s[29], s[34], s[39]};
+            uint8x8_t v_hi0 = vld1_u8(hi0);
+            uint8x8_t v_hi1 = vld1_u8(hi1);
+            uint8x8_t v_hi2 = vld1_u8(hi2);
+            uint8x8_t v_hi3 = vld1_u8(hi3);
+            uint8x8_t v_lo  = vld1_u8(lo);
+
+            uint16x8_t p0 = vorrq_u16(vshlq_n_u16(vmovl_u8(v_hi0), 2),
+                                      vmovl_u8(vand_u8(v_lo, v_mask3)));
+            uint16x8_t p1 = vorrq_u16(vshlq_n_u16(vmovl_u8(v_hi1), 2),
+                                      vmovl_u8(vand_u8(vshr_n_u8(v_lo, 2), v_mask3)));
+            uint16x8_t p2 = vorrq_u16(vshlq_n_u16(vmovl_u8(v_hi2), 2),
+                                      vmovl_u8(vand_u8(vshr_n_u8(v_lo, 4), v_mask3)));
+            uint16x8_t p3 = vorrq_u16(vshlq_n_u16(vmovl_u8(v_hi3), 2),
+                                      vmovl_u8(vshr_n_u8(v_lo, 6)));
+
+            uint16x8x4_t out4 = {{p0, p1, p2, p3}};
+            vst4q_u16(d, out4);
+            s += 40;
+            d += 32;
+        }
+#endif
+        for (; g < groups; ++g) {
             const uint8_t b0 = s[0];
             const uint8_t b1 = s[1];
             const uint8_t b2 = s[2];

@@ -11,6 +11,13 @@
 #include <sys/resource.h>
 #endif
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define STAGE3_USE_NEON 1
+#else
+#define STAGE3_USE_NEON 0
+#endif
+
 namespace sm8650 {
 
 namespace {
@@ -1054,7 +1061,9 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     compute_centered_crop(W, H, p.digital_zoom, cx0, cy0, cw, ch);
 
     const int rot = ((p.orientation_deg % 360) + 360) % 360;
-    const bool use_mfsr_1_5x = (p.mfsr_detail_y_q14 != nullptr && p.mfsr_gate_u8 != nullptr &&
+    const bool has_mfsr_src = (p.mfsr_on_gpu_only && p.gpu_post_rcd_fn != nullptr) ||
+                              (p.mfsr_detail_y_q14 != nullptr && p.mfsr_gate_u8 != nullptr);
+    const bool use_mfsr_1_5x = (has_mfsr_src &&
                                 p.mfsr_w == (((W * 3) / 2) & ~1) &&
                                 p.mfsr_h == (((H * 3) / 2) & ~1) &&
                                 cw >= 16 && ch >= 16);
@@ -1329,6 +1338,93 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         out_gm.headroom_stops = std::log2(ratio_max);
     }
 
+    // Fast GPU Post-RCD path (Adreno 750 OpenCL):
+    // 5-thread CPU runs exact 12MP RCD+FCS+Defringe -> packs FP16 RGBA (96MB) ->
+    // OpenCL executes 1.5x Catmull-Rom + 5x5 MFSR Detail + HNCS Display P3 + GainMap + Rotate.
+#if STAGE3_USE_NEON && defined(__aarch64__)
+    if (p.gpu_post_rcd_fn != nullptr) {
+        std::vector<uint16_t> rcd_h4(static_cast<size_t>(ch) * cw * 4);
+        const int rcd_threads = std::min<int>(5, std::max<int>(1, ch / 128));
+        auto rcd_worker = [&](int t) {
+            set_bg_thread_priority();
+            const int y0_b = (ch * t) / rcd_threads;
+            const int y1_b = (ch * (t + 1)) / rcd_threads;
+            constexpr int kRcdChunk = 64;
+            std::vector<float> tmp_rgb(static_cast<size_t>(kRcdChunk) * cw * 3);
+            const float32x4_t v_zero = vdupq_n_f32(0.0f);
+            for (int y = y0_b; y < y1_b; y += kRcdChunk) {
+                const int ye = std::min(y1_b, y + kRcdChunk);
+                const int kh = ye - y;
+                rcd_demosaic_wb_band(src, W, H, cfa_id, wb_r, wb_g, wb_b,
+                                     cy0 + y, cy0 + ye, cx0, cx0 + cw,
+                                     tmp_rgb.data(),
+                                     p.fcs_strength, p.fcs_sigma_uv, p.defringe_strength);
+                for (int r = 0; r < kh; ++r) {
+                    const float* srow = tmp_rgb.data() + static_cast<size_t>(r) * cw * 3;
+                    uint16_t* drow = rcd_h4.data() + static_cast<size_t>(y + r) * cw * 4;
+                    int x = 0;
+                    for (; x + 4 <= cw; x += 4) {
+                        float32x4x3_t rgb = vld3q_f32(srow + static_cast<size_t>(x) * 3);
+                        uint16x4x4_t u4;
+                        u4.val[0] = vreinterpret_u16_f16(vcvt_f16_f32(rgb.val[0]));
+                        u4.val[1] = vreinterpret_u16_f16(vcvt_f16_f32(rgb.val[1]));
+                        u4.val[2] = vreinterpret_u16_f16(vcvt_f16_f32(rgb.val[2]));
+                        u4.val[3] = vreinterpret_u16_f16(vcvt_f16_f32(v_zero));
+                        vst4_u16(drow + static_cast<size_t>(x) * 4, u4);
+                    }
+                    for (; x < cw; ++x) {
+                        float tmp4[4] = {srow[x * 3], srow[x * 3 + 1], srow[x * 3 + 2], 0.0f};
+                        uint16x4_t hv = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(tmp4)));
+                        vst1_u16(drow + static_cast<size_t>(x) * 4, hv);
+                    }
+                }
+            }
+        };
+        if (rcd_threads <= 1) {
+            rcd_worker(0);
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(rcd_threads);
+            for (int t = 0; t < rcd_threads; ++t) ths.emplace_back(rcd_worker, t);
+            for (auto& th : ths) th.join();
+        }
+
+        Stage3PostRcdGpuArgs gargs;
+        gargs.rcd_rgb_h4 = rcd_h4.data();
+        gargs.W = W; gargs.H = H;
+        gargs.cx0 = cx0; gargs.cy0 = cy0; gargs.cw = cw; gargs.ch = ch;
+        gargs.dev_w = dev_w; gargs.dev_h = dev_h;
+        gargs.out_w = out_w; gargs.out_h = out_h; gargs.rot = rot;
+        gargs.use_mfsr_1_5x = use_mfsr_1_5x;
+        gargs.mfsr_cx0 = mfsr_cx0; gargs.mfsr_cy0 = mfsr_cy0;
+        gargs.mfsr_w = p.mfsr_w; gargs.mfsr_h = p.mfsr_h;
+        gargs.lsc_map = p.lsc_map; gargs.lsc_w = p.lsc_w; gargs.lsc_h = p.lsc_h;
+        gargs.inv_wb_r = inv_wb_r; gargs.inv_wb_g = inv_wb_g; gargs.inv_wb_b = inv_wb_b;
+        gargs.hl_pre_thresh = hl_pre_thresh;
+        gargs.ccm9 = ccm;
+        gargs.black_floor = black_floor; gargs.inv_bf = inv_bf; gargs.exp_scale = exp_scale;
+        gargs.base_x_grid = base_x_grid.empty() ? nullptr : base_x_grid.data();
+        gargs.grid_w = base_x_grid.empty() ? 0 : grid_w;
+        gargs.grid_h = base_x_grid.empty() ? 0 : grid_h;
+        gargs.shadow_lift_max_gain = shadow_lift_max_gain;
+        gargs.sat_boost_scale = p.sat_boost_scale;
+        gargs.vibrance = p.vibrance;
+        gargs.hdr_on = hdr_on;
+        gargs.max_hdr = max_hdr;
+        gargs.inv_log2_rmax = inv_log2_rmax;
+        gargs.out_rgba8 = out_rgba8;
+        gargs.out_gainmap_r8 = out_gainmap_r8;
+
+        if (p.gpu_post_rcd_fn(gargs, p.gpu_post_rcd_ctx)) {
+            return true;
+        }
+        // Fallback to CPU if GPU path failed (requires CPU MFSR buffers if use_mfsr_1_5x)
+        if (use_mfsr_1_5x && (!p.mfsr_detail_y_q14 || !p.mfsr_gate_u8)) {
+            return false;
+        }
+    }
+#endif
+
     auto eval_wb_pixel = [&](int ly_crop, int lx_crop,
                              float rw, float gw, float bw,
                              float& out_gnorm) -> uint32_t {
@@ -1483,6 +1579,15 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     };
 
     auto* dst_u32 = reinterpret_cast<uint32_t*>(out_rgba8);
+    // Precompute 1.5x -> 1x X coordinate lookup table once (eliminates 27M std::floor/shot)
+    std::vector<int> x1_lut;
+    if (use_mfsr_1_5x) {
+        x1_lut.resize(static_cast<size_t>(dev_w));
+        const float inv_sx_lut = static_cast<float>(cw) / static_cast<float>(dev_w);
+        for (int ox = 0; ox < dev_w; ++ox) {
+            x1_lut[ox] = clamp_i(static_cast<int>(std::floor((ox + 0.5f) * inv_sx_lut)), 0, cw - 1);
+        }
+    }
     // Align thread bands to even rows so 2x2 gainmap blocks never straddle threads;
     // use 5 nice(+2) threads (matches SM8650 5x A720, keeping X4 prime core free for UI/Camera2).
     const int n_half_rows = dev_h / 2;
@@ -1495,8 +1600,8 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
 
         auto write_chunk_rotated = [&](int oy_blk, int ochunk_h,
                                        const float* rgb_ptr, int src_w, bool map_to_1x) {
-            const float inv_s_x = map_to_1x ? (static_cast<float>(cw) / static_cast<float>(dev_w)) : 1.0f;
             const float inv_s_y = map_to_1x ? (static_cast<float>(ch) / static_cast<float>(dev_h)) : 1.0f;
+            const int* x1_ptr = map_to_1x ? x1_lut.data() : nullptr;
             if (rot == 90 || rot == 270) {
                 uint32_t blk[32][32];
                 float gblk[32][32];
@@ -1511,9 +1616,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                                 ? clamp_i(static_cast<int>(std::floor((by + ly + 0.5f) * inv_s_y)), 0, ch - 1)
                                 : (by + ly);
                             for (int lx = 0; lx < bw; ++lx) {
-                                const int lx1 = map_to_1x
-                                    ? clamp_i(static_cast<int>(std::floor((bx + lx + 0.5f) * inv_s_x)), 0, cw - 1)
-                                    : (bx + lx);
+                                const int lx1 = x1_ptr ? x1_ptr[bx + lx] : (bx + lx);
                                 const size_t si = static_cast<size_t>(bx + lx) * 3;
                                 blk[ly][lx] = eval_wb_pixel(ly1, lx1,
                                                             srow[si], srow[si + 1], srow[si + 2],
@@ -1574,7 +1677,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                     uint32_t* d0 = dst_u32 + static_cast<size_t>(dev_h - 1 - y) * ow;
                     uint32_t* d1 = dst_u32 + static_cast<size_t>(dev_h - 2 - y) * ow;
                     for (int x = 0; x < dev_w; ++x) {
-                        const int x1 = map_to_1x ? clamp_i(static_cast<int>(std::floor((x + 0.5f) * inv_s_x)), 0, cw - 1) : x;
+                        const int x1 = x1_ptr ? x1_ptr[x] : x;
                         const size_t si = static_cast<size_t>(x) * 3;
                         d0[dev_w - 1 - x] = eval_wb_pixel(y1_0, x1, s0[si], s0[si + 1], s0[si + 2], gr0[x]);
                         d1[dev_w - 1 - x] = eval_wb_pixel(y1_1, x1, s1[si], s1[si + 1], s1[si + 2], gr1[x]);
@@ -1599,7 +1702,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                     uint32_t* d0 = dst_u32 + static_cast<size_t>(y) * ow;
                     uint32_t* d1 = dst_u32 + static_cast<size_t>(y + 1) * ow;
                     for (int x = 0; x < dev_w; ++x) {
-                        const int x1 = map_to_1x ? clamp_i(static_cast<int>(std::floor((x + 0.5f) * inv_s_x)), 0, cw - 1) : x;
+                        const int x1 = x1_ptr ? x1_ptr[x] : x;
                         const size_t si = static_cast<size_t>(x) * 3;
                         d0[x] = eval_wb_pixel(y1_0, x1, s0[si], s0[si + 1], s0[si + 2], gr0[x]);
                         d1[x] = eval_wb_pixel(y1_1, x1, s1[si], s1[si + 1], s1[si + 2], gr1[x]);
@@ -1631,8 +1734,8 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
             return;
         }
 
-        // 1.5x MFSR strip-tiled Catmull-Rom upsampling + SNR-gated Laplacian detail injection
-        constexpr int kOutChunk = 96; // even & multiple of 32
+        // 1.5x MFSR strip-tiled SEPARABLE Catmull-Rom upsampling + SEPARABLE 5-tap Gaussian + NEON
+        constexpr int kOutChunk = 192; // even & multiple of 32 (halves redundant RCD border overlap)
         const float inv_s = static_cast<float>(cw) / static_cast<float>(dev_w);
         const float inv_sy = static_cast<float>(ch) / static_cast<float>(dev_h);
         auto catmull_weights = [](float t, float w[4]) {
@@ -1643,9 +1746,29 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
             w[2] = 0.5f * t + 2.0f * t2 - 1.5f * t3;
             w[3] = -0.5f * t2 + 0.5f * t3;
         };
+
+        // Precompute horizontal Catmull-Rom tap indices & weights once per band
+        struct HorizTap { int s0, s1, s2, s3; float w0, w1, w2, w3; };
+        std::vector<HorizTap> h_taps(static_cast<size_t>(dev_w));
+        for (int ox = 0; ox < dev_w; ++ox) {
+            const float fx = (ox + 0.5f) * inv_s - 0.5f;
+            const int ix = static_cast<int>(std::floor(fx));
+            float wx[4];
+            catmull_weights(fx - static_cast<float>(ix), wx);
+            h_taps[ox] = {
+                clamp_i(ix - 1, 0, cw - 1) * 3,
+                clamp_i(ix + 0, 0, cw - 1) * 3,
+                clamp_i(ix + 1, 0, cw - 1) * 3,
+                clamp_i(ix + 2, 0, cw - 1) * 3,
+                wx[0], wx[1], wx[2], wx[3]
+            };
+        }
+
         std::vector<float> src_pad_rgb;
+        std::vector<float> horiz_rgb;
         std::vector<float> up_pad_rgb;
         std::vector<float> up_pad_y;
+        std::vector<float> y_blur_h;
         std::vector<float> out_chunk_rgb;
 
         for (int oy_blk = y_start; oy_blk < y_end; oy_blk += kOutChunk) {
@@ -1664,55 +1787,115 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                                  src_pad_rgb.data(),
                                  p.fcs_strength, p.fcs_sigma_uv, p.defringe_strength);
 
+            // Step A: Separable horizontal 4-tap Catmull-Rom (sp_h rows -> dev_w cols)
+            horiz_rgb.resize(static_cast<size_t>(sp_h) * dev_w * 3);
+            for (int sr = 0; sr < sp_h; ++sr) {
+                const float* srow = src_pad_rgb.data() + static_cast<size_t>(sr) * cw * 3;
+                float* drow = horiz_rgb.data() + static_cast<size_t>(sr) * dev_w * 3;
+                for (int ox = 0; ox < dev_w; ++ox) {
+                    const HorizTap& ht = h_taps[ox];
+                    const float* p0 = srow + ht.s0;
+                    const float* p1 = srow + ht.s1;
+                    const float* p2 = srow + ht.s2;
+                    const float* p3 = srow + ht.s3;
+                    float* o = drow + static_cast<size_t>(ox) * 3;
+                    o[0] = ht.w0 * p0[0] + ht.w1 * p1[0] + ht.w2 * p2[0] + ht.w3 * p3[0];
+                    o[1] = ht.w0 * p0[1] + ht.w1 * p1[1] + ht.w2 * p2[1] + ht.w3 * p3[1];
+                    o[2] = ht.w0 * p0[2] + ht.w1 * p1[2] + ht.w2 * p2[2] + ht.w3 * p3[2];
+                }
+            }
+
+            // Step B: Separable vertical 4-tap Catmull-Rom + luma (NEON vectorized)
             up_pad_rgb.resize(static_cast<size_t>(opad_h) * dev_w * 3);
             up_pad_y.resize(static_cast<size_t>(opad_h) * dev_w);
+            const int row_floats = dev_w * 3;
             for (int oy = oy_pad0; oy < oy_pad1; ++oy) {
                 const float fy = (oy + 0.5f) * inv_sy - 0.5f;
                 const int iy = static_cast<int>(std::floor(fy));
                 float wy[4];
                 catmull_weights(fy - static_cast<float>(iy), wy);
-                int r_idx[4];
-                for (int k = 0; k < 4; ++k) {
-                    r_idx[k] = clamp_i(iy - 1 + k, sy_min, sy_max) - sy_min;
-                }
-                const float* rows[4] = {
-                    src_pad_rgb.data() + static_cast<size_t>(r_idx[0]) * cw * 3,
-                    src_pad_rgb.data() + static_cast<size_t>(r_idx[1]) * cw * 3,
-                    src_pad_rgb.data() + static_cast<size_t>(r_idx[2]) * cw * 3,
-                    src_pad_rgb.data() + static_cast<size_t>(r_idx[3]) * cw * 3,
-                };
-                float* dst_row = up_pad_rgb.data() + static_cast<size_t>(oy - oy_pad0) * dev_w * 3;
+                const float* r0 = horiz_rgb.data() + static_cast<size_t>(clamp_i(iy - 1, sy_min, sy_max) - sy_min) * row_floats;
+                const float* r1 = horiz_rgb.data() + static_cast<size_t>(clamp_i(iy + 0, sy_min, sy_max) - sy_min) * row_floats;
+                const float* r2 = horiz_rgb.data() + static_cast<size_t>(clamp_i(iy + 1, sy_min, sy_max) - sy_min) * row_floats;
+                const float* r3 = horiz_rgb.data() + static_cast<size_t>(clamp_i(iy + 2, sy_min, sy_max) - sy_min) * row_floats;
+                float* dst_row = up_pad_rgb.data() + static_cast<size_t>(oy - oy_pad0) * row_floats;
                 float* y_row = up_pad_y.data() + static_cast<size_t>(oy - oy_pad0) * dev_w;
-                for (int ox = 0; ox < dev_w; ++ox) {
-                    const float fx = (ox + 0.5f) * inv_s - 0.5f;
-                    const int ix = static_cast<int>(std::floor(fx));
-                    float wx[4];
-                    catmull_weights(fx - static_cast<float>(ix), wx);
-                    float cr = 0.0f, cg = 0.0f, cb = 0.0f;
-                    for (int ky = 0; ky < 4; ++ky) {
-                        const float* srow = rows[ky];
-                        const float wky = wy[ky];
-                        for (int kx = 0; kx < 4; ++kx) {
-                            const int sx = clamp_i(ix - 1 + kx, 0, cw - 1);
-                            const float w = wky * wx[kx];
-                            cr += w * srow[sx * 3 + 0];
-                            cg += w * srow[sx * 3 + 1];
-                            cb += w * srow[sx * 3 + 2];
-                        }
-                    }
-                    cr = std::max(0.0f, cr);
-                    cg = std::max(0.0f, cg);
-                    cb = std::max(0.0f, cb);
-                    dst_row[ox * 3 + 0] = cr;
-                    dst_row[ox * 3 + 1] = cg;
-                    dst_row[ox * 3 + 2] = cb;
-                    y_row[ox] = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+
+                int fi = 0;
+#if STAGE3_USE_NEON
+                const float32x4_t vw0 = vdupq_n_f32(wy[0]);
+                const float32x4_t vw1 = vdupq_n_f32(wy[1]);
+                const float32x4_t vw2 = vdupq_n_f32(wy[2]);
+                const float32x4_t vw3 = vdupq_n_f32(wy[3]);
+                const float32x4_t vzero = vdupq_n_f32(0.0f);
+                for (; fi + 4 <= row_floats; fi += 4) {
+                    float32x4_t v = vmulq_f32(vld1q_f32(r0 + fi), vw0);
+                    v = vfmaq_f32(v, vld1q_f32(r1 + fi), vw1);
+                    v = vfmaq_f32(v, vld1q_f32(r2 + fi), vw2);
+                    v = vfmaq_f32(v, vld1q_f32(r3 + fi), vw3);
+                    vst1q_f32(dst_row + fi, vmaxq_f32(v, vzero));
+                }
+#endif
+                for (; fi < row_floats; ++fi) {
+                    float v = wy[0] * r0[fi] + wy[1] * r1[fi] + wy[2] * r2[fi] + wy[3] * r3[fi];
+                    dst_row[fi] = v > 0.0f ? v : 0.0f;
+                }
+
+                int ox = 0;
+#if STAGE3_USE_NEON
+                const float32x4_t vkr = vdupq_n_f32(0.2126f);
+                const float32x4_t vkg = vdupq_n_f32(0.7152f);
+                const float32x4_t vkb = vdupq_n_f32(0.0722f);
+                for (; ox + 4 <= dev_w; ox += 4) {
+                    float32x4x3_t rgb = vld3q_f32(dst_row + static_cast<size_t>(ox) * 3);
+                    float32x4_t yv = vfmaq_f32(vfmaq_f32(vmulq_f32(rgb.val[0], vkr), rgb.val[1], vkg), rgb.val[2], vkb);
+                    vst1q_f32(y_row + ox, yv);
+                }
+#endif
+                for (; ox < dev_w; ++ox) {
+                    const size_t si = static_cast<size_t>(ox) * 3;
+                    y_row[ox] = 0.2126f * dst_row[si] + 0.7152f * dst_row[si + 1] + 0.0722f * dst_row[si + 2];
                 }
             }
 
-            // 5x5 Gaussian lowpass on up_pad_y -> inject SNR-gated MFSR Laplacian detail
+            // Step C: Separable horizontal 5-tap Gaussian [1, 4, 6, 4, 1]/16 on up_pad_y (NEON)
+            y_blur_h.resize(static_cast<size_t>(opad_h) * dev_w);
+            for (int py = 0; py < opad_h; ++py) {
+                const float* yr = up_pad_y.data() + static_cast<size_t>(py) * dev_w;
+                float* hr = y_blur_h.data() + static_cast<size_t>(py) * dev_w;
+                for (int ox = 0; ox < std::min(2, dev_w); ++ox) {
+                    hr[ox] = (yr[clamp_i(ox - 2, 0, dev_w - 1)] +
+                              4.0f * yr[clamp_i(ox - 1, 0, dev_w - 1)] +
+                              6.0f * yr[ox] +
+                              4.0f * yr[clamp_i(ox + 1, 0, dev_w - 1)] +
+                              yr[clamp_i(ox + 2, 0, dev_w - 1)]) * 0.0625f;
+                }
+                int ox = 2;
+#if STAGE3_USE_NEON
+                const float32x4_t v4 = vdupq_n_f32(4.0f);
+                const float32x4_t v6 = vdupq_n_f32(6.0f);
+                const float32x4_t v16 = vdupq_n_f32(0.0625f);
+                for (; ox + 4 <= dev_w - 2; ox += 4) {
+                    float32x4_t s = vaddq_f32(vld1q_f32(yr + ox - 2), vld1q_f32(yr + ox + 2));
+                    s = vfmaq_f32(s, vaddq_f32(vld1q_f32(yr + ox - 1), vld1q_f32(yr + ox + 1)), v4);
+                    s = vfmaq_f32(s, vld1q_f32(yr + ox), v6);
+                    vst1q_f32(hr + ox, vmulq_f32(s, v16));
+                }
+#endif
+                for (; ox < dev_w - 2; ++ox) {
+                    hr[ox] = ((yr[ox - 2] + yr[ox + 2]) + 4.0f * (yr[ox - 1] + yr[ox + 1]) + 6.0f * yr[ox]) * 0.0625f;
+                }
+                for (int bx = std::max(2, dev_w - 2); bx < dev_w; ++bx) {
+                    hr[bx] = (yr[clamp_i(bx - 2, 0, dev_w - 1)] +
+                              4.0f * yr[clamp_i(bx - 1, 0, dev_w - 1)] +
+                              6.0f * yr[bx] +
+                              4.0f * yr[clamp_i(bx + 1, 0, dev_w - 1)] +
+                              yr[clamp_i(bx + 2, 0, dev_w - 1)]) * 0.0625f;
+                }
+            }
+
+            // Step D: Separable vertical 5-tap Gaussian + SNR-gated MFSR Laplacian detail injection
             out_chunk_rgb.resize(static_cast<size_t>(ochunk_h) * dev_w * 3);
-            static constexpr float kW5[5] = {1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f, 4.0f / 16.0f, 1.0f / 16.0f};
             for (int r = 0; r < ochunk_h; ++r) {
                 const int oy = oy_blk + r;
                 const int my = clamp_i(mfsr_cy0 + oy, 0, p.mfsr_h - 1);
@@ -1722,20 +1905,14 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                 const float* yc_row = up_pad_y.data() + static_cast<size_t>(oy - oy_pad0) * dev_w;
                 float* out_row = out_chunk_rgb.data() + static_cast<size_t>(r) * dev_w * 3;
 
-                const float* y_nb[5];
-                for (int dy = -2; dy <= 2; ++dy) {
-                    const int py = clamp_i(oy + dy - oy_pad0, 0, opad_h - 1);
-                    y_nb[dy + 2] = up_pad_y.data() + static_cast<size_t>(py) * dev_w;
-                }
+                const float* h0 = y_blur_h.data() + static_cast<size_t>(clamp_i(oy - 2 - oy_pad0, 0, opad_h - 1)) * dev_w;
+                const float* h1 = y_blur_h.data() + static_cast<size_t>(clamp_i(oy - 1 - oy_pad0, 0, opad_h - 1)) * dev_w;
+                const float* h2 = y_blur_h.data() + static_cast<size_t>(clamp_i(oy     - oy_pad0, 0, opad_h - 1)) * dev_w;
+                const float* h3 = y_blur_h.data() + static_cast<size_t>(clamp_i(oy + 1 - oy_pad0, 0, opad_h - 1)) * dev_w;
+                const float* h4 = y_blur_h.data() + static_cast<size_t>(clamp_i(oy + 2 - oy_pad0, 0, opad_h - 1)) * dev_w;
+
                 for (int ox = 0; ox < dev_w; ++ox) {
-                    float y_lp = 0.0f;
-                    for (int dy = 0; dy < 5; ++dy) {
-                        const float* yr = y_nb[dy];
-                        const float wy = kW5[dy];
-                        for (int dx = -2; dx <= 2; ++dx) {
-                            y_lp += (wy * kW5[dx + 2]) * yr[clamp_i(ox + dx, 0, dev_w - 1)];
-                        }
-                    }
+                    const float y_lp = ((h0[ox] + h4[ox]) + 4.0f * (h1[ox] + h3[ox]) + 6.0f * h2[ox]) * 0.0625f;
                     const float y_base = yc_row[ox];
                     const float det_base = y_base - y_lp;
                     const int mx = clamp_i(mfsr_cx0 + ox, 0, p.mfsr_w - 1);

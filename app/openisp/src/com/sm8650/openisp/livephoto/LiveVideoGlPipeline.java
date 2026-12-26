@@ -107,6 +107,101 @@ public final class LiveVideoGlPipeline {
             "    outLin = v;\n" +
             "}\n";
 
+    // Fused Half-Res Pass (for Photo Preview when outW<=rawW/2 & outH<=rawH/2):
+    // Directly reads each 2x2 Bayer quad from uRawTex -> BLC + LSC + WB + Highlight Recovery -> Linear BT.2020.
+    // Eliminates Pass 0 completely and cuts Pass 1 shading & RGBA16F bandwidth by 4x with identical color science.
+    private static final String PASS1_HALF_DEMOSAIC_FRAG =
+            "#version 300 es\n" +
+            "precision highp float;\n" +
+            "precision highp int;\n" +
+            "precision highp usampler2D;\n" +
+            "out vec4 outBt2020;\n" +
+            "uniform usampler2D uRawTex;\n" +
+            "uniform sampler2D uLscTex;\n" +
+            "uniform int uIsRaw10;\n" +
+            "uniform int uCfaId;\n" +
+            "uniform vec4 uBlackLevel;\n" +
+            "uniform float uWhiteLevel;\n" +
+            "uniform int uHasLsc;\n" +
+            "uniform vec2 uSensorSize;\n" +
+            "uniform vec3 uWbGains;\n" +
+            "uniform mat3 uCamToBt2020;\n" +
+            "\n" +
+            "uint fetchDn(int x, int y) {\n" +
+            "    if (uIsRaw10 == 1) {\n" +
+            "        int grp = x >> 2;\n" +
+            "        int rem = x & 3;\n" +
+            "        int bx = grp * 5;\n" +
+            "        uint hi = texelFetch(uRawTex, ivec2(bx + rem, y), 0).r;\n" +
+            "        uint loByte = texelFetch(uRawTex, ivec2(bx + 4, y), 0).r;\n" +
+            "        uint lo = (loByte >> uint(rem * 2)) & 3u;\n" +
+            "        return (hi << 2u) | lo;\n" +
+            "    }\n" +
+            "    return texelFetch(uRawTex, ivec2(x, y), 0).r;\n" +
+            "}\n" +
+            "\n" +
+            "void main() {\n" +
+            "    ivec2 q = ivec2(gl_FragCoord.xy);\n" +
+            "    int bx = q.x * 2;\n" +
+            "    int by = q.y * 2;\n" +
+            "    float d00 = float(fetchDn(bx,     by));\n" +
+            "    float d01 = float(fetchDn(bx + 1, by));\n" +
+            "    float d10 = float(fetchDn(bx,     by + 1));\n" +
+            "    float d11 = float(fetchDn(bx + 1, by + 1));\n" +
+            "    float rDn, grDn, gbDn, bDn;\n" +
+            "    if (uCfaId == 0) { gbDn = d00; bDn = d01; rDn = d10; grDn = d11; }\n" +
+            "    else if (uCfaId == 1) { rDn = d00; grDn = d01; gbDn = d10; bDn = d11; }\n" +
+            "    else if (uCfaId == 2) { grDn = d00; rDn = d01; bDn = d10; gbDn = d11; }\n" +
+            "    else { bDn = d00; gbDn = d01; grDn = d10; rDn = d11; }\n" +
+            "    float rCam  = max(0.0, (rDn  - uBlackLevel.x) / max(1.0, uWhiteLevel - uBlackLevel.x));\n" +
+            "    float grCam = max(0.0, (grDn - uBlackLevel.y) / max(1.0, uWhiteLevel - uBlackLevel.y));\n" +
+            "    float gbCam = max(0.0, (gbDn - uBlackLevel.z) / max(1.0, uWhiteLevel - uBlackLevel.z));\n" +
+            "    float bCam  = max(0.0, (bDn  - uBlackLevel.w) / max(1.0, uWhiteLevel - uBlackLevel.w));\n" +
+            "    vec3 lscRgb = vec3(1.0);\n" +
+            "    if (uHasLsc == 1) {\n" +
+            "        vec2 uv = (vec2(bx, by) + vec2(0.5)) / max(uSensorSize, vec2(1.0));\n" +
+            "        vec4 g = texture(uLscTex, clamp(uv, 0.0, 1.0));\n" +
+            "        float lr = max(0.25, g.r);\n" +
+            "        float lgr = max(0.25, g.g);\n" +
+            "        float lgb = max(0.25, g.b);\n" +
+            "        float lb = max(0.25, g.a);\n" +
+            "        rCam *= lr; grCam *= lgr; gbCam *= lgb; bCam *= lb;\n" +
+            "        lscRgb = vec3(lr, 0.5 * (lgr + lgb), lb);\n" +
+            "    }\n" +
+            "    vec3 rgbWb = vec3(rCam, 0.5 * (grCam + gbCam), bCam) * uWbGains;\n" +
+            "    float maxWb = max(rgbWb.r, max(rgbWb.g, rgbWb.b));\n" +
+            "    if (maxWb > 0.85) {\n" +
+            "        vec3 pre = (rgbWb / max(uWbGains, vec3(1e-4))) / lscRgb;\n" +
+            "        float cr = smoothstep(0.92, 0.985, pre.r);\n" +
+            "        float cg = smoothstep(0.92, 0.985, pre.g);\n" +
+            "        float cb = smoothstep(0.92, 0.985, pre.b);\n" +
+            "        if (cr > 0.0 || cg > 0.0 || cb > 0.0) {\n" +
+            "            float maxCh = maxWb;\n" +
+            "            float cAll = min(cr, min(cg, cb));\n" +
+            "            float rRec = rgbWb.r, gRec = rgbWb.g, bRec = rgbWb.b;\n" +
+            "            if (cg > 0.0) {\n" +
+            "                float gMid = max(rgbWb.g, 0.5 * (rgbWb.r + rgbWb.b));\n" +
+            "                gRec = mix(rgbWb.g, mix(gMid, maxCh, max(cr, cb)), cg);\n" +
+            "            }\n" +
+            "            if (cr > 0.0) {\n" +
+            "                float rTgt = max(rgbWb.r, mix(max(gRec, rgbWb.b), maxCh, cb));\n" +
+            "                rRec = mix(rgbWb.r, rTgt, cr);\n" +
+            "            }\n" +
+            "            if (cb > 0.0) {\n" +
+            "                float bTgt = max(rgbWb.b, mix(max(gRec, rgbWb.r), maxCh, cr));\n" +
+            "                bRec = mix(rgbWb.b, bTgt, cb);\n" +
+            "            }\n" +
+            "            if (cAll > 0.0) {\n" +
+            "                float wl = max(rRec, max(gRec, bRec));\n" +
+            "                rRec = mix(rRec, wl, cAll); gRec = mix(gRec, wl, cAll); bRec = mix(bRec, wl, cAll);\n" +
+            "            }\n" +
+            "            rgbWb = vec3(rRec, gRec, bRec);\n" +
+            "        }\n" +
+            "    }\n" +
+            "    vec3 bt2020 = max(uCamToBt2020 * rgbWb, vec3(0.0));\n" +
+            "    outBt2020 = vec4(bt2020, 1.0);\n" +
+            "}\n";
+
     // Pass 1: Full 4000x3000 Malvar 5x5 Demosaic + Highlight Recovery + WB_Cam -> Linear BT.2020 (D65)
     private static final String PASS1_DEMOSAIC_FRAG =
             "#version 300 es\n" +
@@ -176,38 +271,40 @@ public final class LiveVideoGlPipeline {
             "    }\n" +
             "\n" +
             "    vec3 rgbWb = max(vec3(rCam, gCam, bCam), vec3(0.0)) * uWbGains;\n" +
-            "\n" +
-            "    vec3 invLsc = vec3(1.0);\n" +
-            "    if (uHasLsc == 1) {\n" +
-            "        vec2 uv = vec2(p) / max(uSensorSize, vec2(1.0));\n" +
-            "        vec4 g = texture(uLscTex, clamp(uv, 0.0, 1.0));\n" +
-            "        invLsc = 1.0 / max(vec3(g.r, 0.5 * (g.g + g.b), g.a), vec3(0.25));\n" +
-            "    }\n" +
-            "    vec3 pre = (rgbWb / max(uWbGains, vec3(1e-4))) * invLsc;\n" +
-            "    float cr = smoothstep(0.92, 0.985, pre.r);\n" +
-            "    float cg = smoothstep(0.92, 0.985, pre.g);\n" +
-            "    float cb = smoothstep(0.92, 0.985, pre.b);\n" +
-            "    if (cr > 0.0 || cg > 0.0 || cb > 0.0) {\n" +
-            "        float maxCh = max(rgbWb.r, max(rgbWb.g, rgbWb.b));\n" +
-            "        float cAll = min(cr, min(cg, cb));\n" +
-            "        float rRec = rgbWb.r, gRec = rgbWb.g, bRec = rgbWb.b;\n" +
-            "        if (cg > 0.0) {\n" +
-            "            float gMid = max(rgbWb.g, 0.5 * (rgbWb.r + rgbWb.b));\n" +
-            "            gRec = mix(rgbWb.g, mix(gMid, maxCh, max(cr, cb)), cg);\n" +
+            "    float maxWb = max(rgbWb.r, max(rgbWb.g, rgbWb.b));\n" +
+            "    if (maxWb > 0.85) {\n" +
+            "        vec3 invLsc = vec3(1.0);\n" +
+            "        if (uHasLsc == 1) {\n" +
+            "            vec2 uv = vec2(p) / max(uSensorSize, vec2(1.0));\n" +
+            "            vec4 g = texture(uLscTex, clamp(uv, 0.0, 1.0));\n" +
+            "            invLsc = 1.0 / max(vec3(g.r, 0.5 * (g.g + g.b), g.a), vec3(0.25));\n" +
             "        }\n" +
-            "        if (cr > 0.0) {\n" +
-            "            float rTgt = max(rgbWb.r, mix(max(gRec, rgbWb.b), maxCh, cb));\n" +
-            "            rRec = mix(rgbWb.r, rTgt, cr);\n" +
+            "        vec3 pre = (rgbWb / max(uWbGains, vec3(1e-4))) * invLsc;\n" +
+            "        float cr = smoothstep(0.92, 0.985, pre.r);\n" +
+            "        float cg = smoothstep(0.92, 0.985, pre.g);\n" +
+            "        float cb = smoothstep(0.92, 0.985, pre.b);\n" +
+            "        if (cr > 0.0 || cg > 0.0 || cb > 0.0) {\n" +
+            "            float maxCh = maxWb;\n" +
+            "            float cAll = min(cr, min(cg, cb));\n" +
+            "            float rRec = rgbWb.r, gRec = rgbWb.g, bRec = rgbWb.b;\n" +
+            "            if (cg > 0.0) {\n" +
+            "                float gMid = max(rgbWb.g, 0.5 * (rgbWb.r + rgbWb.b));\n" +
+            "                gRec = mix(rgbWb.g, mix(gMid, maxCh, max(cr, cb)), cg);\n" +
+            "            }\n" +
+            "            if (cr > 0.0) {\n" +
+            "                float rTgt = max(rgbWb.r, mix(max(gRec, rgbWb.b), maxCh, cb));\n" +
+            "                rRec = mix(rgbWb.r, rTgt, cr);\n" +
+            "            }\n" +
+            "            if (cb > 0.0) {\n" +
+            "                float bTgt = max(rgbWb.b, mix(max(gRec, rgbWb.r), maxCh, cr));\n" +
+            "                bRec = mix(rgbWb.b, bTgt, cb);\n" +
+            "            }\n" +
+            "            if (cAll > 0.0) {\n" +
+            "                float wl = max(rRec, max(gRec, bRec));\n" +
+            "                rRec = mix(rRec, wl, cAll); gRec = mix(gRec, wl, cAll); bRec = mix(bRec, wl, cAll);\n" +
+            "            }\n" +
+            "            rgbWb = vec3(rRec, gRec, bRec);\n" +
             "        }\n" +
-            "        if (cb > 0.0) {\n" +
-            "            float bTgt = max(rgbWb.b, mix(max(gRec, rgbWb.r), maxCh, cr));\n" +
-            "            bRec = mix(rgbWb.b, bTgt, cb);\n" +
-            "        }\n" +
-            "        if (cAll > 0.0) {\n" +
-            "            float wl = max(rRec, max(gRec, bRec));\n" +
-            "            rRec = mix(rRec, wl, cAll); gRec = mix(gRec, wl, cAll); bRec = mix(bRec, wl, cAll);\n" +
-            "        }\n" +
-            "        rgbWb = vec3(rRec, gRec, bRec);\n" +
             "    }\n" +
             "\n" +
             "    vec3 bt2020 = max(uCamToBt2020 * rgbWb, vec3(0.0));\n" +
@@ -381,6 +478,9 @@ public final class LiveVideoGlPipeline {
     private final int sensorOrientationDeg;
     private final boolean isFrontCamera;
     private final int rawUploadW;
+    private final boolean halfResDemosaic;
+    private final int rgbW;
+    private final int rgbH;
 
     private HandlerThread glThread;
     private Handler glHandler;
@@ -396,13 +496,14 @@ public final class LiveVideoGlPipeline {
     private boolean isTenBitConfig = false;
     private boolean hasHlgColorspaceExt = false;
 
-    private int progPass0 = 0, progPass1 = 0, progPass2 = 0, progPass3 = 0;
+    private int progPass0 = 0, progPass1 = 0, progPass1Half = 0, progPass2 = 0, progPass3 = 0;
     private int rawTex = 0, lscTex = 0, bayerLinTex = 0, rgbLinTex = 0, hlgOutTex = 0;
     private int fboBayer = 0, fboRgb = 0, fboHlg = 0;
     private int lscTexW = 0, lscTexH = 0;
 
     private int p0Mvp, p0RawTex, p0LscTex, p0IsRaw10, p0CfaId, p0Bl, p0Wl, p0HasLsc, p0SensorSize;
     private int p1Mvp, p1BayerTex, p1LscTex, p1CfaId, p1HasLsc, p1MaxCoord, p1SensorSize, p1Wb, p1Ccm;
+    private int phMvp, phRawTex, phLscTex, phIsRaw10, phCfaId, phBl, phWl, phHasLsc, phSensorSize, phWb, phCcm;
     private int p2Mvp, p2LinTex, p2TexelSize, p2ExpGain, p2ChromaNr, p2SatScale, p2Vibrance;
     private int p3Mvp, p3HlgTex;
 
@@ -411,6 +512,12 @@ public final class LiveVideoGlPipeline {
     private final FloatBuffer texFlipBuf;
     private final float[] identityMvp = new float[16];
     private final float[] colMajorCcm = new float[9];
+    private final float[] prevMvp = new float[16];
+    private final int[] surfSize = new int[2];
+    private final float[][] blSlots = new float[MAX_IN_FLIGHT][4];
+    private final float[][] wbSlots = new float[MAX_IN_FLIGHT][3];
+    private final float[][] ccmSlots = new float[MAX_IN_FLIGHT][9];
+    private final AtomicInteger slotCursor = new AtomicInteger(0);
 
     private volatile int previewViewportW = 1080;
     private volatile int previewViewportH = 1440;
@@ -431,6 +538,11 @@ public final class LiveVideoGlPipeline {
         this.sensorOrientationDeg = sensorOrientationDeg;
         this.isFrontCamera = isFrontCamera;
         this.rawUploadW = isRaw10 ? ((rawW / 4) * 5) : rawW;
+        // Photo viewfinder (outW=1440, outH=1080) fits inside raw/2 (2000x1500): use fused 2x2 quad demosaic
+        // for 4x lower GPU fillrate & bandwidth + cleaner anti-aliasing; Live Photo (2560x1920) stays full-res.
+        this.halfResDemosaic = (outW <= (rawW / 2) && outH <= (rawH / 2));
+        this.rgbW = halfResDemosaic ? (rawW / 2) : rawW;
+        this.rgbH = halfResDemosaic ? (rawH / 2) : rawH;
 
         Matrix.setIdentityM(identityMvp, 0);
         posBuf = makeFloatBuf(QUAD_POS);
@@ -532,9 +644,13 @@ public final class LiveVideoGlPipeline {
             if (cur >= MAX_IN_FLIGHT) return false;
             if (inFlight.compareAndSet(cur, cur + 1)) break;
         }
-        final float[] blCopy = blackLevel4.clone();
-        final float[] wbCopy = wbGains3.clone();
-        final float[] ccmCopy = camToBt2020RowMajor9.clone();
+        final int s = slotCursor.getAndIncrement() & (MAX_IN_FLIGHT - 1);
+        final float[] blCopy = blSlots[s];
+        final float[] wbCopy = wbSlots[s];
+        final float[] ccmCopy = ccmSlots[s];
+        System.arraycopy(blackLevel4, 0, blCopy, 0, 4);
+        System.arraycopy(wbGains3, 0, wbCopy, 0, 3);
+        System.arraycopy(camToBt2020RowMajor9, 0, ccmCopy, 0, 9);
         glHandler.post(() -> {
             try {
                 processFrameOnGlThread(rawBuf, rowStrideBytes, timestampNs,
@@ -562,6 +678,7 @@ public final class LiveVideoGlPipeline {
                 GLES30.glDeleteFramebuffers(fbos.length, fbos, 0);
                 if (progPass0 != 0) GLES30.glDeleteProgram(progPass0);
                 if (progPass1 != 0) GLES30.glDeleteProgram(progPass1);
+                if (progPass1Half != 0) GLES30.glDeleteProgram(progPass1Half);
                 if (progPass2 != 0) GLES30.glDeleteProgram(progPass2);
                 if (progPass3 != 0) GLES30.glDeleteProgram(progPass3);
                 if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
@@ -644,30 +761,45 @@ public final class LiveVideoGlPipeline {
             previewEglSurface = createWindowSurface(previewSurface, true);
         }
 
-        progPass0 = buildProgram(FULLSCREEN_VERT, PASS0_UNPACK_FRAG);
-        progPass1 = buildProgram(FULLSCREEN_VERT, PASS1_DEMOSAIC_FRAG);
+        if (halfResDemosaic) {
+            progPass1Half = buildProgram(FULLSCREEN_VERT, PASS1_HALF_DEMOSAIC_FRAG);
+            phMvp = GLES30.glGetUniformLocation(progPass1Half, "uMvp");
+            phRawTex = GLES30.glGetUniformLocation(progPass1Half, "uRawTex");
+            phLscTex = GLES30.glGetUniformLocation(progPass1Half, "uLscTex");
+            phIsRaw10 = GLES30.glGetUniformLocation(progPass1Half, "uIsRaw10");
+            phCfaId = GLES30.glGetUniformLocation(progPass1Half, "uCfaId");
+            phBl = GLES30.glGetUniformLocation(progPass1Half, "uBlackLevel");
+            phWl = GLES30.glGetUniformLocation(progPass1Half, "uWhiteLevel");
+            phHasLsc = GLES30.glGetUniformLocation(progPass1Half, "uHasLsc");
+            phSensorSize = GLES30.glGetUniformLocation(progPass1Half, "uSensorSize");
+            phWb = GLES30.glGetUniformLocation(progPass1Half, "uWbGains");
+            phCcm = GLES30.glGetUniformLocation(progPass1Half, "uCamToBt2020");
+        } else {
+            progPass0 = buildProgram(FULLSCREEN_VERT, PASS0_UNPACK_FRAG);
+            progPass1 = buildProgram(FULLSCREEN_VERT, PASS1_DEMOSAIC_FRAG);
+
+            p0Mvp = GLES30.glGetUniformLocation(progPass0, "uMvp");
+            p0RawTex = GLES30.glGetUniformLocation(progPass0, "uRawTex");
+            p0LscTex = GLES30.glGetUniformLocation(progPass0, "uLscTex");
+            p0IsRaw10 = GLES30.glGetUniformLocation(progPass0, "uIsRaw10");
+            p0CfaId = GLES30.glGetUniformLocation(progPass0, "uCfaId");
+            p0Bl = GLES30.glGetUniformLocation(progPass0, "uBlackLevel");
+            p0Wl = GLES30.glGetUniformLocation(progPass0, "uWhiteLevel");
+            p0HasLsc = GLES30.glGetUniformLocation(progPass0, "uHasLsc");
+            p0SensorSize = GLES30.glGetUniformLocation(progPass0, "uSensorSize");
+
+            p1Mvp = GLES30.glGetUniformLocation(progPass1, "uMvp");
+            p1BayerTex = GLES30.glGetUniformLocation(progPass1, "uBayerTex");
+            p1LscTex = GLES30.glGetUniformLocation(progPass1, "uLscTex");
+            p1CfaId = GLES30.glGetUniformLocation(progPass1, "uCfaId");
+            p1HasLsc = GLES30.glGetUniformLocation(progPass1, "uHasLsc");
+            p1MaxCoord = GLES30.glGetUniformLocation(progPass1, "uMaxCoord");
+            p1SensorSize = GLES30.glGetUniformLocation(progPass1, "uSensorSize");
+            p1Wb = GLES30.glGetUniformLocation(progPass1, "uWbGains");
+            p1Ccm = GLES30.glGetUniformLocation(progPass1, "uCamToBt2020");
+        }
         progPass2 = buildProgram(FULLSCREEN_VERT, PASS2_DEVELOP_HLG_FRAG);
         progPass3 = buildProgram(FULLSCREEN_VERT, PASS3_BLIT_FRAG);
-
-        p0Mvp = GLES30.glGetUniformLocation(progPass0, "uMvp");
-        p0RawTex = GLES30.glGetUniformLocation(progPass0, "uRawTex");
-        p0LscTex = GLES30.glGetUniformLocation(progPass0, "uLscTex");
-        p0IsRaw10 = GLES30.glGetUniformLocation(progPass0, "uIsRaw10");
-        p0CfaId = GLES30.glGetUniformLocation(progPass0, "uCfaId");
-        p0Bl = GLES30.glGetUniformLocation(progPass0, "uBlackLevel");
-        p0Wl = GLES30.glGetUniformLocation(progPass0, "uWhiteLevel");
-        p0HasLsc = GLES30.glGetUniformLocation(progPass0, "uHasLsc");
-        p0SensorSize = GLES30.glGetUniformLocation(progPass0, "uSensorSize");
-
-        p1Mvp = GLES30.glGetUniformLocation(progPass1, "uMvp");
-        p1BayerTex = GLES30.glGetUniformLocation(progPass1, "uBayerTex");
-        p1LscTex = GLES30.glGetUniformLocation(progPass1, "uLscTex");
-        p1CfaId = GLES30.glGetUniformLocation(progPass1, "uCfaId");
-        p1HasLsc = GLES30.glGetUniformLocation(progPass1, "uHasLsc");
-        p1MaxCoord = GLES30.glGetUniformLocation(progPass1, "uMaxCoord");
-        p1SensorSize = GLES30.glGetUniformLocation(progPass1, "uSensorSize");
-        p1Wb = GLES30.glGetUniformLocation(progPass1, "uWbGains");
-        p1Ccm = GLES30.glGetUniformLocation(progPass1, "uCamToBt2020");
 
         p2Mvp = GLES30.glGetUniformLocation(progPass2, "uMvp");
         p2LinTex = GLES30.glGetUniformLocation(progPass2, "uLinBt2020Tex");
@@ -697,15 +829,17 @@ public final class LiveVideoGlPipeline {
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex);
         setTexLinearClamp();
 
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, bayerLinTex);
-        setTexNearestClamp();
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R16F,
-                rawW, rawH, 0, GLES30.GL_RED, GLES30.GL_HALF_FLOAT, null);
+        if (!halfResDemosaic) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, bayerLinTex);
+            setTexNearestClamp();
+            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R16F,
+                    rawW, rawH, 0, GLES30.GL_RED, GLES30.GL_HALF_FLOAT, null);
+        }
 
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rgbLinTex);
         setTexLinearClamp();
         GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F,
-                rawW, rawH, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null);
+                rgbW, rgbH, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null);
 
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, hlgOutTex);
         setTexLinearClamp();
@@ -715,14 +849,16 @@ public final class LiveVideoGlPipeline {
         int[] fbos = new int[3];
         GLES30.glGenFramebuffers(3, fbos, 0);
         fboBayer = fbos[0]; fboRgb = fbos[1]; fboHlg = fbos[2];
-        attachFbo(fboBayer, bayerLinTex, "fboBayer(R16F)");
+        if (!halfResDemosaic) {
+            attachFbo(fboBayer, bayerLinTex, "fboBayer(R16F)");
+        }
         attachFbo(fboRgb, rgbLinTex, "fboRgb(RGBA16F)");
         attachFbo(fboHlg, hlgOutTex, "fboHlg(RGB10_A2)");
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
 
         Log.i(TAG, String.format(Locale.US,
-                "LIVE_GL_INIT ok 10bit=%b hlgExt=%b fmt=%s raw=%dx%d out=%dx%d cfa=%d",
-                isTenBitConfig, hasHlgColorspaceExt, isRaw10 ? "RAW10" : "RAW16", rawW, rawH, outW, outH, cfaId));
+                "LIVE_GL_INIT ok 10bit=%b hlgExt=%b fmt=%s raw=%dx%d rgb=%dx%d(half=%b) out=%dx%d cfa=%d",
+                isTenBitConfig, hasHlgColorspaceExt, isRaw10 ? "RAW10" : "RAW16", rawW, rawH, rgbW, rgbH, halfResDemosaic, outW, outH, cfaId));
     }
 
     private void attachFbo(int fbo, int tex, String name) {
@@ -775,46 +911,70 @@ public final class LiveVideoGlPipeline {
             }
         }
 
-        // Pass 0
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboBayer);
-        GLES30.glViewport(0, 0, rawW, rawH);
-        GLES30.glUseProgram(progPass0);
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex);
-        GLES30.glUniform1i(p0RawTex, 0);
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex);
-        GLES30.glUniform1i(p0LscTex, 1);
-        GLES30.glUniformMatrix4fv(p0Mvp, 1, false, identityMvp, 0);
-        GLES30.glUniform1i(p0IsRaw10, isRaw10 ? 1 : 0);
-        GLES30.glUniform1i(p0CfaId, cfaId);
-        GLES30.glUniform4f(p0Bl, bl[0], bl[1], bl[2], bl[3]);
-        GLES30.glUniform1f(p0Wl, whiteLevel);
-        GLES30.glUniform1i(p0HasLsc, hasLsc ? 1 : 0);
-        GLES30.glUniform2f(p0SensorSize, Math.max(1, rawW - 1), Math.max(1, rawH - 1));
-        drawQuad(texUnitBuf);
-
-        // Pass 1
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboRgb);
-        GLES30.glViewport(0, 0, rawW, rawH);
-        GLES30.glUseProgram(progPass1);
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, bayerLinTex);
-        GLES30.glUniform1i(p1BayerTex, 0);
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex);
-        GLES30.glUniform1i(p1LscTex, 1);
-        GLES30.glUniformMatrix4fv(p1Mvp, 1, false, identityMvp, 0);
-        GLES30.glUniform1i(p1CfaId, cfaId);
-        GLES30.glUniform1i(p1HasLsc, hasLsc ? 1 : 0);
-        GLES30.glUniform2i(p1MaxCoord, rawW - 1, rawH - 1);
-        GLES30.glUniform2f(p1SensorSize, Math.max(1, rawW - 1), Math.max(1, rawH - 1));
-        GLES30.glUniform3f(p1Wb, wbGains[0], wbGains[1], wbGains[2]);
         colMajorCcm[0] = ccmRowMajor[0]; colMajorCcm[1] = ccmRowMajor[3]; colMajorCcm[2] = ccmRowMajor[6];
         colMajorCcm[3] = ccmRowMajor[1]; colMajorCcm[4] = ccmRowMajor[4]; colMajorCcm[5] = ccmRowMajor[7];
         colMajorCcm[6] = ccmRowMajor[2]; colMajorCcm[7] = ccmRowMajor[5]; colMajorCcm[8] = ccmRowMajor[8];
-        GLES30.glUniformMatrix3fv(p1Ccm, 1, false, colMajorCcm, 0);
-        drawQuad(texUnitBuf);
+
+        if (halfResDemosaic) {
+            // Fused Pass 0+1 at half-res (rawW/2 x rawH/2): 4x lower fillrate & RGBA16F bandwidth
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboRgb);
+            GLES30.glViewport(0, 0, rgbW, rgbH);
+            GLES30.glUseProgram(progPass1Half);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex);
+            GLES30.glUniform1i(phRawTex, 0);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex);
+            GLES30.glUniform1i(phLscTex, 1);
+            GLES30.glUniformMatrix4fv(phMvp, 1, false, identityMvp, 0);
+            GLES30.glUniform1i(phIsRaw10, isRaw10 ? 1 : 0);
+            GLES30.glUniform1i(phCfaId, cfaId);
+            GLES30.glUniform4f(phBl, bl[0], bl[1], bl[2], bl[3]);
+            GLES30.glUniform1f(phWl, whiteLevel);
+            GLES30.glUniform1i(phHasLsc, hasLsc ? 1 : 0);
+            GLES30.glUniform2f(phSensorSize, Math.max(1, rawW - 1), Math.max(1, rawH - 1));
+            GLES30.glUniform3f(phWb, wbGains[0], wbGains[1], wbGains[2]);
+            GLES30.glUniformMatrix3fv(phCcm, 1, false, colMajorCcm, 0);
+            drawQuad(texUnitBuf);
+        } else {
+            // Pass 0
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboBayer);
+            GLES30.glViewport(0, 0, rawW, rawH);
+            GLES30.glUseProgram(progPass0);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex);
+            GLES30.glUniform1i(p0RawTex, 0);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex);
+            GLES30.glUniform1i(p0LscTex, 1);
+            GLES30.glUniformMatrix4fv(p0Mvp, 1, false, identityMvp, 0);
+            GLES30.glUniform1i(p0IsRaw10, isRaw10 ? 1 : 0);
+            GLES30.glUniform1i(p0CfaId, cfaId);
+            GLES30.glUniform4f(p0Bl, bl[0], bl[1], bl[2], bl[3]);
+            GLES30.glUniform1f(p0Wl, whiteLevel);
+            GLES30.glUniform1i(p0HasLsc, hasLsc ? 1 : 0);
+            GLES30.glUniform2f(p0SensorSize, Math.max(1, rawW - 1), Math.max(1, rawH - 1));
+            drawQuad(texUnitBuf);
+
+            // Pass 1
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboRgb);
+            GLES30.glViewport(0, 0, rawW, rawH);
+            GLES30.glUseProgram(progPass1);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, bayerLinTex);
+            GLES30.glUniform1i(p1BayerTex, 0);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex);
+            GLES30.glUniform1i(p1LscTex, 1);
+            GLES30.glUniformMatrix4fv(p1Mvp, 1, false, identityMvp, 0);
+            GLES30.glUniform1i(p1CfaId, cfaId);
+            GLES30.glUniform1i(p1HasLsc, hasLsc ? 1 : 0);
+            GLES30.glUniform2i(p1MaxCoord, rawW - 1, rawH - 1);
+            GLES30.glUniform2f(p1SensorSize, Math.max(1, rawW - 1), Math.max(1, rawH - 1));
+            GLES30.glUniform3f(p1Wb, wbGains[0], wbGains[1], wbGains[2]);
+            GLES30.glUniformMatrix3fv(p1Ccm, 1, false, colMajorCcm, 0);
+            drawQuad(texUnitBuf);
+        }
 
         // Pass 2 (2560x1920 10-bit HLG10 develop)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboHlg);
@@ -851,7 +1011,6 @@ public final class LiveVideoGlPipeline {
         // Pass 3B: 10-bit HLG 4:3 Live Preview SurfaceView
         if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
             if (EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
-                int[] surfSize = new int[2];
                 EGL14.eglQuerySurface(eglDisplay, previewEglSurface, EGL14.EGL_WIDTH, surfSize, 0);
                 EGL14.eglQuerySurface(eglDisplay, previewEglSurface, EGL14.EGL_HEIGHT, surfSize, 1);
                 int vw = surfSize[0] > 0 ? surfSize[0] : previewViewportW;
@@ -868,7 +1027,6 @@ public final class LiveVideoGlPipeline {
                 else sy = viewAspect / contentAspect;
 
                 float dz = previewDigitalZoom;
-                float[] prevMvp = new float[16];
                 Matrix.setIdentityM(prevMvp, 0);
                 Matrix.scaleM(prevMvp, 0, (isFrontCamera ? -sx : sx) * dz, sy * dz, 1f);
                 if (sensorOrientationDeg != 0) {

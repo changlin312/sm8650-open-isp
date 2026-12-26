@@ -45,6 +45,11 @@ import com.sm8650.openisp.video.VideoRecorderController;
 
 import java.io.InputStream;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends ComponentActivity {
     private static final String TAG = "OpenISP";
@@ -69,6 +74,12 @@ public class MainActivity extends ComponentActivity {
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable resetLedRunnable = this::resetLedToSteadyState;
+    private final ExecutorService modeSwitchExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "OpenISP-ModeSwitch");
+        t.setPriority(Thread.NORM_PRIORITY + 1);
+        return t;
+    });
+    private final AtomicInteger modeSwitchGen = new AtomicInteger(0);
 
     private void resetLedToSteadyState() {
         boolean rec = (currentMode == 1 && videoController != null && videoController.isRecording())
@@ -739,70 +750,89 @@ public class MainActivity extends ComponentActivity {
                 rawVideoController.stopRecording();
             }
 
-            // Stop previous mode cleanly before starting target mode
-            if (currentMode == 0 && camera != null) camera.stop();
-            if (currentMode == 1 && videoController != null) videoController.stop();
-            if (currentMode == 2 && rawVideoController != null) rawVideoController.stop();
-            if (currentMode == 3 && livePhotoController != null) livePhotoController.stop();
-
+            final int prevMode = currentMode;
+            final int gen = modeSwitchGen.incrementAndGet();
             currentMode = mode;
             uiState.setCameraMode(mode);
             uiState.setVideoRecording(false);
             uiState.setVideoRecElapsedMs(0L);
 
-            if (mode == 3) {
+            if (mode == 3 || mode == 2) {
                 activeCameraId = Camera2Controller.CAM_MAIN;
                 currentZoom = 1.0f;
                 refreshZoomUi();
-                if (livePhotoController != null) {
-                    livePhotoController.setWbSettings(wbMode, wbStrength);
-                    livePhotoController.setHdrHeadroom(currentHdrHeadroom);
-                    livePhotoController.setMfsr15x(mfsr15xEnabled);
-                    livePhotoController.setFullAiAlpha(fullAiAlpha);
-                    livePhotoController.setExposurePolicy(exposurePolicy);
-                    livePhotoController.applyExposureState(exposureState);
-                    livePhotoController.start();
-                }
+            }
+            if (mode == 3 || mode == 2 || mode == 1) {
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                     requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_CAMERA + 1);
-                }
-            } else if (mode == 2) {
-                activeCameraId = Camera2Controller.CAM_MAIN;
-                currentZoom = 1.0f;
-                refreshZoomUi();
-                if (rawVideoController != null) {
-                    rawVideoController.setCameraId(Camera2Controller.CAM_MAIN);
-                    rawVideoController.setRequestedFps(rawVideoFps);
-                    rawVideoController.setOpenGate(rawOpenGate);
-                    rawVideoController.setBitrateMbps(videoBitrateMbps);
-                    rawVideoController.setWbSettings(wbMode, wbStrength);
-                    rawVideoController.applyExposureState(exposureState);
-                    rawVideoController.start();
-                }
-                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_CAMERA + 1);
-                }
-            } else if (mode == 1) {
-                if (videoController != null) {
-                    videoController.setCameraId(activeCameraId);
-                    videoController.setIspProfile(videoProfile);
-                    videoController.setRequestedFps(videoFps);
-                    videoController.setBitrateMbps(videoBitrateMbps);
-                    videoController.setEisEnabled(videoEis);
-                    videoController.setZoom(currentZoom);
-                    videoController.applyExposureState(exposureState);
-                    videoController.start();
-                }
-                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_CAMERA + 1);
-                }
-            } else {
-                if (camera != null) {
-                    camera.switchCamera(activeCameraId, currentZoom);
-                    camera.start();
                 }
             }
             updateShutterState();
+
+            final String snapCamId = activeCameraId;
+            final float snapZoom = currentZoom;
+            final int snapWbMode = wbMode;
+            final float snapWbStr = wbStrength;
+            final float snapHdr = currentHdrHeadroom;
+            final boolean snapMfsr = mfsr15xEnabled;
+            final boolean snapFullAi = fullAiAlpha;
+            final int snapExpPol = exposurePolicy;
+            final ExposureControlState snapExp = exposureState.copy();
+            final int snapRawFps = rawVideoFps;
+            final boolean snapOpenGate = rawOpenGate;
+            final int snapBitrate = videoBitrateMbps;
+            final String snapVideoProf = videoProfile;
+            final int snapVideoFps = videoFps;
+            final boolean snapVideoEis = videoEis;
+
+            // Offload heavy CameraDevice/EGL/MediaCodec teardown+startup off UI thread
+            modeSwitchExecutor.execute(() -> {
+                if (prevMode == 0 && camera != null) camera.stop();
+                if (prevMode == 1 && videoController != null) videoController.stop();
+                if (prevMode == 2 && rawVideoController != null) rawVideoController.stop();
+                if (prevMode == 3 && livePhotoController != null) livePhotoController.stop();
+
+                if (modeSwitchGen.get() != gen) return;
+
+                if (mode == 3) {
+                    if (livePhotoController != null) {
+                        livePhotoController.setWbSettings(snapWbMode, snapWbStr);
+                        livePhotoController.setHdrHeadroom(snapHdr);
+                        livePhotoController.setMfsr15x(snapMfsr);
+                        livePhotoController.setFullAiAlpha(snapFullAi);
+                        livePhotoController.setExposurePolicy(snapExpPol);
+                        livePhotoController.applyExposureState(snapExp);
+                        livePhotoController.start();
+                    }
+                } else if (mode == 2) {
+                    if (rawVideoController != null) {
+                        rawVideoController.setCameraId(Camera2Controller.CAM_MAIN);
+                        rawVideoController.setRequestedFps(snapRawFps);
+                        rawVideoController.setOpenGate(snapOpenGate);
+                        rawVideoController.setBitrateMbps(snapBitrate);
+                        rawVideoController.setWbSettings(snapWbMode, snapWbStr);
+                        rawVideoController.applyExposureState(snapExp);
+                        rawVideoController.start();
+                    }
+                } else if (mode == 1) {
+                    if (videoController != null) {
+                        videoController.setCameraId(snapCamId);
+                        videoController.setIspProfile(snapVideoProf);
+                        videoController.setRequestedFps(snapVideoFps);
+                        videoController.setBitrateMbps(snapBitrate);
+                        videoController.setEisEnabled(snapVideoEis);
+                        videoController.setZoom(snapZoom);
+                        videoController.applyExposureState(snapExp);
+                        videoController.start();
+                    }
+                } else {
+                    if (camera != null) {
+                        camera.switchCamera(snapCamId, snapZoom);
+                        camera.start();
+                    }
+                }
+                runOnUiThread(MainActivity.this::updateShutterState);
+            });
         }
     };
 
@@ -1506,29 +1536,41 @@ public class MainActivity extends ComponentActivity {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
             return;
         }
-        if (currentMode == 3) {
-            if (livePhotoController != null) livePhotoController.start();
-        } else if (currentMode == 2) {
-            if (rawVideoController != null) rawVideoController.start();
-        } else if (currentMode == 1) {
-            if (videoController != null) videoController.start();
-        } else {
-            if (camera != null) camera.start();
-        }
+        final int resumeGen = modeSwitchGen.incrementAndGet();
+        final int targetMode = currentMode;
+        modeSwitchExecutor.execute(() -> {
+            if (modeSwitchGen.get() != resumeGen) return;
+            if (targetMode == 3) {
+                if (livePhotoController != null) livePhotoController.start();
+            } else if (targetMode == 2) {
+                if (rawVideoController != null) rawVideoController.start();
+            } else if (targetMode == 1) {
+                if (videoController != null) videoController.start();
+            } else {
+                if (camera != null) camera.start();
+            }
+        });
     }
 
     @Override
     protected void onPause() {
         if (orientationListener != null) orientationListener.disable();
-        if (livePhotoController != null) livePhotoController.stop();
-        if (rawVideoController != null) rawVideoController.stop();
-        if (videoController != null) videoController.stop();
-        if (camera != null) camera.stop();
+        modeSwitchGen.incrementAndGet();
+        Future<?> f = modeSwitchExecutor.submit(() -> {
+            if (livePhotoController != null) livePhotoController.stop();
+            if (rawVideoController != null) rawVideoController.stop();
+            if (videoController != null) videoController.stop();
+            if (camera != null) camera.stop();
+        });
+        try {
+            f.get(3000, TimeUnit.MILLISECONDS);
+        } catch (Exception ignored) {}
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
+        modeSwitchExecutor.shutdownNow();
         if (captureQueue != null) captureQueue.shutdown();
         if (lastThumbBmp != null && !lastThumbBmp.isRecycled()) {
             lastThumbBmp.recycle();

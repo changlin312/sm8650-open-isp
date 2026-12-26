@@ -183,43 +183,47 @@ public final class RawVideoGlPipeline {
             "    }\n" +
             "\n" +
             "    vec3 rgbWb = max(vec3(rCam, gCam, bCam), vec3(0.0)) * uWbGains;\n" +
+            "    float maxWb = max(rgbWb.r, max(rgbWb.g, rgbWb.b));\n" +
             "\n" +
             "    // Chroma-aware highlight recovery (matches hdr_iso21496.cpp reconstruct_highlight_wb)\n" +
-            "    vec3 invLsc = vec3(1.0);\n" +
-            "    if (uHasLsc == 1) {\n" +
-            "        vec2 uv = (uCropOrigin + vec2(outP)) / max(uSensorSize, vec2(1.0));\n" +
-            "        vec4 g = texture(uLscTex, clamp(uv, 0.0, 1.0));\n" +
-            "        invLsc = 1.0 / max(vec3(g.r, 0.5 * (g.g + g.b), g.a), vec3(0.25));\n" +
-            "    }\n" +
-            "    vec3 pre = (rgbWb / max(uWbGains, vec3(1e-4))) * invLsc;\n" +
-            "    float cr = smoothstep(0.92, 0.985, pre.r);\n" +
-            "    float cg = smoothstep(0.92, 0.985, pre.g);\n" +
-            "    float cb = smoothstep(0.92, 0.985, pre.b);\n" +
-            "    if (cr > 0.0 || cg > 0.0 || cb > 0.0) {\n" +
-            "        float maxCh = max(rgbWb.r, max(rgbWb.g, rgbWb.b));\n" +
-            "        float cAll = min(cr, min(cg, cb));\n" +
-            "        float rRec = rgbWb.r;\n" +
-            "        float gRec = rgbWb.g;\n" +
-            "        float bRec = rgbWb.b;\n" +
-            "        if (cg > 0.0) {\n" +
-            "            float gMid = max(rgbWb.g, 0.5 * (rgbWb.r + rgbWb.b));\n" +
-            "            gRec = mix(rgbWb.g, mix(gMid, maxCh, max(cr, cb)), cg);\n" +
+            "    // Early-out skips uLscTex sampling & division for ~90% unsaturated pixels (exact parity).\n" +
+            "    if (maxWb > 0.85) {\n" +
+            "        vec3 invLsc = vec3(1.0);\n" +
+            "        if (uHasLsc == 1) {\n" +
+            "            vec2 uv = (uCropOrigin + vec2(outP)) / max(uSensorSize, vec2(1.0));\n" +
+            "            vec4 g = texture(uLscTex, clamp(uv, 0.0, 1.0));\n" +
+            "            invLsc = 1.0 / max(vec3(g.r, 0.5 * (g.g + g.b), g.a), vec3(0.25));\n" +
             "        }\n" +
-            "        if (cr > 0.0) {\n" +
-            "            float rTgt = max(rgbWb.r, mix(max(gRec, rgbWb.b), maxCh, cb));\n" +
-            "            rRec = mix(rgbWb.r, rTgt, cr);\n" +
+            "        vec3 pre = (rgbWb / max(uWbGains, vec3(1e-4))) * invLsc;\n" +
+            "        float cr = smoothstep(0.92, 0.985, pre.r);\n" +
+            "        float cg = smoothstep(0.92, 0.985, pre.g);\n" +
+            "        float cb = smoothstep(0.92, 0.985, pre.b);\n" +
+            "        if (cr > 0.0 || cg > 0.0 || cb > 0.0) {\n" +
+            "            float maxCh = maxWb;\n" +
+            "            float cAll = min(cr, min(cg, cb));\n" +
+            "            float rRec = rgbWb.r;\n" +
+            "            float gRec = rgbWb.g;\n" +
+            "            float bRec = rgbWb.b;\n" +
+            "            if (cg > 0.0) {\n" +
+            "                float gMid = max(rgbWb.g, 0.5 * (rgbWb.r + rgbWb.b));\n" +
+            "                gRec = mix(rgbWb.g, mix(gMid, maxCh, max(cr, cb)), cg);\n" +
+            "            }\n" +
+            "            if (cr > 0.0) {\n" +
+            "                float rTgt = max(rgbWb.r, mix(max(gRec, rgbWb.b), maxCh, cb));\n" +
+            "                rRec = mix(rgbWb.r, rTgt, cr);\n" +
+            "            }\n" +
+            "            if (cb > 0.0) {\n" +
+            "                float bTgt = max(rgbWb.b, mix(max(gRec, rgbWb.r), maxCh, cr));\n" +
+            "                bRec = mix(rgbWb.b, bTgt, cb);\n" +
+            "            }\n" +
+            "            if (cAll > 0.0) {\n" +
+            "                float wl = max(rRec, max(gRec, bRec));\n" +
+            "                rRec = mix(rRec, wl, cAll);\n" +
+            "                gRec = mix(gRec, wl, cAll);\n" +
+            "                bRec = mix(bRec, wl, cAll);\n" +
+            "            }\n" +
+            "            rgbWb = vec3(rRec, gRec, bRec);\n" +
             "        }\n" +
-            "        if (cb > 0.0) {\n" +
-            "            float bTgt = max(rgbWb.b, mix(max(gRec, rgbWb.r), maxCh, cr));\n" +
-            "            bRec = mix(rgbWb.b, bTgt, cb);\n" +
-            "        }\n" +
-            "        if (cAll > 0.0) {\n" +
-            "            float wl = max(rRec, max(gRec, bRec));\n" +
-            "            rRec = mix(rRec, wl, cAll);\n" +
-            "            gRec = mix(gRec, wl, cAll);\n" +
-            "            bRec = mix(bRec, wl, cAll);\n" +
-            "        }\n" +
-            "        rgbWb = vec3(rRec, gRec, bRec);\n" +
             "    }\n" +
             "\n" +
             "    // WB Camera RGB -> Linear BT.2020 (D65)\n" +
@@ -448,6 +452,12 @@ public final class RawVideoGlPipeline {
     private final FloatBuffer texFlipBuf;
     private final float[] identityMvp = new float[16];
     private final float[] colMajorCcm = new float[9];
+    private final float[] prevMvp = new float[16];
+    private final int[] surfSize = new int[2];
+    private final float[][] blSlots = new float[MAX_IN_FLIGHT][4];
+    private final float[][] wbSlots = new float[MAX_IN_FLIGHT][3];
+    private final float[][] ccmSlots = new float[MAX_IN_FLIGHT][9];
+    private final AtomicInteger slotCursor = new AtomicInteger(0);
 
     private volatile int previewViewportW = 1080;
     private volatile int previewViewportH = 1920;
@@ -594,9 +604,13 @@ public final class RawVideoGlPipeline {
             if (cur >= MAX_IN_FLIGHT) return false;
             if (inFlight.compareAndSet(cur, cur + 1)) break;
         }
-        final float[] blCopy = blackLevel4.clone();
-        final float[] wbCopy = wbGains3.clone();
-        final float[] ccmCopy = camToBt2020RowMajor9.clone();
+        final int s = slotCursor.getAndIncrement() & (MAX_IN_FLIGHT - 1);
+        final float[] blCopy = blSlots[s];
+        final float[] wbCopy = wbSlots[s];
+        final float[] ccmCopy = ccmSlots[s];
+        System.arraycopy(blackLevel4, 0, blCopy, 0, 4);
+        System.arraycopy(wbGains3, 0, wbCopy, 0, 3);
+        System.arraycopy(camToBt2020RowMajor9, 0, ccmCopy, 0, 9);
         glHandler.post(() -> {
             try {
                 processFrameOnGlThread(rawBuf, rowStrideBytes, timestampNs,
@@ -942,7 +956,6 @@ public final class RawVideoGlPipeline {
         // Pass 3B: Blit 10-bit HLG to live SurfaceView preview (portrait aspect-locked, zero stretch)
         if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
             if (EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
-                int[] surfSize = new int[2];
                 EGL14.eglQuerySurface(eglDisplay, previewEglSurface, EGL14.EGL_WIDTH, surfSize, 0);
                 EGL14.eglQuerySurface(eglDisplay, previewEglSurface, EGL14.EGL_HEIGHT, surfSize, 1);
                 int vw = surfSize[0] > 0 ? surfSize[0] : previewViewportW;
@@ -958,7 +971,6 @@ public final class RawVideoGlPipeline {
                 if (viewAspect > contentAspect) sx = contentAspect / viewAspect;
                 else sy = viewAspect / contentAspect;
 
-                float[] prevMvp = new float[16];
                 Matrix.setIdentityM(prevMvp, 0);
                 Matrix.scaleM(prevMvp, 0, isFrontCamera ? -sx : sx, sy, 1f);
                 if (sensorOrientationDeg != 0) {

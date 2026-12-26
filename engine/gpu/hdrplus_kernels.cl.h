@@ -944,10 +944,70 @@ inline void sample_bayer_4ch_pixel(__global const float* frame4, int plane, int 
     *out_color3 = col3;
 }
 
+// Precompute anisotropic Gaussian covariance tensor (m_xx, m_xy, m_yy) + luma on half-res grid (hp x wp).
+// Eliminates 9x redundant 144-read structure tensor + atan2/cos/sin work in 27MP mfsr_splat_1_5x.
+__kernel void mfsr_structure_tensor_1_5x(
+    __global const float* d_ref_luma0,
+    int hp,
+    int wp,
+    __global float4* out_tensor)
+{
+    int lx = get_global_id(0);
+    int ly = get_global_id(1);
+    if (lx >= wp || ly >= hp) return;
+
+    float l_c = d_ref_luma0[ly * wp + lx];
+    float jxx = 0.0f, jyy = 0.0f, jxy = 0.0f;
+    for (int gy = -1; gy <= 1; ++gy) {
+        int sy = clamp(ly + gy, 0, hp - 1);
+        int sym = clamp(sy - 1, 0, hp - 1);
+        int syp = clamp(sy + 1, 0, hp - 1);
+        for (int gx = -1; gx <= 1; ++gx) {
+            int sx = clamp(lx + gx, 0, wp - 1);
+            int sxm = clamp(sx - 1, 0, wp - 1);
+            int sxp = clamp(sx + 1, 0, wp - 1);
+            float dx_v = 0.5f * (d_ref_luma0[sy * wp + sxp] - d_ref_luma0[sy * wp + sxm]);
+            float dy_v = 0.5f * (d_ref_luma0[syp * wp + sx] - d_ref_luma0[sym * wp + sx]);
+            jxx += dx_v * dx_v;
+            jyy += dy_v * dy_v;
+            jxy += dx_v * dy_v;
+        }
+    }
+    jxx *= (1.0f / 9.0f);
+    jyy *= (1.0f / 9.0f);
+    jxy *= (1.0f / 9.0f);
+
+    float tr = jxx + jyy;
+    float diff = jxx - jyy;
+    float disc = sqrt(max(diff * diff + 4.0f * jxy * jxy, 0.0f));
+    float lam1 = 0.5f * (tr + disc);
+    float lam2 = 0.5f * (tr - disc);
+    float aniso = clamp((lam1 - lam2) / (lam1 + lam2 + 1e-6f), 0.0f, 1.0f);
+    float detail_str = clamp(lam1 / (lam1 + 2e-4f), 0.0f, 1.0f);
+    float strength = aniso * detail_str;
+
+    float theta = 0.5f * atan2(2.0f * jxy, diff);
+    float nx_e = native_cos(theta);
+    float ny_e = native_sin(theta);
+    float tx_e = -ny_e;
+    float ty_e = nx_e;
+
+    float s_perp = 0.58f - 0.26f * strength;
+    float s_par  = 0.58f + 0.27f * strength;
+    float inv_vp = 0.5f / (s_perp * s_perp);
+    float inv_va = 0.5f / (s_par * s_par);
+
+    float m_xx = inv_vp * nx_e * nx_e + inv_va * tx_e * tx_e;
+    float m_xy = inv_vp * nx_e * ny_e + inv_va * tx_e * ty_e;
+    float m_yy = inv_vp * ny_e * ny_e + inv_va * ty_e * ty_e;
+
+    out_tensor[ly * wp + lx] = (float4)(m_xx, m_xy, m_yy, l_c);
+}
+
 __kernel void mfsr_splat_1_5x(
     __global const float* d_ref_4ch,
     __global const float* d_alt_stack,
-    __global const float* d_ref_luma0,
+    __global const float4* d_mfsr_tensor,
     __global const int* d_shifts_dy,
     __global const int* d_shifts_dx,
     __global const float* d_shifts_sub_dy,
@@ -979,51 +1039,28 @@ __kernel void mfsr_splat_1_5x(
     float rx = ((float)ox + 0.5f) * inv_scale - 0.5f;
     float ry = ((float)oy + 0.5f) * inv_scale - 0.5f;
 
-    // 1. Structure tensor anisotropy from reference half-res luma (d_ref_luma0)
+    // 1. Bilinearly sample precomputed structure tensor (m_xx, m_xy, m_yy, l_c) from half-res grid
     float lx = rx * 0.5f;
     float ly = ry * 0.5f;
-    float l_c = sample_luma0(d_ref_luma0, hp, wp, ly, lx);
-    float jxx = 0.0f, jyy = 0.0f, jxy = 0.0f;
-    for (int gy = -1; gy <= 1; ++gy) {
-        for (int gx = -1; gx <= 1; ++gx) {
-            float sx_l = lx + (float)gx;
-            float sy_l = ly + (float)gy;
-            float dx_v = 0.5f * (sample_luma0(d_ref_luma0, hp, wp, sy_l, sx_l + 1.0f) -
-                                 sample_luma0(d_ref_luma0, hp, wp, sy_l, sx_l - 1.0f));
-            float dy_v = 0.5f * (sample_luma0(d_ref_luma0, hp, wp, sy_l + 1.0f, sx_l) -
-                                 sample_luma0(d_ref_luma0, hp, wp, sy_l - 1.0f, sx_l));
-            jxx += dx_v * dx_v;
-            jyy += dy_v * dy_v;
-            jxy += dx_v * dy_v;
-        }
-    }
-    jxx *= (1.0f / 9.0f);
-    jyy *= (1.0f / 9.0f);
-    jxy *= (1.0f / 9.0f);
+    float clx = clamp(lx, 0.0f, (float)(wp - 1));
+    float cly = clamp(ly, 0.0f, (float)(hp - 1));
+    int lx0 = (int)floor(clx);
+    int ly0 = (int)floor(cly);
+    int lx1 = min(lx0 + 1, wp - 1);
+    int ly1 = min(ly0 + 1, hp - 1);
+    float lwx = clx - (float)lx0;
+    float lwy = cly - (float)ly0;
+    float4 t00 = d_mfsr_tensor[ly0 * wp + lx0];
+    float4 t01 = d_mfsr_tensor[ly0 * wp + lx1];
+    float4 t10 = d_mfsr_tensor[ly1 * wp + lx0];
+    float4 t11 = d_mfsr_tensor[ly1 * wp + lx1];
+    float4 tens = (t00 * (1.0f - lwx) + t01 * lwx) * (1.0f - lwy) +
+                  (t10 * (1.0f - lwx) + t11 * lwx) * lwy;
 
-    float tr = jxx + jyy;
-    float diff = jxx - jyy;
-    float disc = sqrt(max(diff * diff + 4.0f * jxy * jxy, 0.0f));
-    float lam1 = 0.5f * (tr + disc);
-    float lam2 = 0.5f * (tr - disc);
-    float aniso = clamp((lam1 - lam2) / (lam1 + lam2 + 1e-6f), 0.0f, 1.0f);
-    float detail_str = clamp(lam1 / (lam1 + 2e-4f), 0.0f, 1.0f);
-    float strength = aniso * detail_str;
-
-    float theta = 0.5f * atan2(2.0f * jxy, diff);
-    float nx_e = cos(theta);
-    float ny_e = sin(theta);
-    float tx_e = -ny_e;
-    float ty_e = nx_e;
-
-    float s_perp = 0.58f - 0.26f * strength;
-    float s_par  = 0.58f + 0.27f * strength;
-    float inv_vp = 0.5f / (s_perp * s_perp);
-    float inv_va = 0.5f / (s_par * s_par);
-
-    float m_xx = inv_vp * nx_e * nx_e + inv_va * tx_e * tx_e;
-    float m_xy = inv_vp * nx_e * ny_e + inv_va * tx_e * ty_e;
-    float m_yy = inv_vp * ny_e * ny_e + inv_va * ty_e * ty_e;
+    float m_xx = tens.x;
+    float m_xy = tens.y;
+    float m_yy = tens.z;
+    float l_c  = tens.w;
 
     // Tile coordinates for bilinear flow interpolation in 4ch space
     float tx_f = clamp(lx / (float)tile_stride - 0.5f, 0.0f, (float)(nx - 1));
@@ -1038,6 +1075,7 @@ __kernel void mfsr_splat_1_5x(
     int plane = hp * wp;
     int tile_plane = ny * nx;
     float var_l = max(noise_a * max(l_c, 0.0f) + noise_b, 1e-7f) * 0.25f;
+    float inv_5var = 1.0f / (5.0f * var_l);
 
     float num0 = 0.0f, num1 = 0.0f, num2 = 0.0f;
     float den0 = 0.0f, den1 = 0.0f, den2 = 0.0f;
@@ -1083,7 +1121,7 @@ __kernel void mfsr_splat_1_5x(
                                    frame4[2 * plane + aidx] + frame4[3 * plane + aidx]);
             float diff2 = (alt_l - l_c) * (alt_l - l_c);
             float excess = max(diff2 - 2.5f * var_l, 0.0f);
-            ri = exp(-excess / (5.0f * var_l));
+            ri = native_exp(-excess * inv_5var);
         }
         wsum_rob += ri;
         if (ri < 0.02f) continue;
@@ -1100,7 +1138,7 @@ __kernel void mfsr_splat_1_5x(
                 int nbx = clamp(ix0 + dx, 0, img_w - 1);
                 float ddx = (float)nbx - sx;
                 float dist2 = ddx * ddx * m_xx + 2.0f * ddx * ddy * m_xy + ddy * ddy * m_yy;
-                float w_k = exp(-dist2) * ri;
+                float w_k = native_exp(-dist2) * ri;
                 float val = 0.0f;
                 int col3 = 1;
                 sample_bayer_4ch_pixel(frame4, plane, wp, nby, nbx, cfa_id, &val, &col3);
@@ -1121,6 +1159,8 @@ __kernel void mfsr_splat_1_5x(
     out_gw[oidx] = (float2)(g_v, wsum_rob);
 }
 
+// Local-memory separable 5x5 Gaussian [1,4,6,4,1]/16 + SNR gate (16x16 WG, 16x less global DRAM bandwidth).
+// Work-group size MUST be (16, 16); global size MUST be padded to multiples of 16.
 __kernel void mfsr_detail_gate_1_5x(
     __global const float* in_y,
     __global const float2* in_gw,
@@ -1131,31 +1171,51 @@ __kernel void mfsr_detail_gate_1_5x(
     __global short* out_detail_i16,
     __global uchar* out_gate_u8)
 {
+    int lx = get_local_id(0);
+    int ly = get_local_id(1);
+    int tid = ly * 16 + lx;
+    int base_x = get_group_id(0) * 16 - 2;
+    int base_y = get_group_id(1) * 16 - 2;
+
+    __local float2 smem[20][20];
+    __local float2 hmem[20][16];
+
+    // Cooperative load of 20x20 (y, g) tile into local memory (~1.56 global loads/px vs 25 before)
+    for (int i = tid; i < 400; i += 256) {
+        int ty = i / 20;
+        int tx = i - ty * 20;
+        int sy = clamp(base_y + ty, 0, out_h - 1);
+        int sx = clamp(base_x + tx, 0, out_w - 1);
+        int idx = sy * out_w + sx;
+        smem[ty][tx] = (float2)(in_y[idx], in_gw[idx].x);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Separable horizontal 5-tap [1, 4, 6, 4, 1]/16
+    for (int ty = ly; ty < 20; ty += 16) {
+        float2 s0 = smem[ty][lx + 0];
+        float2 s1 = smem[ty][lx + 1];
+        float2 s2 = smem[ty][lx + 2];
+        float2 s3 = smem[ty][lx + 3];
+        float2 s4 = smem[ty][lx + 4];
+        hmem[ty][lx] = ((s0 + s4) + 4.0f * (s1 + s3) + 6.0f * s2) * 0.0625f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
     int ox = get_global_id(0);
     int oy = get_global_id(1);
     if (ox >= out_w || oy >= out_h) return;
 
-    // Separable-equivalent 5x5 Gaussian-like lowpass (weights [1, 4, 6, 4, 1]/16)
-    const float w5[5] = { 1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f, 4.0f / 16.0f, 1.0f / 16.0f };
-    float y_lp = 0.0f;
-    float g_lp = 0.0f;
-    for (int dy = -2; dy <= 2; ++dy) {
-        int sy = clamp(oy + dy, 0, out_h - 1);
-        float wy = w5[dy + 2];
-        for (int dx = -2; dx <= 2; ++dx) {
-            int sx = clamp(ox + dx, 0, out_w - 1);
-            float w = wy * w5[dx + 2];
-            int idx = sy * out_w + sx;
-            y_lp += w * in_y[idx];
-            g_lp += w * in_gw[idx].x;
-        }
-    }
+    // Separable vertical 5-tap [1, 4, 6, 4, 1]/16
+    float2 lp = ((hmem[ly + 0][lx] + hmem[ly + 4][lx]) +
+                 4.0f * (hmem[ly + 1][lx] + hmem[ly + 3][lx]) +
+                 6.0f * hmem[ly + 2][lx]) * 0.0625f;
 
     int cidx = oy * out_w + ox;
-    float y_c = in_y[cidx];
+    float y_c = smem[ly + 2][lx + 2].x;
     float2 gw_c = in_gw[cidx];
-    float detail_y = y_c - y_lp;
-    float detail_g_abs = fabs(gw_c.x - g_lp);
+    float detail_y = y_c - lp.x;
+    float detail_g_abs = fabs(gw_c.x - lp.y);
 
     float sigma_mf = sqrt(max(noise_a * max(gw_c.x, 0.0f) + noise_b, 1e-8f) / max(gw_c.y, 1.0f));
     float snr = detail_g_abs / (sigma_mf * 1.2f + 1e-5f);
