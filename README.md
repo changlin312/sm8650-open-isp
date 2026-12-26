@@ -17,12 +17,19 @@
 
 ---
 
-## 核心特性（当前 `main`）
+## 核心特性（当前 `main` · `v1.5.0` / `Color Science v4.0`）
 
-1. **真实、自然、零 AI 脑补**：多帧对齐、傅里叶维纳融合与亚像素多帧超分（MFSR）均为纯物理确定性算法；AI 仅用于 L1/L2 回归保真型 RAW 降噪（`PMRID_HP3_ELD_v1` + 2.0× ISZ 专属 `PMRID_HP3_ISZ_v1`，双模型共享 `ION_ZERO_COPY` 上下文，`0 ms` 零开销切换）。
-2. **`1.5× (27MP)` 手持亚像素多帧超分（默认 `<1.99×` 自动启用）**：Adreno 750 OpenCL 结构张量各向异性核多帧重建 + SNR 门控拉普拉斯高频替换（`lap_hf +10.8% ~ +12.4%`、零彩噪增长），在 `1.0× ~ 1.99×` 变焦下输出 `4500×6000`（`1.5×` 变焦下直出 `3996×3000`），切至 `≥ 2.0× ISZ` / 超广 / 前摄时无感切回 `12M`。
-3. **Google HDR+ Auto-ETTR + 全局主体锚定测光 + 人眼色适应自然白平衡 + 2.3 EV Ultra HDR**：自动根据亮度/ISO 实施全帧一致欠曝保护高光（最高 `-1.50 EV`，零跨曝光鬼影）；Stage 3 采用**纯全局单标量 ROI 测光**（人脸 > 点按 > 中心 35%，默认关闭局部暗部提亮并收敛额外饱和度，完整保留真实光影反差）、**CIE 1960 `tanh` 软饱和自然白平衡**（暖光去黄绿琥珀补偿，支持 App 顶部 `WB:自然 / WB:还原` 快捷切换）、色度感知高光重建、紫边消除与物理软拐点 **ISO 21496-1 Gain Map**（默认 `2.3 EV`）。
-4. **独立 App（`com.sm8650.openisp`）**：支持 `27M / 12M` 切换、`0.7× / 1.0× / 2.0× ISZ` 独立镜头控制、专业手动（ISO / 快门 / EV）、点按测光对焦、后台双槽零拷贝异步处理、可选 16-bit DNG 保存，以及独立**相机与显影设置页**（JPEG `Q85–Q100` 质量调节、HDR 余量、白平衡/测光策略、连拍帧数、NPU 混合策略与一键恢复默认）。
+1. **四独立模式 + 统一 10-bit HLG10 RAW-to-GPU 取景预览**：
+   - **拍照**：Adreno 750 OpenCL 多帧对齐/维纳融合 + `1.5× (27MP)` 手持亚像素多帧超分 + Hexagon HTP v75 `W8A16` 保真降噪（`PMRID_HP3_ELD_v1` / `PMRID_HP3_ISZ_v1` 双上下文 `ION_ZERO_COPY` 零开销切换）+ Stage-3 Display P3 **ISO 21496-1 Ultra HDR JPEG**（默认 `2.3 EV`）与可选 16-bit DNG。
+   - **实况（4:3 Open Gate Live Photo / Android Motion Photo v2）**：底层持续运行 `4000×3000 RAW10 @ 30fps`，维护 3 秒共享 `HEVC Main10 HLG10 (2560×1920)` + 48kHz 立体声 AAC 环形 GOP 缓存与 6 槽 Off-Heap 引用计数 RAW10 帧池；支持 **1.5s 内重叠连拍零拷贝复用**、延迟 12MP Ultra HDR 封面算图（30.14fps 零丢帧）、总体积控在 **< 10 MB**（实测 `~8.0 MiB`），ColorOS 相册 / Google Photos / 小红书原生识别。
+   - **视频（4:3 Open Gate RAW-to-GPU）**：默认 4:3 Open Gate `3840×2880`（支持热切 16:9 4K），绕过原厂 ISP 锐化涂抹，Adreno 750 GLES 3.2 Full-FP16 实时显影为 **10-bit HLG10 HEVC Main10（60–240 Mbps）** + 48kHz 立体声 AAC。
+   - **快速视频**：ISP 4K60 HLG10 低功耗直出（关锐化/最小降噪）。
+2. **Color Science v4.0 & 所见即所得预览**：
+   - **Google HDR+ Auto-ETTR + 全局主体锚定测光**（人脸 > 点按 > 平滑中心高斯几何均值，`<1%` 点光源免疫）+ **CIE 1960 `tanh` 软饱和自然白平衡**（支持 `0.00–1.00` 氛围强度滑块与 `WB 自然 / WB 还原` 快捷切换）。
+   - **全局保色相自然饱和度（Vibrance `0.00–1.00`，步进 `0.05`）**：同步作用于拍照、实况与视频三模式，优先提振低饱和色彩、保护肤色，并在 Display P3 / BT.2020 色域边缘实施等比钳位确保 **0° 色相偏移**。
+   - **v4.0 专项色彩校准**：浅黄木纹去微绿提纯 + 浅青蓝海水 `0.30` 定标青绿回正与通透明度微提；拍照/实况/视频三模式共享统一 **10-bit HLG10 HNCS** 取景预览与成片反差/饱和度对齐。
+3. **独立 App（`com.sm8650.openisp`，Gradle + Compose + `mochi-compose`）**：
+   - 哈苏 `#F26E22` 专业交互（`0.7× / 1× / 2× / 5×` 镜头切换、ISO/快门/EV 刻度拨盘、双轴水平仪、非遮挡机身状态 LED 指示灯、缩略图默认优先以 Google Photos 打开）与独立相机显影设置页。
 
 ---
 
@@ -34,8 +41,9 @@
 | **M3** | Phase 2A–2D | `W8A16` HTP v75 编译 + C++17 引擎 + OpenCL 并行 FFT / 2-slot ION 加速（端到端 `~1.34–1.56 s`） | 已完成（`v0.3.0`–`v0.5.0`） |
 | **M4** | Phase 3A/3B & 多摄 | 独立 App `com.sm8650.openisp`、RCD 去马赛克、HNCS Display P3 + ISO 21496-1 Ultra HDR、`2.0× ISZ` & `0.7× UW` 标定 | 已完成（`v0.6.0`–`v0.9.0`） |
 | **M5** | IQ 专项 Q1–Q4 & 27MP MFSR & P0–P2 精调 | `PMRID_HP3_ISZ_v1`、高光重建+紫边消除、EV100 Auto-ETTR、27MP MFSR、空间 $N_{\text{eff}}(x,y)$ + ELD SNR 融合、8 邻域 DPC、Stage-3 软肩/夜景反差保护与 JPEG Q92 | 已完成（`v1.1.0`） |
-| **M5+** | 全局测光曝光、自然氛围白平衡与零裁剪边缘去杂色 | 纯全局 ROI 锚定测光（人脸/点按/中心、`<1%` 点光源免疫、夜景 `BV` 衰减、关闭局部提亮+克制饱和度）、CIE 1960 `tanh` 软饱和自然白平衡 + 暖琥珀去黄绿补偿、App `WB:自然 / WB:还原` 切换、Stage-1/3 零裁剪边缘杂色根治（24/24 单测 PASS） | 已完成（**当前 `main` `v1.2.1`**） |
-| **M6** | Phase 3C / 3D | SpectraLab 胶片模拟模式、基础录像模式（`VIDEO`） | 待推进 |
+| **M5+** | 全局测光曝光、自然氛围白平衡与零裁剪边缘去杂色 | 纯全局 ROI 锚定测光、CIE 1960 `tanh` 自然白平衡 + 氛围强度滑块、Stage-1/3 零裁剪边缘杂色根治、`mochi-compose` 哈苏 UI 重构 | 已完成（`v1.2.0`–`v1.4.1`） |
+| **M6** | 4:3 Open Gate RAW 视频、10-bit HLG10 实况照片与 Color Science v4.0 | 4:3 Open Gate 10-bit HLG10 RAW-to-GPU 视频、Android Motion Photo v2 实况（12MP Ultra HDR + 2560×1920 HLG10 HEVC `<10 MB` + 30fps 零掉帧重叠连拍）、三模式统一 HLG10 预览、全局保色相 Vibrance 与 v4.0 木纹/青蓝定标 | 已完成（**当前 `main` `v1.5.0`**） |
+| **M7** | App 性能专项优化 & Phase 3C 胶片模拟 | 端侧耗时/内存/功耗/启动与切模式流畅度系统性优化、SpectraLab 胶片模拟 | 推进中 |
 
 ---
 
@@ -69,7 +77,7 @@ sm8650-open-isp/
 ├── research/                 # PC 端离线盲测、HP3/UW ELD 标定微调与 MFSR 原型
 ├── engine/                   # 端侧 C++/OpenCL/QNN 引擎（api / core / gpu / npu / develop / cli / tests）
 ├── app/
-│   ├── openisp/              # 独立计算摄影 App（com.sm8650.openisp，零 Gradle 极速构建）
+│   ├── openisp/              # 独立计算摄影 App（com.sm8650.openisp，Gradle + Compose + mochi-compose）
 │   └── raw_burst_capture/    # 标定与采图专用 Camera2 工具（com.sm8650.rawburst）
 ├── third_party/              # 上游开源项目清单与引用策略
 ├── manifests/                # SDK 版本（QAIRT/NDK/CMake）、权重 SHA256 与 1.0x/2.0x/0.7x 噪声标定 JSON

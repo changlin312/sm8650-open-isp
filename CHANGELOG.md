@@ -5,9 +5,35 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
 ## [Unreleased]
 
 ### Planned
-- **Phase 3D (`VIDEO` stream)** & **Phase 3C (`SpectraLab` Film Simulation)**:
-  - Minimal Camera2 + `MediaRecorder` / hardware-encoded `VIDEO` mode wired to the new `拍照 / 视频` UI slot.
-  - Film simulation mode reusing **SpectraLab** (Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette).
+- **M7 — App Performance Optimization**: End-to-end latency, memory footprint, GPU/NPU scheduling, cold-start, and mode-switch profiling & optimization.
+- **Phase 3C (`SpectraLab` Film Simulation)**: Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette.
+
+## [1.5.0] - 2026-12-27
+
+### Added & Improved
+- **4:3 Open Gate RAW10 Live Photo Mode (`feat/og-live-photo`, 4th independent mode 「实况」)**:
+  - **Android Motion Photo Format 1.0 (v2) + Ultra HDR Muxer** ([MotionPhotoMuxer.java](app/openisp/src/com/sm8650/openisp/livephoto/MotionPhotoMuxer.java)): Rewrites Primary `APP1 XMP` (`GCamera:MotionPhoto="1"`, `Container:Directory` in strict `Primary → GainMap → MotionPhoto` order) while precisely patching `APP2 MPF` offsets so Ultra HDR `GainMap` (`hasGainmap=true`) remains 100% intact across ColorOS Gallery, Google Photos, and Xiaohongshu.
+  - **Zero-Conflict Overlapping Rapid Capture**: 6-slot JNI Off-Heap ref-counted `4000×3000 RAW10` ring pool ([Raw10RingPool.java](app/openisp/src/com/sm8650/openisp/livephoto/Raw10RingPool.java)) + shared continuous `HEVC Main10 HLG10` (`2560×1920`, `12 Mbps`, 0.5s IDR cadence) + 48kHz Stereo AAC circular GOP buffer ([EncodedRingBuffer.java](app/openisp/src/com/sm8650/openisp/livephoto/EncodedRingBuffer.java)). Supports back-to-back shutter presses within 1.5s with zero-copy packet sharing and zero OOM.
+  - **Zero-Stutter Deferred 12MP Cover Pipeline**: Locks Live Photo cover to 12MP (`4000×3000` Ultra HDR, `~1.47s`) and defers OpenCL/NPU cover compute until active 1.5s post-roll finishes, eliminating mid-clip GPU contention (`max frame gap: 232.4 ms → 33.3 ms`, `92/92` frames at `30.14 fps`) while keeping total single-file size under **10 MB** (verified **`7.97 MiB` / `8.35 MB`**).
+- **Unified 10-bit HLG10 RAW-to-GPU Preview & Preview-to-Photo Parity**:
+  - Upgraded Photo mode ([Camera2Controller.java](app/openisp/src/com/sm8650/openisp/camera/Camera2Controller.java)) to render via the same 10-bit HLG10 HNCS RAW-to-GPU pipeline (`1080×1440` 4:3 viewport, digital/ISZ zoom preview scaling, live Atmosphere/Restore WB sync) as Live Photo and 4:3 Open Gate Video.
+  - Aligned GPU preview filmic blend (`74/26`) and base midtone saturation (`1.00 + midtone gate` with `0.78×` skin protection) with Stage-3 C++ output for WYSIWYG color consistency.
+- **Color Science v4.0 (`885bdef`) & Global Hue-Preserving Natural Vibrance**:
+  - Added global **Natural Vibrance (`0.00–1.00`, step `0.05`, default `0.00`)** slider in [SettingsActivity.kt](app/openisp/src/com/sm8650/openisp/ui/SettingsActivity.kt) affecting Photo, Live Photo, and Video: boosts muted colors, protects skin tones (`0.55×`), and clamps scalar gain against `[0, 1]` gamut bounds for **0° hue shift** at Display P3 / BT.2020 gamut edges.
+  - Refined pale yellow-wood purity (tightened foliage guard to `g > 1.06 * r` + restrained `-2.2%` yellow-green cleanup) and calibrated light cyan-aqua (`0.30` baked `+0.084 G / -0.114 B` hue rotation + restrained airy lightness lift) across Stage-3 C++ and GPU pipelines.
+- **Gallery UX**: Default thumbnail viewer in [MainActivity.java](app/openisp/src/com/sm8650/openisp/ui/MainActivity.java) now opens **Google Photos** (`com.google.android.apps.photos`) with graceful system fallback.
+
+### Fixed
+- **Mode-Switch Preview Freeze (`实况 ↔ 视频`)**: Initialized `surfaceWidth/surfaceHeight` from `SurfaceHolder.getSurfaceFrame()` in `start()` across `Camera2Controller`, `LivePhotoController`, and `RawVideoRecorderController`, eliminating the deadlock when switching between modes sharing identical `1080×1440` surface buffers.
+- **`ImageReader` `maxImages` Crash During Live Burst**: Increased `rawReader` slots to `8`, tightened pending image cap to `3`, and added safe `IllegalStateException` recovery in `LivePhotoController.onRawImageAvailable()`.
+
+## [1.4.2] - 2026-12-27
+
+### Added & Improved
+- **4:3 Open Gate RAW-to-GPU 10-bit HLG10 Video & Fast ISP-Bypass 4K60 Video** (`d864aa7`..`738374c`):
+  - Added `RawVideoRecorderController`, `RawVideoGlPipeline`, and `RawColorScience` for clean-room 4:3 Open Gate (`3840×2880`, hot-switchable to 16:9 4K) 10-bit HLG10 HEVC Main10 video calibrated to ITU-R BT.2408 reference white (`+15%` exposure anchor tuning) with 48kHz Stereo AAC.
+  - Added `VideoRecorderController` for ISP-bypass 4K60 HLG10 fast video mode.
+  - Replaced save Toast popups with a non-blocking camera-body status LED indicator (`RAW` orange / `PROC` cyan / `REC` red / `SAVED` emerald).
 
 ## [1.4.1] - 2026-12-26
 
