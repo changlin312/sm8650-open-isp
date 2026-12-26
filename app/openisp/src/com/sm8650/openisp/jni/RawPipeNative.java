@@ -54,6 +54,7 @@ public final class RawPipeNative {
             float hdrHeadroomStops,
             float postRawBoost,
             int wbMode,
+            float wbStrength,
             int exposurePolicy,
             int roiType,
             float[] roiRect,

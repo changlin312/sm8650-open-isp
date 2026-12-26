@@ -69,6 +69,8 @@ typedef struct {
     size_t ext_gainmap_cap;
     // Global subject-anchored metering & atmosphere WB
     int32_t wb_mode;                // 0 = ATMOSPHERE (default), 1 = RESTORE (100% AWB), 2 = DAYLIGHT (5200K)
+    int32_t has_wb_strength;        // 1 = use wb_natural_strength ([0,1]); 0 = default 0.50f
+    float wb_natural_strength;      // [0.0, 1.0], step 0.05 (0.50 = default)
     int32_t exposure_policy;        // 0 = GLOBAL_ROI (default, pure global), 1 = LEGACY_BASELINE, 2 = MANUAL_LOCK
     int32_t roi_type;               // 0 = CENTER, 1 = TAP, 2 = FACE
     float roi_rect[4];              // normalized [left, top, right, bottom] in cropped frame

@@ -9,6 +9,12 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
   - Film simulation mode reusing **SpectraLab** (Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette, unified GLES preview & final pass).
   - Minimal Camera2 + `MediaRecorder` `VIDEO` slot.
 
+## [1.3.2] - 2026-12-26
+
+### Added
+- **Configurable Natural WB Atmosphere Strength Slider (`feat/wb-strength-slider`)**:
+  - Added `wb_natural_strength` (`0.00–1.00`, step `0.05`, default `0.50` matching v3 calibration) end-to-end across Stage-3 (`hdr_iso21496.{h,cpp}`), C API (`raw_pipe_api.{h,cpp}`), JNI, `OpenIspSettings`, and `SettingsActivity` with live readout, `0.25 / 0.50 / 0.75 / 1.00` quick presets, auto-dimming when `还原 (AWB)` is selected, and reset-to-defaults support (`TEST 22` verified `0.00 -> AWB identity`, `0.50 -> 3161K`, `1.00 -> ~3336K`; 24/24 PASS).
+
 ## [1.3.1] - 2026-12-26
 
 ### Improved

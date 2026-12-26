@@ -86,7 +86,8 @@ public class MainActivity extends Activity {
     private float currentHdrHeadroom = HDR_STOPS_OPTIONS[0];
     private boolean fullAiAlpha = false;
     private boolean saveDng = false;
-    private int wbMode = 0;         // 0=氛围 (default), 1=还原 (AWB), 2=日光 (5200K)
+    private int wbMode = 0;         // 0=自然 (default), 1=还原 (AWB)
+    private float wbStrength = 0.50f; // [0.00, 1.00], step 0.05
     private int exposurePolicy = 0; // 0=全局ROI (default), 1=旧基线 (A/B via intent)
     private boolean mfsr15xEnabled = true;
     private int jpegQuality = 92;
@@ -170,6 +171,7 @@ public class MainActivity extends Activity {
             }
         }
         wbMode = OpenIspSettings.getWbMode(this);
+        wbStrength = OpenIspSettings.getWbStrength(this);
         exposurePolicy = OpenIspSettings.getExpPolicy(this);
         currentFrames = OpenIspSettings.getBurstFrames(this);
         frameOptionIdx = 0;
@@ -307,6 +309,9 @@ public class MainActivity extends Activity {
             } else {
                 wbMode = Math.max(0, Math.min(2, intent.getIntExtra("wb_mode", wbMode)));
             }
+        }
+        if (intent.hasExtra("wb_strength")) {
+            wbStrength = Math.max(0.0f, Math.min(1.0f, intent.getFloatExtra("wb_strength", wbStrength)));
         }
         if (intent.hasExtra("exp_policy")) {
             exposurePolicy = Math.max(0, Math.min(2, intent.getIntExtra("exp_policy", exposurePolicy)));
@@ -989,7 +994,7 @@ public class MainActivity extends Activity {
         float aHi = fullAiAlpha ? 1.0f : 0.15f;
         int framesToShoot = resolveBurstFrames();
         if (camera.triggerBurstCapture(framesToShoot, aSh, aHi, currentHdrHeadroom, saveDng,
-                isMfsr15xEffective(), wbMode, exposurePolicy)) {
+                isMfsr15xEffective(), wbMode, wbStrength, exposurePolicy)) {
             updateShutterState();
         }
     }

@@ -32,6 +32,7 @@ public final class BurstJob {
     public final float hdrHeadroomStops;
     public final float postRawBoost;
     public final int wbMode;
+    public final float wbStrength;
     public final int exposurePolicy;
     public final int roiType;
     public final float[] roiRect;
@@ -78,7 +79,7 @@ public final class BurstJob {
                 cfaId, iso, exposureNs, zoomRatio, displayZoom, iszActive, profileSlot, cameraId,
                 digitalCropZoom, asShotNeutral, colorMatrix1, colorMatrix2, colorCorrectionTransform,
                 lscMapBuf, lscW, lscH, orientationDeg, alphaShadow, alphaHighlight, hdrHeadroomStops,
-                postRawBoost, 0, 0, 0, new float[]{0.325f, 0.325f, 0.675f, 0.675f}, 6.0f,
+                postRawBoost, 0, 0.50f, 0, 0, new float[]{0.325f, 0.325f, 0.675f, 0.675f}, 6.0f,
                 saveDng, true, dngTemplateBytes, captureTimeMs, null);
     }
 
@@ -112,6 +113,7 @@ public final class BurstJob {
             float hdrHeadroomStops,
             float postRawBoost,
             int wbMode,
+            float wbStrength,
             int exposurePolicy,
             int roiType,
             float[] roiRect,
@@ -150,6 +152,7 @@ public final class BurstJob {
         this.hdrHeadroomStops = hdrHeadroomStops;
         this.postRawBoost = postRawBoost;
         this.wbMode = wbMode;
+        this.wbStrength = wbStrength;
         this.exposurePolicy = exposurePolicy;
         this.roiType = roiType;
         this.roiRect = (roiRect != null && roiRect.length >= 4)

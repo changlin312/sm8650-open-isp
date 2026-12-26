@@ -1759,11 +1759,15 @@ int main(int argc, char** argv) {
         auto wb_sunset  = sm8650::resolve_atmosphere_wb(asn_warm, cm1, cm2, sm8650::WB_MODE_ATMOSPHERE, 9.5f, false);
         auto wb_day     = sm8650::resolve_atmosphere_wb(asn_warm, cm1, cm2, sm8650::WB_MODE_DAYLIGHT, 3.5f, false);
         auto wb_cool    = sm8650::resolve_atmosphere_wb(asn_cool, cm1, cm2, sm8650::WB_MODE_ATMOSPHERE, 7.0f, false);
+        auto wb_str0    = sm8650::resolve_atmosphere_wb(asn_warm, cm1, cm2, sm8650::WB_MODE_ATMOSPHERE, 3.5f, false, 0.00f);
+        auto wb_str1    = sm8650::resolve_atmosphere_wb(asn_warm, cm1, cm2, sm8650::WB_MODE_ATMOSPHERE, 3.5f, false, 1.00f);
 
         const double dm_2700 = std::fabs(1e6 / wb_2700.final_cct_k - 1e6 / wb_2700.awb_cct_k);
         const double dm_3000 = std::fabs(1e6 / wb_indoor.final_cct_k - 1e6 / wb_indoor.awb_cct_k);
         const double duv_shift = wb_indoor.final_duv - wb_indoor.awb_duv;
         if (std::fabs(wb_restore.final_neutral[0] - asn_warm[0]) > 1e-6f ||
+            std::fabs(wb_str0.final_neutral[0] - asn_warm[0]) > 1e-6f ||
+            !(wb_str1.final_cct_k > wb_indoor.final_cct_k + 120.0f) ||
             !(dm_2700 < 21.0 && dm_3000 >= 14.0 && dm_3000 <= 20.0) ||
             !(wb_sunset.final_cct_k > wb_indoor.final_cct_k + 150.0f) ||
             !(wb_indoor.final_cct_k > wb_face.final_cct_k + 30.0f) ||

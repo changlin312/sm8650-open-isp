@@ -713,7 +713,8 @@ AtmosphereWbResult resolve_atmosphere_wb(const float as_shot_neutral[3],
                                          const float color_matrix2[9],
                                          int wb_mode,
                                          float scene_bv,
-                                         bool has_face) {
+                                         bool has_face,
+                                         float wb_natural_strength) {
     AtmosphereWbResult res;
     res.final_neutral[0] = std::max(1e-4f, as_shot_neutral[0]);
     res.final_neutral[1] = std::max(1e-4f, as_shot_neutral[1]);
@@ -759,8 +760,11 @@ AtmosphereWbResult resolve_atmosphere_wb(const float as_shot_neutral[3],
         res.max_delta_mired = 1000.0f;
     } else {
         // WB_MODE_ATMOSPHERE ("自然"): Soft-saturating (tanh) human incomplete chromatic adaptation.
-        // Matches human vision science: eyes adapt more completely under extreme warm lamps (2700-3000K),
-        // so residual warmth softly saturates rather than growing linearly and looking "orange".
+        // wb_natural_strength in [0.0, 1.0]: 0.0 = 100% AWB restore, 0.50 = default v3 (1.0x), 1.00 = 2.0x rich atmosphere.
+        const float str_scale = clampf(wb_natural_strength, 0.0f, 1.0f) * 2.0f;
+        if (str_scale <= 1e-4f) {
+            return res;
+        }
         const float bv = (scene_bv > -90.0f) ? scene_bv : 6.0f;
         const double m_awb = 1e6 / std::min(15000.0, std::max(1800.0, cct_awb));
         const double diff_m = kAnchorM - m_awb;
@@ -770,8 +774,8 @@ AtmosphereWbResult resolve_atmosphere_wb(const float as_shot_neutral[3],
         if (m_awb >= kAnchorM) {
             // Warm illuminant (T_awb <= 5200K): conservative residual warmth + soft saturation
             const float w_outdoor = smoothstep(5.5f, 8.5f, bv);
-            float b = lerpf(0.16f, 0.36f, w_outdoor);
-            float s = lerpf(22.0f, 55.0f, w_outdoor);
+            float b = lerpf(0.16f, 0.36f, w_outdoor) * str_scale;
+            float s = lerpf(22.0f, 55.0f, w_outdoor) * str_scale;
             if (has_face) {
                 b *= 0.72f;
                 s *= lerpf(0.75f, 0.80f, w_outdoor);
@@ -781,9 +785,9 @@ AtmosphereWbResult resolve_atmosphere_wb(const float as_shot_neutral[3],
         } else {
             // Cool illuminant (T_awb > 5200K)
             const float w_cool = smoothstep(5600.0f, 6600.0f, static_cast<float>(cct_awb));
-            float b = 0.10f * (has_face ? 0.72f : 1.0f);
+            float b = 0.10f * (has_face ? 0.72f : 1.0f) * str_scale;
             beta0 = static_cast<double>(b * w_cool);
-            dm_sat = 16.0;
+            dm_sat = 16.0 * static_cast<double>(str_scale);
         }
 
         const double dm = (dm_sat > 1e-4)
@@ -793,13 +797,10 @@ AtmosphereWbResult resolve_atmosphere_wb(const float as_shot_neutral[3],
         final_T = std::min(15000.0, std::max(1800.0, 1e6 / m_final));
         res.beta_used = static_cast<float>(beta0);
         res.max_delta_mired = static_cast<float>(dm_sat);
-        // Anti-green warm-amber locus compensation:
-        // Moving along Duv=0 on the Planckian locus at 2700-3500K drops B faster than it raises R,
-        // leaving G relatively high (yellow-green on D65 OLED). Raising white-point Duv slightly
-        // (+0.00014 per warm mired, capped at +0.0045) lowers relative G gain so retained warmth
-        // reads as clean firelight amber rather than greenish-yellow.
+        // Anti-green warm-amber locus compensation proportional to retained warm mired shift
         if (dm < 0.0) {
-            const double amber_duv = std::min(0.0022, 0.000075 * (-dm));
+            const double duv_cap = 0.0022 * std::max(1.0, static_cast<double>(str_scale));
+            const double amber_duv = std::min(duv_cap, 0.000075 * (-dm));
             res.final_duv = static_cast<float>(duv_awb + amber_duv);
         }
     }
@@ -974,7 +975,7 @@ bool develop_linear_display_p3_f32(const float* bayer_01,
     float wb_r, wb_g, wb_b;
     const AtmosphereWbResult wb_res = resolve_atmosphere_wb(
         p.as_shot_neutral, p.color_matrix1, p.color_matrix2,
-        p.wb_mode, p.scene_bv, p.roi_type == ROI_FACE);
+        p.wb_mode, p.scene_bv, p.roi_type == ROI_FACE, p.wb_natural_strength);
     compute_normalized_wb_gains(wb_res.final_neutral, wb_r, wb_g, wb_b);
     const float inv_wb_r = 1.0f / std::max(wb_r, 1e-4f);
     const float inv_wb_g = 1.0f / std::max(wb_g, 1e-4f);
@@ -1083,7 +1084,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     // Global atmosphere-preserving WB (100% original Tint / Duv preserved; Mired CCT damping)
     const AtmosphereWbResult wb_res = resolve_atmosphere_wb(
         p.as_shot_neutral, p.color_matrix1, p.color_matrix2,
-        p.wb_mode, p.scene_bv, p.roi_type == ROI_FACE);
+        p.wb_mode, p.scene_bv, p.roi_type == ROI_FACE, p.wb_natural_strength);
     out_gm.awb_cct_k = wb_res.awb_cct_k;
     out_gm.awb_duv = wb_res.awb_duv;
     out_gm.final_cct_k = wb_res.final_cct_k;

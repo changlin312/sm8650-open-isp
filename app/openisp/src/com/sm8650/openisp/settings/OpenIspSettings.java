@@ -14,6 +14,7 @@ public final class OpenIspSettings {
     public static final String KEY_MFSR_15X        = "mfsr_1_5x";
     public static final String KEY_HDR_HEADROOM    = "hdr_headroom";
     public static final String KEY_WB_MODE         = "wb_mode";
+    public static final String KEY_WB_STRENGTH     = "wb_strength";
     public static final String KEY_EXP_POLICY      = "exp_policy";
     public static final String KEY_BURST_FRAMES    = "burst_frames";
     public static final String KEY_FULL_AI_ALPHA   = "full_ai_alpha";
@@ -24,6 +25,7 @@ public final class OpenIspSettings {
     public static final boolean DEFAULT_MFSR_15X      = true;
     public static final float   DEFAULT_HDR_HEADROOM  = 2.3f;
     public static final int     DEFAULT_WB_MODE       = 0;     // 0=自然, 1=还原
+    public static final float   DEFAULT_WB_STRENGTH   = 0.50f; // [0.00, 1.00], step 0.05 (0.50 = v3 default)
     public static final int     DEFAULT_EXP_POLICY    = 0;     // 0=全局ROI, 1=旧基线
     public static final int     DEFAULT_BURST_FRAMES  = 0;     // 0=自动(4/6/8f), 4, 6, 8
     public static final boolean DEFAULT_FULL_AI_ALPHA = false; // false=自适应(0.85/0.15), true=全AI(1.0)
@@ -76,6 +78,17 @@ public final class OpenIspSettings {
         prefs(ctx).edit().putInt(KEY_WB_MODE, (mode == 1) ? 1 : 0).apply();
     }
 
+    public static float getWbStrength(Context ctx) {
+        float v = prefs(ctx).getFloat(KEY_WB_STRENGTH, DEFAULT_WB_STRENGTH);
+        int steps = Math.max(0, Math.min(20, Math.round(v / 0.05f)));
+        return steps * 0.05f;
+    }
+
+    public static void setWbStrength(Context ctx, float strength) {
+        int steps = Math.max(0, Math.min(20, Math.round(strength / 0.05f)));
+        prefs(ctx).edit().putFloat(KEY_WB_STRENGTH, steps * 0.05f).apply();
+    }
+
     public static int getExpPolicy(Context ctx) {
         int v = prefs(ctx).getInt(KEY_EXP_POLICY, DEFAULT_EXP_POLICY);
         return (v == 1) ? 1 : 0;
@@ -111,6 +124,7 @@ public final class OpenIspSettings {
                 .putBoolean(KEY_MFSR_15X, DEFAULT_MFSR_15X)
                 .putFloat(KEY_HDR_HEADROOM, DEFAULT_HDR_HEADROOM)
                 .putInt(KEY_WB_MODE, DEFAULT_WB_MODE)
+                .putFloat(KEY_WB_STRENGTH, DEFAULT_WB_STRENGTH)
                 .putInt(KEY_EXP_POLICY, DEFAULT_EXP_POLICY)
                 .putInt(KEY_BURST_FRAMES, DEFAULT_BURST_FRAMES)
                 .putBoolean(KEY_FULL_AI_ALPHA, DEFAULT_FULL_AI_ALPHA)

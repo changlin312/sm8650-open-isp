@@ -220,6 +220,7 @@ public final class CaptureQueue {
                             job.hdrHeadroomStops,
                             job.postRawBoost,
                             job.wbMode,
+                            job.wbStrength,
                             job.exposurePolicy,
                             job.roiType,
                             job.roiRect,

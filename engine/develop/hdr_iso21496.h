@@ -55,6 +55,7 @@ struct HdrDevelopParams {
     float global_ev_max = 1.0f;     // Safety clamp upper bound (EV)
     float roi_target_luma = 0.0f;   // 0.0f = auto (0.21 FACE, 0.18 TAP/CENTER)
     int wb_mode = WB_MODE_RESTORE;  // WbAtmosphereMode
+    float wb_natural_strength = 0.50f; // [0.0, 1.0] natural WB retention strength (0.50 = default v3 calibration)
     float sat_boost_scale = 1.0f;   // [0,1] scale on extra midtone saturation boost (0.25f = natural restrained)
     const int16_t* mfsr_detail_y_q14 = nullptr; // optional 1.5x [mfsr_h * mfsr_w] signed fixed-point (1/16384)
     const uint8_t* mfsr_gate_u8 = nullptr;      // optional 1.5x [mfsr_h * mfsr_w] SNR+robustness gate [0..255]
@@ -89,7 +90,8 @@ AtmosphereWbResult resolve_atmosphere_wb(const float as_shot_neutral[3],
                                          const float color_matrix2[9],
                                          int wb_mode,
                                          float scene_bv,
-                                         bool has_face);
+                                         bool has_face,
+                                         float wb_natural_strength = 0.50f);
 float compute_global_roi_ev(const float* x_grid,
                             int grid_w,
                             int grid_h,

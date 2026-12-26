@@ -29,6 +29,8 @@ public class SettingsActivity extends Activity {
     private static final int JPEG_Q_MIN = 85;
     private static final int JPEG_Q_MAX = 100;
     private static final int[] JPEG_PRESETS = {88, 92, 95, 98, 100};
+    private static final float[] WB_STRENGTH_PRESETS = {0.25f, 0.50f, 0.75f, 1.00f};
+    private static final String[] WB_STRENGTH_LABELS = {"0.25 轻", "0.50 推荐", "0.75 浓", "1.00 强"};
     private static final float[] HDR_VALUES = {0.0f, 1.8f, 2.3f, 2.8f};
     private static final String[] HDR_LABELS = {"关闭(SDR)", "1.8 EV", "2.3 EV", "2.8 EV"};
     private static final int[] FRAME_VALUES = {0, 4, 6, 8};
@@ -41,6 +43,10 @@ public class SettingsActivity extends Activity {
     private Switch mfsrSwitch;
     private final List<Button> hdrBtns = new ArrayList<>();
     private final List<Button> wbBtns = new ArrayList<>();
+    private LinearLayout wbStrengthBlock;
+    private TextView wbStrengthValueText;
+    private SeekBar wbStrengthSeek;
+    private final List<Button> wbStrengthPresetBtns = new ArrayList<>();
     private final List<Button> expPolicyBtns = new ArrayList<>();
     private final List<Button> frameBtns = new ArrayList<>();
     private final List<Button> alphaBtns = new ArrayList<>();
@@ -199,7 +205,62 @@ public class SettingsActivity extends Activity {
         addSegmentRow(colorCard, new String[]{"自然（推荐）", "还原（原厂 AWB）"}, wbBtns, idx -> {
             OpenIspSettings.setWbMode(this, idx);
             refreshSegmented(wbBtns, idx);
+            refreshWbStrengthEnabled(idx == 0);
         });
+
+        // 2a-2. Natural WB strength slider (0.00..1.00, step 0.05, default 0.50)
+        wbStrengthBlock = new LinearLayout(this);
+        wbStrengthBlock.setOrientation(LinearLayout.VERTICAL);
+        wbStrengthBlock.setPadding(0, dp(10), 0, 0);
+
+        LinearLayout wbStrHeader = new LinearLayout(this);
+        wbStrHeader.setOrientation(LinearLayout.HORIZONTAL);
+        wbStrHeader.setGravity(Gravity.CENTER_VERTICAL);
+        TextView wbStrTitle = makeItemTitle("自然白平衡氛围系数");
+        wbStrHeader.addView(wbStrTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        wbStrengthValueText = new TextView(this);
+        wbStrengthValueText.setTextColor(Color.parseColor("#FFCA28"));
+        wbStrengthValueText.setTextSize(14f);
+        wbStrengthValueText.setTypeface(null, Typeface.BOLD);
+        wbStrHeader.addView(wbStrengthValueText);
+        wbStrengthBlock.addView(wbStrHeader);
+
+        wbStrengthBlock.addView(makeItemDesc("步进 0.05：0.00 等同原厂还原，0.50 为当前推荐默认值，越大保留越多环境暖/冷氛围。"));
+
+        wbStrengthSeek = new SeekBar(this);
+        wbStrengthSeek.setMax(20); // 0..20 -> 0.00..1.00 step 0.05
+        wbStrengthSeek.setPadding(dp(4), dp(8), dp(4), dp(8));
+        wbStrengthSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (suppressCallbacks) return;
+                float val = progress * 0.05f;
+                OpenIspSettings.setWbStrength(SettingsActivity.this, val);
+                refreshWbStrengthUi(val);
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+        wbStrengthBlock.addView(wbStrengthSeek, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout wbPresetRow = new LinearLayout(this);
+        wbPresetRow.setOrientation(LinearLayout.HORIZONTAL);
+        wbPresetRow.setPadding(0, dp(2), 0, dp(2));
+        for (int i = 0; i < WB_STRENGTH_PRESETS.length; i++) {
+            final float pVal = WB_STRENGTH_PRESETS[i];
+            Button b = makeSegBtn(WB_STRENGTH_LABELS[i], v -> {
+                OpenIspSettings.setWbStrength(this, pVal);
+                suppressCallbacks = true;
+                wbStrengthSeek.setProgress(Math.round(pVal / 0.05f));
+                suppressCallbacks = false;
+                refreshWbStrengthUi(pVal);
+            });
+            wbStrengthPresetBtns.add(b);
+            wbPresetRow.addView(b, segLp(1f));
+        }
+        wbStrengthBlock.addView(wbPresetRow);
+        colorCard.addView(wbStrengthBlock);
 
         addDivider(colorCard);
 
@@ -283,7 +344,12 @@ public class SettingsActivity extends Activity {
             }
         }
         refreshSegmented(hdrBtns, hdrIdx);
-        refreshSegmented(wbBtns, OpenIspSettings.getWbMode(this));
+        int wbModeVal = OpenIspSettings.getWbMode(this);
+        refreshSegmented(wbBtns, wbModeVal);
+        float wbStr = OpenIspSettings.getWbStrength(this);
+        wbStrengthSeek.setProgress(Math.max(0, Math.min(20, Math.round(wbStr / 0.05f))));
+        refreshWbStrengthUi(wbStr);
+        refreshWbStrengthEnabled(wbModeVal == 0);
         refreshSegmented(expPolicyBtns, OpenIspSettings.getExpPolicy(this));
 
         int frames = OpenIspSettings.getBurstFrames(this);
@@ -297,6 +363,25 @@ public class SettingsActivity extends Activity {
         refreshSegmented(frameBtns, fIdx);
         refreshSegmented(alphaBtns, OpenIspSettings.getFullAiAlpha(this) ? 1 : 0);
         suppressCallbacks = false;
+    }
+
+    private void refreshWbStrengthUi(float val) {
+        String tag = (Math.abs(val - 0.50f) < 0.01f) ? "（推荐）"
+                : (val < 0.01f ? "（同还原）" : "");
+        wbStrengthValueText.setText(String.format(Locale.US, "%.2f %s", val, tag).trim());
+        int sel = -1;
+        for (int i = 0; i < WB_STRENGTH_PRESETS.length; i++) {
+            if (Math.abs(WB_STRENGTH_PRESETS[i] - val) < 0.01f) sel = i;
+        }
+        refreshSegmented(wbStrengthPresetBtns, sel);
+    }
+
+    private void refreshWbStrengthEnabled(boolean enabled) {
+        if (wbStrengthBlock != null) {
+            wbStrengthBlock.setAlpha(enabled ? 1.0f : 0.42f);
+        }
+        if (wbStrengthSeek != null) wbStrengthSeek.setEnabled(enabled);
+        for (Button b : wbStrengthPresetBtns) b.setEnabled(enabled);
     }
 
     private void refreshJpegUi(int q) {

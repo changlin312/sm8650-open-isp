@@ -186,6 +186,7 @@ public final class Camera2Controller {
     private float burstEttrGain = 1.0f;
     private double burstMeteredProduct = 0.0;
     private int burstWbMode = 0;
+    private float burstWbStrength = 0.50f;
     private int burstExposurePolicy = 0;
     private int burstRoiType = 0;
     private float[] burstRoiRect = new float[]{0.325f, 0.325f, 0.675f, 0.675f};
@@ -1091,7 +1092,7 @@ public final class Camera2Controller {
             boolean saveDng,
             boolean mfsr15x) {
         return triggerBurstCapture(frameCount, alphaShadow, alphaHighlight, hdrHeadroomStops,
-                saveDng, mfsr15x, 0, 0);
+                saveDng, mfsr15x, 0, 0.50f, 0);
     }
 
     private int resolveSubjectRoi(TotalCaptureResult ref, float[] outRect4) {
@@ -1171,6 +1172,7 @@ public final class Camera2Controller {
             boolean saveDng,
             boolean mfsr15x,
             int wbMode,
+            float wbStrength,
             int exposurePolicy) {
         if (isCapturingBurst || cameraDevice == null || captureSession == null || characteristics == null) {
             return false;
@@ -1299,6 +1301,7 @@ public final class Camera2Controller {
             burstEttrGain = plannedEttrGain;
             burstMeteredProduct = meteredProduct;
             burstWbMode = wbMode;
+            burstWbStrength = Math.max(0.0f, Math.min(1.0f, wbStrength));
             burstExposurePolicy = effectiveExpPolicy;
             burstRoiType = resolvedRoiType;
             burstRoiRect = resolvedRoiRect;
@@ -1634,6 +1637,7 @@ public final class Camera2Controller {
                         burstHdrHeadroomStops,
                         burstPostRawBoost,
                         burstWbMode,
+                        burstWbStrength,
                         burstExposurePolicy,
                         burstRoiType,
                         burstRoiRect != null ? burstRoiRect.clone() : new float[]{0.325f, 0.325f, 0.675f, 0.675f},

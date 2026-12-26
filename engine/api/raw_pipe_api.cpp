@@ -659,6 +659,9 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         hp.scene_bv = (cfg->scene_bv > -90.0f) ? cfg->scene_bv : 6.0f;
         hp.wb_mode = (cfg->wb_mode == 1) ? sm8650::WB_MODE_RESTORE
                    : ((cfg->wb_mode == 2) ? sm8650::WB_MODE_DAYLIGHT : sm8650::WB_MODE_ATMOSPHERE);
+        hp.wb_natural_strength = cfg->has_wb_strength
+            ? std::min(1.0f, std::max(0.0f, cfg->wb_natural_strength))
+            : 0.50f;
         hp.iso = static_cast<float>(iso);
         hp.digital_zoom = eff_dz;
         if (use_isz || eff_dz >= 1.5f) {
@@ -767,13 +770,14 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                          : ((ccm_mode_used == 2) ? "DNG_CM1_CM2_BRADFORD"
                          : ((ccm_mode_used == 0) ? "IDENTITY" : "N/A"));
     (void)ccm_name;
-    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s npu_model=%s slot=%d isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f mfsr15=%d(%.1fms) out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] s2_tiles=%zu/%zu n_eff=%.3f[%.2f..%.2f] ccm=%s wb_mode=%d exp_pol=%d roi=%d bv=%.2f l_roi=%.4f dEV=%+.2f cct=%.0f->%.0fK p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
+    OPENISP_LOGI("BURST_DONE %dx%d(%df) profile=%s npu_model=%s slot=%d isz_mode=%d zoom=%.2f dz=%.2f fcs=%.2f mfsr15=%d(%.1fms) out=%dx%d s1_np=(%.2e,%.2e) cvt_k=%.3f cvt_b=%.2f ks_safe=[%.3f,%.3f] s2_tiles=%zu/%zu n_eff=%.3f[%.2f..%.2f] ccm=%s wb_mode=%d wb_str=%.2f exp_pol=%d roi=%d bv=%.2f l_roi=%.4f dEV=%+.2f cct=%.0f->%.0fK p3_row0=[%.3f,%.3f,%.3f] p3_diag=[%.3f,%.3f,%.3f] "
                  "alloc=%.1f up=%.1f align=%.1f wiener=%.1f dl=%.1f s2=%.1f(npu=%.1f) s3=%.1f total=%.1f ms",
                  img_w, img_h, num_frames, profile_tag, npu_model_tag, active_slot, cfg->isz_mode, cfg->zoom_ratio, eff_dz, fcs_log,
                  (!mfsr_out.detail_y_q14.empty()) ? 1 : 0, mfsr_out.mfsr_ms,
                  out->width, out->height, s1_np_a, s1_np_b, ks.cvt_k, ks.cvt_b,
                  ks_safe.ramp_start, ks_safe.ramp_end, s2_active_tiles, s2_total_tiles, n_eff, neff_min, neff_max, ccm_name,
-                 cfg->wb_mode, cfg->exposure_policy, cfg->roi_type, cfg->scene_bv,
+                 cfg->wb_mode, cfg->has_wb_strength ? cfg->wb_natural_strength : 0.50f,
+                 cfg->exposure_policy, cfg->roi_type, cfg->scene_bv,
                  out->metered_roi_luma, out->applied_global_ev, out->awb_cct_k, out->final_cct_k,
                  p3_mat_log[0], p3_mat_log[1], p3_mat_log[2],
                  p3_mat_log[0], p3_mat_log[4], p3_mat_log[8],
