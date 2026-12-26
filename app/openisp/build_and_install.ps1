@@ -82,6 +82,7 @@ if ($Install) {
   $ErrorActionPreference = "Continue"
   & adb shell pm grant com.sm8650.openisp android.permission.CAMERA 2>$null
   $grantExit = $LASTEXITCODE
+  & adb shell pm grant com.sm8650.openisp android.permission.RECORD_AUDIO 2>$null
   $ErrorActionPreference = $prevEap
   if ($grantExit -ne 0) {
     Write-Warning "Auto-grant CAMERA blocked by ROM; tap Allow when launching SM8650 OpenISP."

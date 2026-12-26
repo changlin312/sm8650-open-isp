@@ -91,6 +91,10 @@ private val FRAME_LABELS = persistentListOf("自动", "4 帧", "6 帧", "8 帧")
 
 private val ALPHA_LABELS = persistentListOf("自适应保真", "全 AI (1.0)")
 
+private val VIDEO_BITRATE_PRESETS = intArrayOf(80, 120, 180, 220)
+private val VIDEO_BITRATE_LABELS = persistentListOf("80M", "120M", "180M 推荐", "220M")
+private val VIDEO_EIS_LABELS = persistentListOf("纯光学 OIS（零裁切）", "OIS + 电子防抖")
+
 @Composable
 private fun SettingsScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
@@ -106,6 +110,8 @@ private fun SettingsScreen(onBack: () -> Unit) {
     var fullAiAlpha by remember { mutableStateOf(OpenIspSettings.getFullAiAlpha(ctx)) }
     var showEngHud by remember { mutableStateOf(OpenIspSettings.getShowEngHud(ctx)) }
     var showLevel by remember { mutableStateOf(OpenIspSettings.getShowLevel(ctx)) }
+    var videoBitrateMbps by remember { mutableIntStateOf(OpenIspSettings.getVideoBitrateMbps(ctx)) }
+    var videoEis by remember { mutableStateOf(OpenIspSettings.getVideoEis(ctx)) }
     var showResetDialog by remember { mutableStateOf(false) }
 
     Box(
@@ -305,6 +311,50 @@ private fun SettingsScreen(onBack: () -> Unit) {
                     )
                 }
 
+                // ================= Section 3.5: 视频录制（4K 60fps HLG10） =================
+                MochiListSection(header = "视频录制（4K 60fps 10-bit HLG10）") {
+                    val brTag = when (videoBitrateMbps) {
+                        180 -> "180 Mbps 推荐"
+                        240 -> "240 Mbps 极限"
+                        else -> "$videoBitrateMbps Mbps"
+                    }
+                    MochiListSliderRow(
+                        value = videoBitrateMbps.toFloat(),
+                        onValueChange = { v ->
+                            val snapped = ((v / 10f).roundToInt().coerceIn(6, 24)) * 10
+                            videoBitrateMbps = snapped
+                            OpenIspSettings.setVideoBitrateMbps(ctx, snapped)
+                        },
+                        valueRange = 60f..240f,
+                        steps = 17,
+                        title = "视频编码码率（HEVC Main 10）",
+                        valueText = brTag,
+                        supportingText = "码率越高暗部颗粒与高频细节越扎实；默认 180 Mbps（约 1.35 GB/分钟）。",
+                    )
+                    SegmentedRowContainer(
+                        selectedIndex = nearestIntIndex(VIDEO_BITRATE_PRESETS, videoBitrateMbps),
+                        items = VIDEO_BITRATE_LABELS,
+                        onSelect = { idx ->
+                            val mbps = VIDEO_BITRATE_PRESETS[idx]
+                            videoBitrateMbps = mbps
+                            OpenIspSettings.setVideoBitrateMbps(ctx, mbps)
+                        },
+                    )
+
+                    LabeledSegmentBlock(
+                        icon = "video",
+                        title = "视频防抖策略",
+                        subtitle = "纯光学 OIS 零画面裁切、解析度最高；开启电子防抖可增强手持行走稳定性。",
+                        items = VIDEO_EIS_LABELS,
+                        selectedIndex = if (videoEis) 1 else 0,
+                        onSelect = { idx ->
+                            val eis = (idx == 1)
+                            videoEis = eis
+                            OpenIspSettings.setVideoEis(ctx, eis)
+                        },
+                    )
+                }
+
                 // ================= Section 4: 界面与工程选项 =================
                 MochiListSection(header = "界面与工程选项") {
                     MochiListRow(
@@ -371,6 +421,8 @@ private fun SettingsScreen(onBack: () -> Unit) {
                         fullAiAlpha = OpenIspSettings.getFullAiAlpha(ctx)
                         showEngHud = OpenIspSettings.getShowEngHud(ctx)
                         showLevel = OpenIspSettings.getShowLevel(ctx)
+                        videoBitrateMbps = OpenIspSettings.getVideoBitrateMbps(ctx)
+                        videoEis = OpenIspSettings.getVideoEis(ctx)
                         showResetDialog = false
                         Toast.makeText(ctx, "已恢复全部默认设置", Toast.LENGTH_SHORT).show()
                     },

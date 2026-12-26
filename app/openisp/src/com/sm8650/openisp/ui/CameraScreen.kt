@@ -116,6 +116,9 @@ class CameraUiState {
     var statusText by mutableStateOf("Initializing OpenCL + QNN HTP v75...")
     var thumbBitmap by mutableStateOf<Bitmap?>(null)
     var cameraMode by mutableIntStateOf(0) // 0=PHOTO, 1=VIDEO
+    var isVideoRecording by mutableStateOf(false)
+    var videoRecElapsedMs by mutableStateOf(0L)
+    var videoBitrateMbps by mutableIntStateOf(180)
 }
 
 interface CameraUiCallbacks {
@@ -192,9 +195,10 @@ private fun CameraScreen(
                 .background(Color.Black),
             contentAlignment = Alignment.Center,
         ) {
+            val vfAspect = if (state.cameraMode == 1) 9f / 16f else 3f / 4f
             Box(
                 modifier = Modifier
-                    .aspectRatio(3f / 4f, matchHeightConstraintsFirst = false),
+                    .aspectRatio(vfAspect, matchHeightConstraintsFirst = (state.cameraMode == 1)),
                 contentAlignment = Alignment.Center,
             ) {
                 AndroidView(
@@ -210,6 +214,39 @@ private fun CameraScreen(
                     enabled = state.showLevel,
                     modifier = Modifier.fillMaxSize(),
                 )
+                if (state.cameraMode == 1 && state.isVideoRecording) {
+                    val totalSec = (state.videoRecElapsedMs / 1000L).coerceAtLeast(0L)
+                    val mm = totalSec / 60L
+                    val ss = totalSec % 60L
+                    val timeText = String.format(Locale.US, "%02d:%02d", mm, ss)
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 14.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xCC121216))
+                            .border(1.dp, Color(0x66E53935), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFE53935)),
+                        )
+                        BasicText(
+                            text = "$timeText · 4K60 HLG · ${state.videoBitrateMbps}M",
+                            style = TextStyle(
+                                color = TextPrimary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace,
+                            ),
+                        )
+                    }
+                }
             }
         }
 
@@ -907,6 +944,8 @@ private fun ShutterRow(
             enabled = state.shutterReady,
             inFlight = state.inFlight,
             maxInFlight = state.maxInFlight,
+            isVideoMode = state.cameraMode == 1,
+            isRecording = state.isVideoRecording,
             onClick = callbacks::onShutterClick,
         )
 
@@ -929,6 +968,8 @@ private fun HasselbladShutterButton(
     enabled: Boolean,
     inFlight: Int,
     maxInFlight: Int,
+    isVideoMode: Boolean,
+    isRecording: Boolean,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -982,12 +1023,34 @@ private fun HasselbladShutterButton(
                 color = if (enabled) Color(0xFF222226) else Color(0xFF18181B),
                 radius = r - 7.dp.toPx(),
             )
-            // Iconic Hasselblad shutter-orange ring
-            drawCircle(
-                color = if (enabled) OpenIspPalette.HasselbladOrange else OpenIspPalette.HasselbladOrange.copy(alpha = 0.35f),
-                radius = r - 9.dp.toPx(),
-                style = Stroke(width = 3.2.dp.toPx()),
-            )
+            // Iconic Hasselblad shutter-orange ring (or red record button in VIDEO mode)
+            if (isVideoMode) {
+                drawCircle(
+                    color = Color(0xFFE53935),
+                    radius = r - 9.dp.toPx(),
+                    style = Stroke(width = 3.2.dp.toPx()),
+                )
+                if (isRecording) {
+                    val sq = 22.dp.toPx()
+                    drawRoundRect(
+                        color = Color(0xFFE53935),
+                        topLeft = Offset(center.x - sq / 2f, center.y - sq / 2f),
+                        size = Size(sq, sq),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(5.dp.toPx(), 5.dp.toPx()),
+                    )
+                } else {
+                    drawCircle(
+                        color = Color(0xFFE53935),
+                        radius = r - 15.dp.toPx(),
+                    )
+                }
+            } else {
+                drawCircle(
+                    color = if (enabled) OpenIspPalette.HasselbladOrange else OpenIspPalette.HasselbladOrange.copy(alpha = 0.35f),
+                    radius = r - 9.dp.toPx(),
+                    style = Stroke(width = 3.2.dp.toPx()),
+                )
+            }
         }
     }
 }

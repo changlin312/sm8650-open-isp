@@ -37,6 +37,7 @@ import com.sm8650.openisp.camera.ExposureControlState;
 import com.sm8650.openisp.pipeline.BurstJob;
 import com.sm8650.openisp.pipeline.CaptureQueue;
 import com.sm8650.openisp.settings.OpenIspSettings;
+import com.sm8650.openisp.video.VideoRecorderController;
 
 import java.io.InputStream;
 import java.util.Locale;
@@ -95,7 +96,14 @@ public class MainActivity extends ComponentActivity {
 
     // Components
     private Camera2Controller camera;
+    private VideoRecorderController videoController;
     private CaptureQueue captureQueue;
+    private int currentMode = 0; // 0=PHOTO, 1=VIDEO
+    private String videoProfile = VideoRecorderController.PROFILE_CLEAN;
+    private int videoFps = 60;
+    private int videoBitrateMbps = OpenIspSettings.DEFAULT_VIDEO_BITRATE;
+    private boolean videoEis = OpenIspSettings.DEFAULT_VIDEO_EIS;
+    private int pendingRecordSec = 0;
     private OrientationEventListener orientationListener;
     private int snappedDeviceOrientationDeg = 0;
 
@@ -132,10 +140,17 @@ public class MainActivity extends ComponentActivity {
             }
         }
         fullAiAlpha = OpenIspSettings.getFullAiAlpha(this);
+        videoBitrateMbps = OpenIspSettings.getVideoBitrateMbps(this);
+        videoEis = OpenIspSettings.getVideoEis(this);
+        uiState.setVideoBitrateMbps(videoBitrateMbps);
         uiState.setShowEngHud(OpenIspSettings.getShowEngHud(this));
         uiState.setShowLevel(OpenIspSettings.getShowLevel(this));
         if (captureQueue != null) {
             captureQueue.setJpegQuality(jpegQuality);
+        }
+        if (videoController != null) {
+            videoController.setBitrateMbps(videoBitrateMbps);
+            videoController.setEisEnabled(videoEis);
         }
     }
 
@@ -160,6 +175,19 @@ public class MainActivity extends ComponentActivity {
         camera = new Camera2Controller(this, surfaceView, cameraListener);
         camera.switchCamera(activeCameraId, currentZoom);
         camera.applyExposureState(exposureState);
+        videoController = new VideoRecorderController(this, surfaceView, videoListener);
+        videoController.setCameraId(activeCameraId);
+        videoController.setIspProfile(videoProfile);
+        videoController.setRequestedFps(videoFps);
+        videoController.setBitrateMbps(videoBitrateMbps);
+        videoController.setEisEnabled(videoEis);
+        videoController.setZoom(currentZoom);
+        videoController.applyExposureState(exposureState);
+        if (pendingRecordSec > 0) {
+            videoController.setPendingAutoRecordSec(pendingRecordSec);
+            pendingRecordSec = 0;
+        }
+        uiState.setCameraMode(currentMode);
         orientationListener = new OrientationEventListener(this, SensorManager.SENSOR_DELAY_NORMAL) {
             @Override
             public void onOrientationChanged(int orientation) {
@@ -171,6 +199,7 @@ public class MainActivity extends ComponentActivity {
                     if (next != snappedDeviceOrientationDeg) {
                         snappedDeviceOrientationDeg = next;
                         if (camera != null) camera.setDeviceOrientationDeg(next);
+                        if (videoController != null) videoController.setDeviceOrientationDeg(next);
                         Log.i(TAG, "OPENISP_ORIENTATION deviceDeg=" + next);
                     }
                 }
@@ -184,9 +213,34 @@ public class MainActivity extends ComponentActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        int prevMode = currentMode;
         parseIntent(intent);
         applyWindowColorMode();
+        uiState.setCameraMode(currentMode);
         refreshAllUi();
+        if (currentMode == 1) {
+            if (prevMode == 0 && camera != null) camera.stop();
+            if (videoController != null) {
+                videoController.stop();
+                videoController.setCameraId(activeCameraId);
+                videoController.setIspProfile(videoProfile);
+                videoController.setRequestedFps(videoFps);
+                videoController.setBitrateMbps(videoBitrateMbps);
+                videoController.setEisEnabled(videoEis);
+                videoController.setZoom(currentZoom);
+                videoController.applyExposureState(exposureState);
+                if (pendingRecordSec > 0) {
+                    videoController.setPendingAutoRecordSec(pendingRecordSec);
+                    pendingRecordSec = 0;
+                }
+                videoController.start();
+            }
+            return;
+        }
+        if (prevMode == 1 && videoController != null) {
+            videoController.stop();
+            if (camera != null) camera.start();
+        }
         if (camera != null) {
             camera.switchCamera(activeCameraId, currentZoom);
             camera.applyExposureState(exposureState);
@@ -282,6 +336,26 @@ public class MainActivity extends ComponentActivity {
         }
         if (intent.hasExtra("full_ai")) fullAiAlpha = intent.getBooleanExtra("full_ai", fullAiAlpha);
         if (intent.getBooleanExtra("auto_capture", false)) autoCapturePending = true;
+        String modeStr = intent.getStringExtra("mode");
+        if ("video".equalsIgnoreCase(modeStr)) {
+            currentMode = 1;
+        } else if ("photo".equalsIgnoreCase(modeStr)) {
+            currentMode = 0;
+        }
+        if (intent.hasExtra("video_profile")) {
+            String vp = intent.getStringExtra("video_profile");
+            if (vp != null && !vp.isEmpty()) videoProfile = vp;
+        }
+        if (intent.hasExtra("video_fps")) {
+            videoFps = intent.getIntExtra("video_fps", 60);
+        }
+        if (intent.hasExtra("video_bitrate")) {
+            videoBitrateMbps = Math.max(60, Math.min(240, intent.getIntExtra("video_bitrate", videoBitrateMbps)));
+            uiState.setVideoBitrateMbps(videoBitrateMbps);
+        }
+        if (intent.hasExtra("record_sec")) {
+            pendingRecordSec = intent.getIntExtra("record_sec", 0);
+        }
     }
 
     private void applyWindowColorMode() {
@@ -407,6 +481,7 @@ public class MainActivity extends ComponentActivity {
                 exposureState.manualEv = 0.0f;
             }
             if (camera != null) camera.applyExposureState(exposureState);
+            if (videoController != null) videoController.applyExposureState(exposureState);
             refreshProUi();
         }
 
@@ -415,6 +490,7 @@ public class MainActivity extends ComponentActivity {
             exposureState.resetAll();
             activeDrawer = DRAWER_NONE;
             if (camera != null) camera.applyExposureState(exposureState);
+            if (videoController != null) videoController.applyExposureState(exposureState);
             refreshProUi();
         }
 
@@ -434,12 +510,17 @@ public class MainActivity extends ComponentActivity {
                 exposureState.manualEv = ExposureControlState.EV_STOPS[idx];
             }
             if (camera != null) camera.applyExposureState(exposureState);
+            if (videoController != null) videoController.applyExposureState(exposureState);
             refreshProUi();
         }
 
         @Override
         public void onShutterClick() {
-            triggerShot();
+            if (currentMode == 1) {
+                if (videoController != null) videoController.toggleRecording();
+            } else {
+                triggerShot();
+            }
         }
 
         @Override
@@ -449,11 +530,39 @@ public class MainActivity extends ComponentActivity {
 
         @Override
         public void onSelectMode(int mode) {
+            if (mode == currentMode) return;
             if (mode == 1) {
-                Toast.makeText(MainActivity.this, "视频流模式将在下阶段接入", Toast.LENGTH_SHORT).show();
-                uiState.setCameraMode(0);
+                if (camera != null && camera.isCapturingBurst()) return;
+                currentMode = 1;
+                uiState.setCameraMode(1);
+                if (camera != null) camera.stop();
+                if (videoController != null) {
+                    videoController.setCameraId(activeCameraId);
+                    videoController.setIspProfile(videoProfile);
+                    videoController.setRequestedFps(videoFps);
+                    videoController.setBitrateMbps(videoBitrateMbps);
+                    videoController.setEisEnabled(videoEis);
+                    videoController.setZoom(currentZoom);
+                    videoController.applyExposureState(exposureState);
+                    videoController.start();
+                }
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_CAMERA + 1);
+                }
+                updateShutterState();
             } else {
+                if (videoController != null && videoController.isRecording()) {
+                    videoController.stopRecording();
+                }
+                currentMode = 0;
                 uiState.setCameraMode(0);
+                uiState.setVideoRecording(false);
+                if (videoController != null) videoController.stop();
+                if (camera != null) {
+                    camera.switchCamera(activeCameraId, currentZoom);
+                    camera.start();
+                }
+                updateShutterState();
             }
         }
     };
@@ -462,7 +571,7 @@ public class MainActivity extends ComponentActivity {
         tapDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onSingleTapUp(MotionEvent e) {
-                if (camera != null && surfaceView != null) {
+                if (surfaceView != null) {
                     int svL = surfaceView.getLeft();
                     int svT = surfaceView.getTop();
                     int svW = surfaceView.getWidth();
@@ -471,7 +580,13 @@ public class MainActivity extends ComponentActivity {
                         float rx = Math.max(svL, Math.min(svL + svW, e.getX()));
                         float ry = Math.max(svT, Math.min(svT + svH, e.getY()));
                         focusReticle.showAt(rx, ry);
-                        camera.triggerTapToFocus(rx - svL, ry - svT, svW, svH);
+                        if (currentMode == 1) {
+                            if (videoController != null) {
+                                videoController.triggerTapToFocus(rx - svL, ry - svT, svW, svH);
+                            }
+                        } else if (camera != null) {
+                            camera.triggerTapToFocus(rx - svL, ry - svT, svW, svH);
+                        }
                     }
                 }
                 return true;
@@ -488,6 +603,7 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void selectLensFromUi(String targetCameraId, float initialZoom) {
+        if (currentMode == 1 && videoController != null && videoController.isRecording()) return;
         if (camera != null && camera.isCapturingBurst()) return;
         if (targetCameraId.equals(activeCameraId)) {
             setZoomFromUi(initialZoom);
@@ -499,7 +615,11 @@ public class MainActivity extends ComponentActivity {
         }
         currentZoom = Math.max(1.0f, initialZoom);
         liveIszActive = false;
-        if (camera != null) camera.switchCamera(targetCameraId, currentZoom);
+        if (currentMode == 1) {
+            if (videoController != null) videoController.switchCamera(targetCameraId, currentZoom);
+        } else {
+            if (camera != null) camera.switchCamera(targetCameraId, currentZoom);
+        }
         refreshZoomUi();
         updateShutterState();
         updateHudLine();
@@ -507,7 +627,11 @@ public class MainActivity extends ComponentActivity {
 
     private void setZoomFromUi(float z) {
         currentZoom = Math.max(minZoom, Math.min(maxZoom, z));
-        if (camera != null) camera.setZoom(currentZoom);
+        if (currentMode == 1) {
+            if (videoController != null) videoController.setZoom(currentZoom);
+        } else {
+            if (camera != null) camera.setZoom(currentZoom);
+        }
         refreshZoomUi();
         updateHudLine();
     }
@@ -575,6 +699,10 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void updateShutterState() {
+        if (currentMode == 1) {
+            uiState.setShutterReady(videoController != null);
+            return;
+        }
         boolean ready = captureQueue != null && captureQueue.canAccept()
                 && camera != null && !camera.isCapturingBurst() && !camera.isSwitchingCamera();
         uiState.setShutterReady(ready);
@@ -616,7 +744,11 @@ public class MainActivity extends ComponentActivity {
         }
         try {
             Intent view = new Intent(Intent.ACTION_VIEW);
-            view.setDataAndType(lastPhotoUri, "image/jpeg");
+            String mime = getContentResolver().getType(lastPhotoUri);
+            if (mime == null || mime.isEmpty()) {
+                mime = lastPhotoUri.toString().contains("/video/") ? "video/mp4" : "image/jpeg";
+            }
+            view.setDataAndType(lastPhotoUri, mime);
             view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(view);
         } catch (Exception e) {
@@ -823,6 +955,92 @@ public class MainActivity extends ComponentActivity {
         }
     };
 
+    private final VideoRecorderController.Listener videoListener = new VideoRecorderController.Listener() {
+        @Override
+        public void onVideoStatus(String status) {
+            setStatus(status);
+        }
+
+        @Override
+        public void onVideoStateChanged(boolean recording, String badge) {
+            previewBadge = badge;
+            runOnUiThread(() -> {
+                uiState.setVideoRecording(recording);
+                if (!recording) uiState.setVideoRecElapsedMs(0L);
+                updateShutterState();
+                updateHudLine();
+            });
+        }
+
+        @Override
+        public void onVideoCapabilities(String camId, int minIsoVal, int maxIsoVal, long minExpVal, long maxExpVal,
+                                        float minZoomVal, float maxZoomVal,
+                                        int minAeComp, int maxAeComp, float aeStepEv) {
+            runOnUiThread(() -> {
+                MainActivity.this.activeCameraId = camId;
+                MainActivity.this.minIso = Math.max(50, minIsoVal);
+                MainActivity.this.minZoom = Math.max(1.0f, minZoomVal);
+                MainActivity.this.maxZoom = Math.max(2.0f, maxZoomVal);
+                MainActivity.this.currentZoom = Math.max(MainActivity.this.minZoom,
+                        Math.min(MainActivity.this.maxZoom, MainActivity.this.currentZoom));
+                MainActivity.this.isoStops = ExposureControlState.filterIsoStops(minIsoVal, maxIsoVal);
+                MainActivity.this.shutterStops = ExposureControlState.filterShutterStops(minExpVal, maxExpVal);
+                refreshZoomUi();
+                refreshProUi();
+                updateHudLine();
+            });
+        }
+
+        @Override
+        public void onVideoMetrics(int iso, long expNs, float focusDist, double measuredFps, long elapsedMs, boolean recording) {
+            runOnUiThread(() -> {
+                liveIso = iso;
+                liveExpNs = expNs;
+                liveFocusDist = focusDist;
+                if (recording) {
+                    uiState.setVideoRecElapsedMs(elapsedMs);
+                    String secStr = String.format(Locale.US, "%.1fs | %.1ffps | ISO %d | %s",
+                            elapsedMs / 1000.0, measuredFps, iso, ExposureControlState.formatShutter(expNs));
+                    uiState.setStatusText("REC " + secStr);
+                }
+                updateHudLine();
+                if (!exposureState.isoLocked || !exposureState.shutterLocked) {
+                    refreshProUi();
+                }
+            });
+        }
+
+        @Override
+        public void onVideoFocusLocked(boolean success) {
+            runOnUiThread(() -> {
+                if (focusReticle != null) focusReticle.onFocusLocked(success);
+            });
+        }
+
+        @Override
+        public void onVideoSaved(String summary, Uri uri, String displayName) {
+            if (uri != null) {
+                lastPhotoUri = uri;
+                new Thread(() -> {
+                    try {
+                        if (Build.VERSION.SDK_INT >= 29) {
+                            Bitmap thumb = getContentResolver().loadThumbnail(uri, new android.util.Size(256, 256), null);
+                            if (thumb != null) {
+                                runOnUiThread(() -> setThumbnailBitmap(thumb));
+                            }
+                        }
+                    } catch (Exception e) {
+                        Log.w(TAG, "load video thumbnail failed", e);
+                    }
+                }).start();
+            }
+            runOnUiThread(() -> {
+                setStatus(summary);
+                Toast.makeText(MainActivity.this, summary, Toast.LENGTH_SHORT).show();
+            });
+        }
+    };
+
     private void setStatus(String s) {
         runOnUiThread(() -> uiState.setStatusText(s));
     }
@@ -842,12 +1060,17 @@ public class MainActivity extends ComponentActivity {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
             return;
         }
-        if (camera != null) camera.start();
+        if (currentMode == 1) {
+            if (videoController != null) videoController.start();
+        } else {
+            if (camera != null) camera.start();
+        }
     }
 
     @Override
     protected void onPause() {
         if (orientationListener != null) orientationListener.disable();
+        if (videoController != null) videoController.stop();
         if (camera != null) camera.stop();
         super.onPause();
     }
