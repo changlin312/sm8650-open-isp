@@ -253,15 +253,16 @@ public final class RawVideoGlPipeline {
             "    return clamp(vec3(hlgFwd(x.r), hlgFwd(x.g), hlgFwd(x.b)), 0.0, 1.0);\n" +
             "}\n" +
             "\n" +
-            "// HNCS Linear BT.2020 -> HLG Scene-Linear [0..1] Soft-Shoulder Curve\n" +
-            "// Matches hdr_iso21496.cpp grounded midtone contrast + smooth C1 HDR highlight roll-off\n" +
+            "// HNCS Linear BT.2020 -> ITU-R BT.2408 HLG Scene-Linear [0..1] Soft-Shoulder Curve\n" +
+            "// Anchored to HLG reference levels: 18% mid-gray ~0.063 (HLG 43%), diffuse white ~0.25 (HLG 75%),\n" +
+            "// specular HDR headroom 0.25..1.0 (HLG 75%..100%) — matches Photo-mode SDR base + HDR headroom.\n" +
             "float hncsRawToHlgLinear(float x) {\n" +
             "    if (x <= 0.0) return 0.0;\n" +
-            "    const float xPivot = 0.14;\n" +
+            "    const float xPivot = 0.065;\n" +
             "    const float gammaS = 1.12;\n" +
             "    float xs = xPivot * pow(max(x, 1e-6) / xPivot, gammaS);\n" +
-            "    // Smooth C1 rational shoulder above k=0.26 (diffuse white ~0.22 -> HLG ~0.73, specular -> 1.0)\n" +
-            "    const float k = 0.26;\n" +
+            "    // Smooth C1 rational shoulder above diffuse white k=0.24 (HLG ~74%)\n" +
+            "    const float k = 0.24;\n" +
             "    if (xs <= k) return xs;\n" +
             "    float head = 1.0 - k;\n" +
             "    float t = xs - k;\n" +
@@ -287,7 +288,7 @@ public final class RawVideoGlPipeline {
             "        float yR = dot(pR, BT2020_Y);\n" +
             "        float yU = dot(pU, BT2020_Y);\n" +
             "        float yD = dot(pD, BT2020_Y);\n" +
-            "        float invSig = 1.0 / (0.045 * 0.045);\n" +
+            "        float invSig = 1.0 / (0.030 * 0.030);\n" +
             "        float wL = exp(-(yL - y0) * (yL - y0) * invSig);\n" +
             "        float wR = exp(-(yR - y0) * (yR - y0) * invSig);\n" +
             "        float wU = exp(-(yU - y0) * (yU - y0) * invSig);\n" +
@@ -315,7 +316,7 @@ public final class RawVideoGlPipeline {
             "    float mn = min(rgb.r, min(rgb.g, rgb.b));\n" +
             "    float chroma = (mx > 1e-4) ? ((mx - mn) / mx) : 0.0;\n" +
             "    float highSatDamp = 1.0 - 0.10 * smoothstep(0.55, 0.95, chroma);\n" +
-            "    float hiDesat = 1.0 - 0.22 * smoothstep(0.32, 0.85, yCur);\n" +
+            "    float hiDesat = 1.0 - 0.22 * smoothstep(0.26, 0.78, yCur);\n" +
             "    float effSat = uSatScale * highSatDamp * hiDesat;\n" +
             "    rgb = max(vec3(0.0), vec3(yCur) + (rgb - vec3(yCur)) * effSat);\n" +
             "\n" +

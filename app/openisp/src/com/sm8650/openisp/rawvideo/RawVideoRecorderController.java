@@ -1061,7 +1061,8 @@ public final class RawVideoRecorderController {
             // ISO-adaptive chroma-only bilateral NR (luma 100% untouched)
             float isoLog = (float) (Math.log(Math.max(100.0, iso) / 100.0) / Math.log(2.0));
             float chromaNr = Math.max(0.20f, Math.min(0.75f, 0.20f + 0.11f * isoLog));
-            float exposureGain = 1.35f;
+            // BT.2408 HLG10 reference anchor: 18% mid-gray -> ~0.063 linear (HLG 43%), diffuse white -> ~0.25 (HLG 75%)
+            float exposureGain = 0.42f;
             float satScale = 0.96f;
 
             boolean accepted = glPipeline.submitRawFrame(
