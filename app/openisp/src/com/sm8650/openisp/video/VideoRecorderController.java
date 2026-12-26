@@ -65,7 +65,7 @@ public final class VideoRecorderController {
     public static final String PROFILE_HNCS = "hncs";
     public static final String PROFILE_HNCS_CLEAN = "hncs_clean";
     public static final String PROFILE_BYPASS = "bypass";
-    public static final String PROFILE_CLEAN = PROFILE_HNCS;
+    public static final String PROFILE_CLEAN = PROFILE_BYPASS;
 
     private static final int VIDEO_W = 3840;
     private static final int VIDEO_H = 2160;
@@ -92,7 +92,7 @@ public final class VideoRecorderController {
     private final Listener listener;
 
     private String cameraId = "0";
-    private String ispProfile = PROFILE_HNCS;
+    private String ispProfile = PROFILE_BYPASS;
     private int requestedFps = 60;
     private int activeFps = 60;
     private int bitrateMbps = 180;
@@ -646,8 +646,8 @@ public final class VideoRecorderController {
                                     + " profile=" + ispProfile);
                             updateRepeatingRequest();
                             listener.onVideoStateChanged(false,
-                                    "4K" + targetFps + " HLG10 · " + bitrateMbps + "M");
-                            listener.onVideoStatus("4K" + targetFps + " HLG10 · " + bitrateMbps + "Mbps");
+                                    "快速 4K" + targetFps + " HLG10 · " + bitrateMbps + "M");
+                            listener.onVideoStatus("快速 4K" + targetFps + " HLG10 (ISP直出) · " + bitrateMbps + "Mbps");
 
                             if (pendingAutoRecordSec > 0) {
                                 int sec = pendingAutoRecordSec;
@@ -838,7 +838,7 @@ public final class VideoRecorderController {
 
             // 3. Create MediaStore MP4 + MediaMuxer
             String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-            outputDisplayName = String.format(Locale.US, "OPENISP_4K%d_HLG_%dM_%s.mp4",
+            outputDisplayName = String.format(Locale.US, "OPENISP_FAST_4K%d_HLG_%dM_%s.mp4",
                     activeFps, bitrateMbps, ts);
             ContentValues cv = new ContentValues();
             cv.put(MediaStore.Video.Media.DISPLAY_NAME, outputDisplayName);
@@ -875,8 +875,8 @@ public final class VideoRecorderController {
             // Zero-reconfig instant attach to live 4K60 GL shader pipeline
             glPipeline.setEncoderSurface(encoderSurface);
 
-            listener.onVideoStateChanged(true, "REC 4K" + activeFps + " HLG10 · " + bitrateMbps + "M");
-            listener.onVideoStatus("REC 4K" + activeFps + " HLG10 (" + bitrateMbps + "M"
+            listener.onVideoStateChanged(true, "REC 快速 4K" + activeFps + " · " + bitrateMbps + "M");
+            listener.onVideoStatus("REC 快速 4K" + activeFps + " HLG10 (" + bitrateMbps + "M"
                     + (audioEnabled ? "+AAC" : "") + ")");
         } catch (Exception e) {
             Log.e(TAG, "startRecordingInternal failed", e);
@@ -1191,7 +1191,7 @@ public final class VideoRecorderController {
             }
         }
 
-        listener.onVideoStateChanged(false, "4K" + activeFps + " HLG10 · " + bitrateMbps + "M");
+        listener.onVideoStateChanged(false, "快速 4K" + activeFps + " HLG10 · " + bitrateMbps + "M");
     }
 
     private void cleanupFailedOutput() {

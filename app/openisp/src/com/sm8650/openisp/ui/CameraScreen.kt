@@ -115,10 +115,12 @@ class CameraUiState {
     var maxInFlight by mutableIntStateOf(2)
     var statusText by mutableStateOf("Initializing OpenCL + QNN HTP v75...")
     var thumbBitmap by mutableStateOf<Bitmap?>(null)
-    var cameraMode by mutableIntStateOf(0) // 0=PHOTO, 1=VIDEO
+    var cameraMode by mutableIntStateOf(0) // 0=PHOTO, 1=NATIVE_VIDEO, 2=RAW_VIDEO
     var isVideoRecording by mutableStateOf(false)
     var videoRecElapsedMs by mutableStateOf(0L)
     var videoBitrateMbps by mutableIntStateOf(180)
+    var rawVideoFps by mutableIntStateOf(30)
+    var rawOpenGate by mutableStateOf(true)
 }
 
 interface CameraUiCallbacks {
@@ -126,6 +128,8 @@ interface CameraUiCallbacks {
     fun onCycleWb()
     fun onToggleMfsr()
     fun onCycleHdr()
+    fun onToggleRawVideoFps()
+    fun onToggleRawOpenGate()
     fun onOpenSettings()
     fun onSelectRearPreset(index: Int)
     fun onSelectFrontPreset(index: Int)
@@ -195,10 +199,12 @@ private fun CameraScreen(
                 .background(Color.Black),
             contentAlignment = Alignment.Center,
         ) {
-            val vfAspect = if (state.cameraMode == 1) 9f / 16f else 3f / 4f
+            val isVideoLike = (state.cameraMode == 1 || state.cameraMode == 2)
+            val is16x9 = (state.cameraMode == 1) || (state.cameraMode == 2 && !state.rawOpenGate)
+            val vfAspect = if (is16x9) 9f / 16f else 3f / 4f
             Box(
                 modifier = Modifier
-                    .aspectRatio(vfAspect, matchHeightConstraintsFirst = (state.cameraMode == 1)),
+                    .aspectRatio(vfAspect, matchHeightConstraintsFirst = is16x9),
                 contentAlignment = Alignment.Center,
             ) {
                 AndroidView(
@@ -214,11 +220,20 @@ private fun CameraScreen(
                     enabled = state.showLevel,
                     modifier = Modifier.fillMaxSize(),
                 )
-                if (state.cameraMode == 1 && state.isVideoRecording) {
+                if (isVideoLike && state.isVideoRecording) {
                     val totalSec = (state.videoRecElapsedMs / 1000L).coerceAtLeast(0L)
                     val mm = totalSec / 60L
                     val ss = totalSec % 60L
                     val timeText = String.format(Locale.US, "%02d:%02d", mm, ss)
+                    val modeTag = if (state.cameraMode == 2) {
+                        if (state.rawOpenGate) {
+                            "OG 4:3 · HLG · ${state.videoBitrateMbps}M"
+                        } else {
+                            "4K${state.rawVideoFps} HLG · ${state.videoBitrateMbps}M"
+                        }
+                    } else {
+                        "快速 4K60 HLG · ${state.videoBitrateMbps}M"
+                    }
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -237,7 +252,7 @@ private fun CameraScreen(
                                 .background(Color(0xFFE53935)),
                         )
                         BasicText(
-                            text = "$timeText · 4K60 HLG · ${state.videoBitrateMbps}M",
+                            text = "$timeText · $modeTag",
                             style = TextStyle(
                                 color = TextPrimary,
                                 fontSize = 11.5.sp,
@@ -349,30 +364,64 @@ private fun TopCameraBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TopChip(
-                label = if (state.saveDng) "RAW" else "JPG",
-                active = state.saveDng,
-                onClick = callbacks::onToggleRaw,
-            )
-            TopChip(
-                label = if (state.wbMode == 0) "WB 自然" else "WB 还原",
-                active = state.wbMode == 0,
-                onClick = callbacks::onCycleWb,
-            )
-            TopChip(
-                label = if (state.mfsrEffective) "27M" else "12M",
-                active = state.mfsrEffective,
-                onClick = callbacks::onToggleMfsr,
-            )
-            TopChip(
-                label = if (state.hdrHeadroom > 0.01f) {
-                    String.format(Locale.US, "HDR %.1f", state.hdrHeadroom)
-                } else {
-                    "SDR"
-                },
-                active = state.hdrHeadroom > 0.01f,
-                onClick = callbacks::onCycleHdr,
-            )
+            if (state.cameraMode == 2) {
+                TopChip(
+                    label = if (state.rawOpenGate) "4:3 OG" else "16:9 4K",
+                    active = state.rawOpenGate,
+                    onClick = callbacks::onToggleRawOpenGate,
+                )
+                TopChip(
+                    label = if (state.wbMode == 0) "WB 自然" else "WB 还原",
+                    active = state.wbMode == 0,
+                    onClick = callbacks::onCycleWb,
+                )
+                TopChip(
+                    label = "HLG10",
+                    active = true,
+                    onClick = {},
+                )
+            } else if (state.cameraMode == 1) {
+                TopChip(
+                    label = "4K60",
+                    active = true,
+                    onClick = {},
+                )
+                TopChip(
+                    label = "ISP 直出",
+                    active = true,
+                    onClick = {},
+                )
+                TopChip(
+                    label = "HLG10",
+                    active = true,
+                    onClick = {},
+                )
+            } else {
+                TopChip(
+                    label = if (state.saveDng) "RAW" else "JPG",
+                    active = state.saveDng,
+                    onClick = callbacks::onToggleRaw,
+                )
+                TopChip(
+                    label = if (state.wbMode == 0) "WB 自然" else "WB 还原",
+                    active = state.wbMode == 0,
+                    onClick = callbacks::onCycleWb,
+                )
+                TopChip(
+                    label = if (state.mfsrEffective) "27M" else "12M",
+                    active = state.mfsrEffective,
+                    onClick = callbacks::onToggleMfsr,
+                )
+                TopChip(
+                    label = if (state.hdrHeadroom > 0.01f) {
+                        String.format(Locale.US, "HDR %.1f", state.hdrHeadroom)
+                    } else {
+                        "SDR"
+                    },
+                    active = state.hdrHeadroom > 0.01f,
+                    onClick = callbacks::onCycleHdr,
+                )
+            }
         }
 
         // Crisp Lucide settings gear button (zero emoji)
@@ -857,11 +906,12 @@ private fun ModeSwitchRow(
     onSelect: (Int) -> Unit,
 ) {
     Row(
-        horizontalArrangement = Arrangement.spacedBy(28.dp),
+        horizontalArrangement = Arrangement.spacedBy(24.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ModeLabel(text = "拍照", active = mode == 0, onClick = { onSelect(0) })
-        ModeLabel(text = "视频", active = mode == 1, onClick = { onSelect(1) })
+        ModeLabel(text = "视频", active = mode == 2, onClick = { onSelect(2) })
+        ModeLabel(text = "快速视频", active = mode == 1, onClick = { onSelect(1) })
     }
 }
 
@@ -944,7 +994,7 @@ private fun ShutterRow(
             enabled = state.shutterReady,
             inFlight = state.inFlight,
             maxInFlight = state.maxInFlight,
-            isVideoMode = state.cameraMode == 1,
+            isVideoMode = (state.cameraMode == 1 || state.cameraMode == 2),
             isRecording = state.isVideoRecording,
             onClick = callbacks::onShutterClick,
         )
