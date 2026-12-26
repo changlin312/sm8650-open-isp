@@ -97,6 +97,8 @@ public final class Camera2Controller {
     private Executor camExecutor;
 
     private volatile boolean surfaceReady = false;
+    private volatile int surfaceWidth = 0;
+    private volatile int surfaceHeight = 0;
     private volatile float currentZoom = 1.0f;
     private volatile float displayZoom = 1.0f;
     private volatile boolean isSwitchingCamera = false;
@@ -469,11 +471,27 @@ public final class Camera2Controller {
         }
 
         @Override
-        public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+        public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+            surfaceWidth = width;
+            surfaceHeight = height;
+            surfaceReady = (width > 0 && height > 0);
+            if (camHandler != null && surfaceReady) {
+                camHandler.post(() -> {
+                    if (cameraDevice != null && captureSession == null
+                            && previewSize != null
+                            && surfaceWidth == previewSize.getWidth()
+                            && surfaceHeight == previewSize.getHeight()) {
+                        createSession();
+                    }
+                });
+            }
+        }
 
         @Override
         public void surfaceDestroyed(SurfaceHolder holder) {
             surfaceReady = false;
+            surfaceWidth = 0;
+            surfaceHeight = 0;
             if (camHandler != null) {
                 camHandler.post(() -> {
                     if (captureSession != null) {
@@ -742,9 +760,14 @@ public final class Camera2Controller {
     }
 
     private void createSession() {
-        if (cameraDevice == null || !surfaceReady || camExecutor == null) return;
-        // Guarantee SurfaceHolder.setFixedSize(1440, 1080) & 3:4 layout run BEFORE HAL session creation
-        applySurfaceViewLayoutSync();
+        if (cameraDevice == null || !surfaceReady || camExecutor == null || previewSize == null) return;
+        // Request exact previewSize buffer (e.g. 1440x1080) and WAIT until SurfaceHolder delivers
+        // surfaceChanged(1440, 1080). Calling createCaptureSession before surfaceChanged completes
+        // causes HAL to pick a 1:1 1080x1080 buffer that SurfaceFlinger stretches vertically by 4/3!
+        if (surfaceWidth != previewSize.getWidth() || surfaceHeight != previewSize.getHeight()) {
+            applySurfaceViewLayout();
+            return;
+        }
         Surface displaySurface = surfaceView.getHolder().getSurface();
         if (displaySurface == null || !displaySurface.isValid()) return;
 

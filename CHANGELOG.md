@@ -9,6 +9,11 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
   - Minimal Camera2 + `MediaRecorder` / hardware-encoded `VIDEO` mode wired to the new `拍照 / 视频` UI slot.
   - Film simulation mode reusing **SpectraLab** (Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette).
 
+## [1.4.1] - 2026-12-26
+
+### Fixed
+- **Camera2 `SurfaceHolder` `1080×1080` Vertical Stretch Race**: Strictly gate `CameraDevice.createCaptureSession()` in [Camera2Controller.java](app/openisp/src/com/sm8650/openisp/camera/Camera2Controller.java) on `surfaceChanged(holder, fmt, previewSize.width, previewSize.height)` confirming `1440×1080` before session creation, eliminating the `4/3` vertical stretch (`geomBufferSize=1080×1080`, `scale y=1.2787`) on cold start (`5/5` Meizu 21 cold-start SurfaceFlinger checks verified `scale x=0.9593, y=0.9590`).
+
 ## [1.4.0] - 2026-12-26
 
 ### Added & Improved
