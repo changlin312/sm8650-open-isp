@@ -345,6 +345,36 @@ public final class RawVideoGlPipeline {
             "        rgb = vec3(yv) + (rgb - vec3(yv)) * sSafe;\n" +
             "    }\n" +
             "\n" +
+            "    // 3c. Restrained yellow-wood purity (anti-green tint in pale yellow wood grain)\n" +
+            "    if (rgb.r > rgb.b && rgb.g > rgb.b) {\n" +
+            "        float yw = dot(rgb, BT2020_Y);\n" +
+            "        float mxw = max(rgb.r, rgb.g);\n" +
+            "        float chw = (mxw > 1e-4) ? ((mxw - rgb.b) / mxw) : 0.0;\n" +
+            "        float grR = rgb.g / max(rgb.r, 1e-4);\n" +
+            "        float wWood = smoothstep(0.86, 0.94, grR) * (1.0 - smoothstep(1.02, 1.10, grR))\n" +
+            "                    * smoothstep(0.06, 0.16, chw) * (1.0 - smoothstep(0.45, 0.65, chw))\n" +
+            "                    * smoothstep(0.02, 0.07, yw) * (1.0 - smoothstep(0.32, 0.60, yw));\n" +
+            "        rgb.g = max(rgb.b, rgb.g - 0.022 * wWood * (min(rgb.r, rgb.g) - rgb.b));\n" +
+            "    }\n" +
+            "\n" +
+            "    // 3d. Restrained light cyan-blue clarity + targeted aqua hue rotation (blue-cyan -> green-cyan)\n" +
+            "    if (rgb.b > rgb.r && rgb.g > rgb.r) {\n" +
+            "        float yc = dot(rgb, BT2020_Y);\n" +
+            "        float mxc = max(rgb.g, rgb.b);\n" +
+            "        float chc = (mxc > 1e-4) ? ((mxc - rgb.r) / mxc) : 0.0;\n" +
+            "        float cbBal = min(rgb.g - rgb.r, rgb.b - rgb.r) / max(mxc - rgb.r, 1e-4);\n" +
+            "        float wCyan = smoothstep(0.08, 0.22, chc) * (1.0 - smoothstep(0.75, 0.95, chc))\n" +
+            "                    * smoothstep(0.12, 0.45, cbBal)\n" +
+            "                    * smoothstep(0.03, 0.09, yc) * (1.0 - smoothstep(0.35, 0.62, yc));\n" +
+            "        float wAqua = wCyan * smoothstep(0.80, 1.02, rgb.b / max(rgb.g, 1e-4));\n" +
+            "        float span = rgb.b - rgb.r;\n" +
+            "        rgb.g = min(1.0, rgb.g + 0.084 * wAqua * span);\n" +
+            "        rgb.b = max(rgb.r, rgb.b - 0.114 * wAqua * span);\n" +
+            "        float mxc2 = max(rgb.g, rgb.b);\n" +
+            "        float lift = 1.0 + (0.045 + 0.035 * uVibrance) * wCyan;\n" +
+            "        rgb *= min(lift, 1.0 / max(mxc2, 1e-4));\n" +
+            "    }\n" +
+            "\n" +
             "    // 4. Forward BT.2100 HLG OETF -> 10-bit output\n" +
             "    outHlg = vec4(linearToHlg(rgb), 1.0);\n" +
             "}\n";

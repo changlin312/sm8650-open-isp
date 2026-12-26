@@ -1353,9 +1353,9 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         float g = lerpf(g_lum, g_ch, 0.30f);
         float b = lerpf(b_lum, b_ch, 0.30f);
 
-        // Subtle organic foliage separation (scaled down under natural color mode)
+        // Subtle organic foliage separation (strict g > 1.06*r guard so pale yellow wood never shifts green)
         const float sat_scale = clampf(p.sat_boost_scale, 0.0f, 1.5f);
-        if (sat_scale > 1e-3f && g > r && g > b && r > b) {
+        if (sat_scale > 1e-3f && g > r * 1.06f && g > b && r > b) {
             const float fol_scale = std::min(1.0f, sat_scale);
             float sat_g = (g - b) / std::max(1e-4f, g);
             float w = smoothstep(0.10f, 0.35f, sat_g) * smoothstep(0.04f, 0.16f, y_sdr) *
@@ -1414,6 +1414,50 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
             r = yv + (r - yv) * s_safe;
             g = yv + (g - yv) * s_safe;
             b = yv + (b - yv) * s_safe;
+        }
+
+        // Restrained yellow-wood purity (removes subtle greenish tint in pale-to-mid yellow wood grain)
+        if (r > b && g > b) {
+            const float yw = 0.2289746f * r + 0.6917385f * g + 0.0792869f * b;
+            const float mxw = std::max(r, g);
+            const float chw = (mxw > 1e-4f) ? ((mxw - b) / mxw) : 0.0f;
+            const float gr_ratio = g / std::max(r, 1e-4f);
+            // Narrow band centered on pale/warm yellow (g/r in 0.88..1.08), untouched on green leaves & skin
+            const float w_hue = smoothstep(0.86f, 0.94f, gr_ratio) * (1.0f - smoothstep(1.02f, 1.10f, gr_ratio));
+            const float w_ch = smoothstep(0.06f, 0.16f, chw) * (1.0f - smoothstep(0.45f, 0.65f, chw));
+            const float w_tone = smoothstep(0.06f, 0.16f, yw) * (1.0f - smoothstep(0.80f, 0.96f, yw));
+            const float w_wood = w_hue * w_ch * w_tone;
+            if (w_wood > 1e-4f) {
+                const float y_chroma = std::min(r, g) - b;
+                g = std::max(b, g - 0.022f * w_wood * y_chroma);
+            }
+        }
+
+        // Restrained light cyan-blue clarity + targeted aqua hue rotation (blue-cyan -> turquoise/green-cyan)
+        if (b > r && g > r) {
+            const float yc = 0.2289746f * r + 0.6917385f * g + 0.0792869f * b;
+            const float mxc = std::max(g, b);
+            const float chc = (mxc > 1e-4f) ? ((mxc - r) / mxc) : 0.0f;
+            const float cb_bal = std::min(g - r, b - r) / std::max(mxc - r, 1e-4f);
+            const float w_cyan = smoothstep(0.08f, 0.22f, chc) * (1.0f - smoothstep(0.75f, 0.95f, chc))
+                               * smoothstep(0.12f, 0.45f, cb_bal)
+                               * smoothstep(0.10f, 0.24f, yc) * (1.0f - smoothstep(0.80f, 0.96f, yc));
+            if (w_cyan > 1e-4f) {
+                // Calibrated aqua hue shift (0.30 -> +0.084 G / -0.114 B, Color Science v4.0)
+                const float bg_ratio = b / std::max(g, 1e-4f);
+                const float w_aqua = w_cyan * smoothstep(0.80f, 1.02f, bg_ratio);
+                if (w_aqua > 1e-4f) {
+                    const float span = b - r;
+                    g = std::min(1.0f, g + 0.084f * w_aqua * span);
+                    b = std::max(r, b - 0.114f * w_aqua * span);
+                }
+                const float mxc2 = std::max(g, b);
+                const float lift = 1.0f + (0.045f + 0.035f * vib_user) * w_cyan;
+                const float safe_lift = std::min(lift, 1.0f / std::max(mxc2, 1e-4f));
+                r *= safe_lift;
+                g *= safe_lift;
+                b *= safe_lift;
+            }
         }
 
         // Gentle highlight desaturation (preserves warm wood, skin tones, and highlights)
