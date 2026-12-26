@@ -221,6 +221,7 @@ public final class CaptureQueue {
                             job.postRawBoost,
                             job.wbMode,
                             job.wbStrength,
+                            job.vibrance,
                             job.exposurePolicy,
                             job.roiType,
                             job.roiRect,
@@ -247,7 +248,11 @@ public final class CaptureQueue {
                     slot, job, rgbaBuf, gmBuf, dngBytes, outDims, outGmParams, outTimings, jniWallMs));
         } catch (Throwable t) {
             Log.e(TAG, "Burst processing failed", t);
-            if (listener != null) listener.onShotFailed(t.getMessage());
+            if (job.liveCoverCallback != null) {
+                job.liveCoverCallback.onCoverFailed(t.getMessage());
+            } else if (listener != null) {
+                listener.onShotFailed(t.getMessage());
+            }
         } finally {
             if (!handedToIo) {
                 int rem = inFlight.decrementAndGet();
@@ -318,6 +323,30 @@ public final class CaptureQueue {
                 bmp.setGainmap(gm);
             }
 
+            if (job.liveCoverCallback != null) {
+                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(4 * 1024 * 1024);
+                if (!bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, baos)) {
+                    bmp.recycle();
+                    if (gmBmp != null) gmBmp.recycle();
+                    throw new IOException("Bitmap.compress JPEG failed for Live Photo cover");
+                }
+                byte[] jpegBytes = baos.toByteArray();
+                Bitmap thumb = makeSquareThumbnail(bmp, 192);
+                bmp.recycle();
+                if (gmBmp != null) gmBmp.recycle();
+                double jpgMs = (System.nanoTime() - tJpg0) / 1e6;
+
+                String liveBase = String.format(Locale.US, "OPENISP_LIVE_%s_%s%.1fx%s",
+                        stamp, lensTag, job.displayZoom, hasHdrGainmap ? "_HDR" : "_SDR");
+                String summary = String.format(Locale.US,
+                        "%.2fs | %s%.2fEV | jpg=%.0fms",
+                        outTimings[8] / 1000.0, hasHdrGainmap ? "HDR " : "SDR ", gmHeadroomStops, jpgMs);
+                Log.i(TAG, "OPENISP_LIVE_COVER_DONE " + liveBase + " bytes=" + jpegBytes.length
+                        + " gm=" + gmW + "x" + gmH + " " + summary);
+                job.liveCoverCallback.onCoverReady(jpegBytes, hasHdrGainmap, liveBase, thumb, summary);
+                return;
+            }
+
             boolean[] verifiedGm = new boolean[]{false};
             float[] verifiedRatioMax = new float[]{1.0f};
             Uri[] savedUriHolder = new Uri[1];
@@ -358,7 +387,11 @@ public final class CaptureQueue {
             if (listener != null) listener.onShotCompleted(uiSummary, savedUriHolder[0], thumb);
         } catch (Throwable t) {
             Log.e(TAG, "Burst IO save failed", t);
-            if (listener != null) listener.onShotFailed(t.getMessage());
+            if (job.liveCoverCallback != null) {
+                job.liveCoverCallback.onCoverFailed(t.getMessage());
+            } else if (listener != null) {
+                listener.onShotFailed(t.getMessage());
+            }
         } finally {
             int rem = inFlight.decrementAndGet();
             if (listener != null) listener.onQueueChanged(rem);

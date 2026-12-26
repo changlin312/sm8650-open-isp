@@ -662,6 +662,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         hp.wb_natural_strength = cfg->has_wb_strength
             ? std::min(1.0f, std::max(0.0f, cfg->wb_natural_strength))
             : 0.50f;
+        hp.vibrance = std::min(1.0f, std::max(0.0f, cfg->vibrance));
         hp.iso = static_cast<float>(iso);
         hp.digital_zoom = eff_dz;
         if (use_isz || eff_dz >= 1.5f) {

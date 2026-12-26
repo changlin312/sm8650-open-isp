@@ -43,14 +43,18 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 
+import com.sm8650.openisp.livephoto.LiveVideoGlPipeline;
 import com.sm8650.openisp.pipeline.BurstJob;
+import com.sm8650.openisp.rawvideo.RawColorScience;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -87,6 +91,20 @@ public final class Camera2Controller {
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     private ImageReader rawReader;
+    private ImageReader yuvStatsReader;
+    private LiveVideoGlPipeline previewGl;
+    private final RawColorScience previewColorScience = new RawColorScience();
+    private final RawColorScience.FrameColorParams previewColorParams = new RawColorScience.FrameColorParams();
+    private final Object previewDispatchLock = new Object();
+    private final Map<Long, Image> pendingPreviewImages = new ConcurrentHashMap<>();
+    private final Map<Long, TotalCaptureResult> pendingPreviewResults = new ConcurrentHashMap<>();
+    private final FloatBuffer[] previewLscPingPong = new FloatBuffer[2];
+    private int previewLscIdx = 0;
+    private int previewLscCap = 0;
+    private volatile int previewWbMode = RawColorScience.WB_MODE_ATMOSPHERE;
+    private volatile float previewWbStrength = 0.50f;
+    private volatile float globalVibrance = 0.0f;
+    private float apertureF = 1.7f;
     private Size rawSize;
     private Size previewSize;
 
@@ -278,6 +296,19 @@ public final class Camera2Controller {
         deviceOrientationDeg = snapped;
     }
 
+    public void setWbSettings(int mode, float strength) {
+        this.previewWbMode = (mode == RawColorScience.WB_MODE_RESTORE)
+                ? RawColorScience.WB_MODE_RESTORE : RawColorScience.WB_MODE_ATMOSPHERE;
+        this.previewWbStrength = Math.max(0f, Math.min(1f, strength));
+    }
+
+    public void setVibrance(float v) {
+        this.globalVibrance = Math.max(0f, Math.min(1f, v));
+        synchronized (previewDispatchLock) {
+            if (previewGl != null) previewGl.setVibrance(this.globalVibrance);
+        }
+    }
+
     private int computeCaptureOrientationDeg() {
         int dev = deviceOrientationDeg;
         if (lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
@@ -335,6 +366,14 @@ public final class Camera2Controller {
                 try { captureSession.close(); } catch (Exception ignored) {}
                 captureSession = null;
             }
+            clearPreviewPending();
+            synchronized (previewDispatchLock) {
+                if (previewGl != null) {
+                    previewGl.release();
+                    previewGl = null;
+                }
+            }
+            previewColorScience.resetTemporalState();
             if (cameraDevice != null) {
                 try { cameraDevice.close(); } catch (Exception ignored) {}
                 cameraDevice = null;
@@ -342,6 +381,10 @@ public final class Camera2Controller {
             if (rawReader != null) {
                 try { rawReader.close(); } catch (Exception ignored) {}
                 rawReader = null;
+            }
+            if (yuvStatsReader != null) {
+                try { yuvStatsReader.close(); } catch (Exception ignored) {}
+                yuvStatsReader = null;
             }
             openCamera();
         });
@@ -402,9 +445,13 @@ public final class Camera2Controller {
         copyHandler = new Handler(copyThread.getLooper());
 
         if (surfaceView.getHolder().getSurface() != null
-                && surfaceView.getHolder().getSurface().isValid()
-                && surfaceView.getWidth() > 0 && surfaceView.getHeight() > 0) {
+                && surfaceView.getHolder().getSurface().isValid()) {
             surfaceReady = true;
+            Rect frame = surfaceView.getHolder().getSurfaceFrame();
+            if (frame != null && frame.width() > 0 && frame.height() > 0) {
+                surfaceWidth = frame.width();
+                surfaceHeight = frame.height();
+            }
             camHandler.post(this::openCamera);
         }
     }
@@ -419,6 +466,14 @@ public final class Camera2Controller {
             try { captureSession.close(); } catch (Exception ignored) {}
             captureSession = null;
         }
+        clearPreviewPending();
+        synchronized (previewDispatchLock) {
+            if (previewGl != null) {
+                previewGl.release();
+                previewGl = null;
+            }
+        }
+        previewColorScience.resetTemporalState();
         if (cameraDevice != null) {
             try { cameraDevice.close(); } catch (Exception ignored) {}
             cameraDevice = null;
@@ -426,6 +481,10 @@ public final class Camera2Controller {
         if (rawReader != null) {
             try { rawReader.close(); } catch (Exception ignored) {}
             rawReader = null;
+        }
+        if (yuvStatsReader != null) {
+            try { yuvStatsReader.close(); } catch (Exception ignored) {}
+            yuvStatsReader = null;
         }
         synchronized (burstLock) {
             for (Image img : pendingImages.values()) {
@@ -477,6 +536,11 @@ public final class Camera2Controller {
             surfaceReady = (width > 0 && height > 0);
             if (camHandler != null && surfaceReady) {
                 camHandler.post(() -> {
+                    synchronized (previewDispatchLock) {
+                        if (previewGl != null) {
+                            previewGl.updatePreviewSurface(holder.getSurface(), width, height);
+                        }
+                    }
                     if (cameraDevice != null && captureSession == null
                             && previewSize != null
                             && surfaceWidth == previewSize.getWidth()
@@ -516,7 +580,9 @@ public final class Camera2Controller {
                 throw new RuntimeException("Cam " + cameraId + " does not support RAW_SENSOR");
             }
             rawSize = pickLargest(rawSizes);
-            previewSize = pickBestPreview(map.getOutputSizes(SurfaceHolder.class), 1440, 1080);
+            boolean swapAxes = (sensorOrientationDeg == 90 || sensorOrientationDeg == 270);
+            // Unified 1080x1440 portrait buffer size matches Live Photo & 4:3 Open Gate Video
+            previewSize = swapAxes ? new Size(1080, 1440) : new Size(1440, 1080);
             applySurfaceViewLayout();
 
             if (rawReader != null) {
@@ -525,6 +591,15 @@ public final class Camera2Controller {
             rawReader = ImageReader.newInstance(rawSize.getWidth(), rawSize.getHeight(),
                     ImageFormat.RAW_SENSOR, 14);
             rawReader.setOnImageAvailableListener(onRawAvailable, camHandler);
+
+            if (yuvStatsReader != null) {
+                try { yuvStatsReader.close(); } catch (Exception ignored) {}
+            }
+            yuvStatsReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2);
+            yuvStatsReader.setOnImageAvailableListener(reader -> {
+                Image img = reader.acquireLatestImage();
+                if (img != null) img.close();
+            }, camHandler);
 
             Log.i(TAG, "Opening cam=" + cameraId + " raw=" + rawSize + " preview=" + previewSize
                     + " cfaId=" + staticCfaId + " orient=" + sensorOrientationDeg
@@ -572,6 +647,11 @@ public final class Camera2Controller {
         sensorOrientationDeg = (orient != null) ? orient : 90;
         Integer facing = characteristics.get(CameraCharacteristics.LENS_FACING);
         lensFacing = (facing != null) ? facing : CameraCharacteristics.LENS_FACING_BACK;
+
+        float[] apertures = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
+        if (apertures != null && apertures.length > 0 && apertures[0] > 0.5f) {
+            apertureF = apertures[0];
+        }
 
         Float minFd = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
         hasAutoFocus = (minFd != null && minFd > 0.0f);
@@ -729,9 +809,7 @@ public final class Camera2Controller {
                 // Explicit fixed buffer size eliminates Camera2 SurfaceView stretching!
                 surfaceView.getHolder().setFixedSize(previewSize.getWidth(), previewSize.getHeight());
 
-                float targetAspect = (sensorOrientationDeg == 90 || sensorOrientationDeg == 270)
-                        ? ((float) previewSize.getHeight() / (float) previewSize.getWidth())
-                        : ((float) previewSize.getWidth() / (float) previewSize.getHeight());
+                float targetAspect = (float) previewSize.getWidth() / (float) previewSize.getHeight();
                 int targetW;
                 int targetH;
                 float viewAspect = (float) pw / (float) ph;
@@ -772,15 +850,29 @@ public final class Camera2Controller {
         if (displaySurface == null || !displaySurface.isValid()) return;
 
         previewFrameCount = 0;
+        previewColorScience.resetTemporalState();
+        clearPreviewPending();
 
         try {
-            OutputConfiguration prevCfg = new OutputConfiguration(displaySurface);
-            OutputConfiguration rawCfg = new OutputConfiguration(rawReader.getSurface());
-            if (Build.VERSION.SDK_INT >= 33) {
-                prevCfg.setDynamicRangeProfile(DynamicRangeProfiles.STANDARD);
-                rawCfg.setDynamicRangeProfile(DynamicRangeProfiles.STANDARD);
+            synchronized (previewDispatchLock) {
+                if (previewGl != null) {
+                    previewGl.release();
+                    previewGl = null;
+                }
+                boolean isFront = (lensFacing == CameraCharacteristics.LENS_FACING_FRONT);
+                LiveVideoGlPipeline gl = new LiveVideoGlPipeline(
+                        1440, 1080, rawSize.getWidth(), rawSize.getHeight(),
+                        false, staticCfaId, sensorOrientationDeg, isFront);
+                if (!gl.init(displaySurface, surfaceWidth, surfaceHeight)) {
+                    throw new IllegalStateException("Photo preview LiveVideoGlPipeline init failed");
+                }
+                gl.setVibrance(globalVibrance);
+                previewGl = gl;
             }
-            List<OutputConfiguration> outputs = Arrays.asList(prevCfg, rawCfg);
+
+            OutputConfiguration yuvCfg = new OutputConfiguration(yuvStatsReader.getSurface());
+            OutputConfiguration rawCfg = new OutputConfiguration(rawReader.getSurface());
+            List<OutputConfiguration> outputs = Arrays.asList(yuvCfg, rawCfg);
             SessionConfiguration sc = new SessionConfiguration(
                     SessionConfiguration.SESSION_REGULAR,
                     outputs,
@@ -790,17 +882,17 @@ public final class Camera2Controller {
                         public void onConfigured(CameraCaptureSession session) {
                             captureSession = session;
                             isSwitchingCamera = false;
-                            Log.i(TAG, "OPENISP_PREVIEW_MODE cam=" + cameraId + " mode=SDR previewSize=" + previewSize
+                            Log.i(TAG, "OPENISP_PREVIEW_MODE cam=" + cameraId + " mode=RAW_HLG10 previewSize=" + previewSize
                                     + " rawSize=" + rawSize);
-                            listener.onPreviewModeChanged("SDR");
+                            listener.onPreviewModeChanged("HLG10");
                             startPreviewRepeating();
                         }
 
                         @Override
                         public void onConfigureFailed(CameraCaptureSession session) {
                             isSwitchingCamera = false;
-                            Log.w(TAG, "Session configure failed (SDR)");
-                            listener.onStatus("Session configure failed (SDR)");
+                            Log.w(TAG, "Session configure failed (RAW_HLG10)");
+                            listener.onStatus("Session configure failed (RAW_HLG10)");
                         }
                     });
             cameraDevice.createCaptureSession(sc);
@@ -909,24 +1001,26 @@ public final class Camera2Controller {
     }
 
     private void startPreviewRepeating() {
-        if (cameraDevice == null || captureSession == null || isCapturingBurst) return;
-        Surface s = surfaceView.getHolder().getSurface();
-        if (s == null || !s.isValid()) return;
+        if (cameraDevice == null || captureSession == null || isCapturingBurst
+                || rawReader == null || yuvStatsReader == null) return;
         try {
             boolean forceAePulse;
             synchronized (expLock) {
                 forceAePulse = remeterPulseFramesLeft > 0;
             }
             CaptureRequest.Builder b = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-            b.addTarget(s);
+            b.addTarget(rawReader.getSurface());
+            b.addTarget(yuvStatsReader.getSurface());
             b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
             b.set(CaptureRequest.CONTROL_AF_MODE,
                     !hasAutoFocus ? CaptureRequest.CONTROL_AF_MODE_OFF
                                   : (tapAfActive ? CaptureRequest.CONTROL_AF_MODE_AUTO
                                                  : CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE));
-            b.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
-            b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
-            b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
+            b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
+            b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
+            b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF);
+            b.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_OFF);
+            b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_OFF);
             if (faceDetectMode != CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF) {
                 b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, faceDetectMode);
             }
@@ -1036,8 +1130,168 @@ public final class Camera2Controller {
                     listener.onAeConvergedForAutoCapture(result);
                 }
             }
+
+            // Pair with repeating RAW_SENSOR preview frame for unified 10-bit HLG10 GPU viewfinder
+            if (!isCapturingBurst) {
+                Long ts = result.get(CaptureResult.SENSOR_TIMESTAMP);
+                if (ts != null) {
+                    Image img = pendingPreviewImages.remove(ts);
+                    if (img != null) {
+                        dispatchPreviewRawFrame(img, result);
+                    } else {
+                        pendingPreviewResults.put(ts, result);
+                        evictStalePreviewPending();
+                    }
+                }
+            }
         }
     };
+
+    private void dispatchPreviewRawFrame(Image img, TotalCaptureResult res) {
+        synchronized (previewDispatchLock) {
+            if (previewGl == null || isCapturingBurst) {
+                img.close();
+                return;
+            }
+            Image.Plane[] planes = img.getPlanes();
+            if (planes == null || planes.length == 0) {
+                img.close();
+                return;
+            }
+
+            // 1. Dynamic black level -> [R, Gr, Gb, B]
+            float[] blRaw = staticBlackLevel.clone();
+            float[] dynBl = res.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL);
+            if (dynBl != null && dynBl.length >= 4) {
+                System.arraycopy(dynBl, 0, blRaw, 0, 4);
+            }
+            float[] blRggb = new float[4];
+            mapRaw2x2ToRggb(blRaw, staticCfaId, blRggb);
+
+            // 2. As-shot neutral
+            float[] asn = {0.5f, 1.0f, 0.6f};
+            Rational[] ncp = res.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
+            if (ncp != null && ncp.length >= 3) {
+                for (int c = 0; c < 3; c++) {
+                    asn[c] = (ncp[c] != null && ncp[c].getDenominator() != 0) ? ncp[c].floatValue() : 1.0f;
+                }
+            } else {
+                RggbChannelVector gains = res.get(CaptureResult.COLOR_CORRECTION_GAINS);
+                if (gains != null) {
+                    float gr = Math.max(0.1f, gains.getRed());
+                    float gg = Math.max(0.1f, 0.5f * (gains.getGreenEven() + gains.getGreenOdd()));
+                    float gb = Math.max(0.1f, gains.getBlue());
+                    asn[0] = gg / gr; asn[1] = 1.0f; asn[2] = gg / gb;
+                }
+            }
+
+            // 3. Dynamic CCT
+            float[] dynCct = new float[9];
+            readTransformToFloat9(res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM), dynCct);
+
+            // 4. Scene BV & ISO
+            Integer isoObj = res.get(CaptureResult.SENSOR_SENSITIVITY);
+            Long expObj = res.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+            int iso = isoObj != null ? isoObj : 100;
+            long expNs = expObj != null ? expObj : 10_000_000L;
+            double expSec = Math.max(1e-6, expNs / 1e9);
+            float sceneBv = (float) (Math.log((apertureF * apertureF) / expSec) / Math.log(2.0)
+                    - Math.log(Math.max(1.0, iso / 100.0)) / Math.log(2.0));
+
+            previewColorScience.resolveFrameColor(asn, colorMatrix1, colorMatrix2, dynCct,
+                    previewWbMode, previewWbStrength, sceneBv, 0.14f, previewColorParams);
+
+            // 5. Optional 17x13 LSC
+            LensShadingMap lscMap = res.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP);
+            int lscW = 0, lscH = 0;
+            FloatBuffer lscBuf = null;
+            if (lscMap != null && lscMap.getColumnCount() >= 2 && lscMap.getRowCount() >= 2) {
+                lscW = lscMap.getColumnCount();
+                lscH = lscMap.getRowCount();
+                int count = lscW * lscH * 4;
+                if (previewLscCap < count) {
+                    previewLscPingPong[0] = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+                    previewLscPingPong[1] = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+                    previewLscCap = count;
+                }
+                float[] tmp = new float[count];
+                lscMap.copyGainFactors(tmp, 0);
+                FloatBuffer dst = previewLscPingPong[previewLscIdx];
+                previewLscIdx = (previewLscIdx + 1) & 1;
+                dst.position(0);
+                dst.put(tmp, 0, count);
+                dst.position(0);
+                lscBuf = dst;
+            }
+
+            // 6. Compute digital zoom factor for preview (accounts for ISZ already cropped in RAW)
+            Float resZoom = res.get(CaptureResult.CONTROL_ZOOM_RATIO);
+            Rect cropReg = res.get(CaptureResult.SCALER_CROP_REGION);
+            Rect activeArr = characteristics != null
+                    ? characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) : null;
+            boolean iszActive = CAM_MAIN.equals(cameraId) && currentZoom >= 1.99f
+                    && resZoom != null && resZoom <= currentZoom * 0.65f;
+            float cropZoom = (activeArr != null && cropReg != null && cropReg.width() > 0)
+                    ? ((float) activeArr.width() / (float) cropReg.width()) : 1.0f;
+            float resZoomVal = (resZoom != null && resZoom >= 1.0f)
+                    ? resZoom : (iszActive ? Math.max(1.0f, currentZoom / 2.0f) : Math.max(1.0f, currentZoom));
+            float dz = Math.max(1.0f, Math.min(8.0f, Math.max(resZoomVal, cropZoom)));
+            previewGl.setPreviewDigitalZoom(dz);
+
+            float isoLog = (float) (Math.log(Math.max(100.0, iso) / 100.0) / Math.log(2.0));
+            float chromaNr = Math.max(0.20f, Math.min(0.75f, 0.20f + 0.11f * isoLog));
+            boolean accepted = previewGl.submitRawFrame(
+                    planes[0].getBuffer(), planes[0].getRowStride(), img.getTimestamp(),
+                    blRggb, staticWhiteLevel,
+                    previewColorParams.wbGains, previewColorParams.camToBt2020,
+                    lscBuf, lscW, lscH,
+                    0.56f, chromaNr, 0.96f,
+                    img::close);
+            if (!accepted) {
+                img.close();
+            }
+        }
+    }
+
+    private void evictOldestPreviewImage() {
+        if (pendingPreviewImages.isEmpty()) return;
+        long oldest = Long.MAX_VALUE;
+        for (Long k : pendingPreviewImages.keySet()) if (k < oldest) oldest = k;
+        Image old = pendingPreviewImages.remove(oldest);
+        if (old != null) {
+            try { old.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void evictStalePreviewPending() {
+        while (pendingPreviewImages.size() > 3) {
+            evictOldestPreviewImage();
+        }
+        if (pendingPreviewResults.size() > 8) {
+            long oldest = Long.MAX_VALUE;
+            for (Long k : pendingPreviewResults.keySet()) if (k < oldest) oldest = k;
+            pendingPreviewResults.remove(oldest);
+        }
+    }
+
+    private void clearPreviewPending() {
+        Iterator<Map.Entry<Long, Image>> it = pendingPreviewImages.entrySet().iterator();
+        while (it.hasNext()) {
+            Image img = it.next().getValue();
+            it.remove();
+            if (img != null) { try { img.close(); } catch (Exception ignored) {} }
+        }
+        pendingPreviewResults.clear();
+    }
+
+    private static void mapRaw2x2ToRggb(float[] raw2x2, int cfaId, float[] outRggb) {
+        switch (cfaId & 3) {
+            case 0: outRggb[0] = raw2x2[2]; outRggb[1] = raw2x2[3]; outRggb[2] = raw2x2[0]; outRggb[3] = raw2x2[1]; break;
+            case 1: outRggb[0] = raw2x2[0]; outRggb[1] = raw2x2[1]; outRggb[2] = raw2x2[2]; outRggb[3] = raw2x2[3]; break;
+            case 2: outRggb[0] = raw2x2[1]; outRggb[1] = raw2x2[0]; outRggb[2] = raw2x2[3]; outRggb[3] = raw2x2[2]; break;
+            default: outRggb[0] = raw2x2[3]; outRggb[1] = raw2x2[2]; outRggb[2] = raw2x2[1]; outRggb[3] = raw2x2[0]; break;
+        }
+    }
 
     public void triggerTapToFocus(float x, float y, int viewW, int viewH) {
         if (cameraDevice == null || captureSession == null || isCapturingBurst
@@ -1107,14 +1361,14 @@ public final class Camera2Controller {
                 return;
             }
             CaptureRequest.Builder b = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-            b.addTarget(targetSurface);
+            if (yuvStatsReader != null) b.addTarget(yuvStatsReader.getSurface());
+            if (rawReader != null) b.addTarget(rawReader.getSurface());
             b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
             b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
             b.set(CaptureRequest.CONTROL_AF_REGIONS, activeMeteringAreas);
             b.set(CaptureRequest.CONTROL_AE_REGIONS, activeMeteringAreas);
-            b.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
-            b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
-            b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
+            b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
+            b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF);
             if (faceDetectMode != CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF) {
                 b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, faceDetectMode);
             }
@@ -1324,6 +1578,8 @@ public final class Camera2Controller {
         }
 
         isCapturingBurst = true;
+        try { captureSession.stopRepeating(); } catch (Exception ignored) {}
+        clearPreviewPending();
         synchronized (burstLock) {
             for (Image img : pendingImages.values()) {
                 try { img.close(); } catch (Exception ignored) {}
@@ -1416,10 +1672,11 @@ public final class Camera2Controller {
         } catch (Exception e) {
             Log.e(TAG, "captureBurst failed", e);
             isCapturingBurst = false;
-        synchronized (rawPoolLock) {
-            rawBufPool.clear();
-            rawBufPoolCap = 0;
-        }
+            synchronized (rawPoolLock) {
+                rawBufPool.clear();
+                rawBufPoolCap = 0;
+            }
+            startPreviewRepeating();
             listener.onBurstCaptureFailed("captureBurst failed: " + e.getMessage());
             return false;
         }
@@ -1450,12 +1707,22 @@ public final class Camera2Controller {
         Image img;
         try {
             img = reader.acquireNextImage();
+        } catch (IllegalStateException e) {
+            evictOldestPreviewImage();
+            return;
         } catch (Throwable t) {
             return;
         }
         if (img == null) return;
         if (!isCapturingBurst) {
-            img.close();
+            long ts = img.getTimestamp();
+            TotalCaptureResult res = pendingPreviewResults.remove(ts);
+            if (res != null) {
+                dispatchPreviewRawFrame(img, res);
+            } else {
+                pendingPreviewImages.put(ts, img);
+                evictStalePreviewPending();
+            }
             return;
         }
         pendingImages.put(img.getTimestamp(), img);
@@ -1698,6 +1965,7 @@ public final class Camera2Controller {
                         burstDngTemplate,
                         burstStartMs,
                         () -> releaseRawBuffers(bufs));
+                job.vibrance = globalVibrance;
             }
             burstBuffers = null;
             burstDngTemplate = null;
@@ -1711,8 +1979,10 @@ public final class Camera2Controller {
         if (job != null) {
             Log.i(TAG, String.format(Locale.US, "OPENISP_BURST_COPIED frames=%d failed=%d capture_copy_ms=%d",
                     job.frameBuffers.length, failed, captureMs));
+            startPreviewRepeating();
             listener.onBurstReady(job);
         } else {
+            startPreviewRepeating();
             listener.onBurstCaptureFailed("All burst frames failed");
         }
     }

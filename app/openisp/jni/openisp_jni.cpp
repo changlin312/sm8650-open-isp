@@ -110,6 +110,7 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     jfloat post_raw_boost,
     jint wb_mode,
     jfloat wb_natural_strength,
+    jfloat vibrance,
     jint exposure_policy,
     jint roi_type,
     jfloatArray j_roi_rect,
@@ -201,6 +202,7 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     pcfg.wb_mode = wb_mode;
     pcfg.has_wb_strength = 1;
     pcfg.wb_natural_strength = wb_natural_strength;
+    pcfg.vibrance = vibrance;
     pcfg.exposure_policy = exposure_policy;
     pcfg.roi_type = roi_type;
     if (j_roi_rect && env->GetArrayLength(j_roi_rect) >= 4) {
@@ -324,6 +326,69 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeDestroy(
     JNIEnv*, jclass, jlong handle_ptr) {
     auto* h = reinterpret_cast<RawPipeHandle*>(handle_ptr);
     if (h) raw_pipe_destroy(h);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeUnpackRaw10ToU16(
+    JNIEnv* env, jclass,
+    jobject j_src_raw10,
+    jint src_row_stride_bytes,
+    jobject j_dst_u16,
+    jint width,
+    jint height) {
+    if (!j_src_raw10 || !j_dst_u16 || width <= 0 || height <= 0 || (width & 3) != 0) {
+        return JNI_FALSE;
+    }
+    const auto* src = static_cast<const uint8_t*>(env->GetDirectBufferAddress(j_src_raw10));
+    auto* dst = static_cast<uint16_t*>(env->GetDirectBufferAddress(j_dst_u16));
+    const jlong src_cap = env->GetDirectBufferCapacity(j_src_raw10);
+    const jlong dst_cap = env->GetDirectBufferCapacity(j_dst_u16);
+    const int min_src_row = (width / 4) * 5;
+    if (!src || !dst || src_row_stride_bytes < min_src_row) {
+        return JNI_FALSE;
+    }
+    const jlong need_src = static_cast<jlong>(height - 1) * src_row_stride_bytes + min_src_row;
+    const jlong need_dst = static_cast<jlong>(width) * height * 2;
+    if (src_cap < need_src || dst_cap < need_dst) {
+        return JNI_FALSE;
+    }
+
+    const int groups = width / 4;
+    for (int y = 0; y < height; ++y) {
+        const uint8_t* s = src + static_cast<size_t>(y) * src_row_stride_bytes;
+        uint16_t* d = dst + static_cast<size_t>(y) * width;
+        for (int g = 0; g < groups; ++g) {
+            const uint8_t b0 = s[0];
+            const uint8_t b1 = s[1];
+            const uint8_t b2 = s[2];
+            const uint8_t b3 = s[3];
+            const uint8_t lo = s[4];
+            d[0] = static_cast<uint16_t>((static_cast<uint32_t>(b0) << 2) | (lo & 0x03u));
+            d[1] = static_cast<uint16_t>((static_cast<uint32_t>(b1) << 2) | ((lo >> 2) & 0x03u));
+            d[2] = static_cast<uint16_t>((static_cast<uint32_t>(b2) << 2) | ((lo >> 4) & 0x03u));
+            d[3] = static_cast<uint16_t>((static_cast<uint32_t>(b3) << 2) | ((lo >> 6) & 0x03u));
+            s += 5;
+            d += 4;
+        }
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jobject JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeAllocDirect(
+    JNIEnv* env, jclass, jint size_bytes) {
+    if (size_bytes <= 0) return nullptr;
+    void* ptr = std::malloc(static_cast<size_t>(size_bytes));
+    if (!ptr) return nullptr;
+    return env->NewDirectByteBuffer(ptr, static_cast<jlong>(size_bytes));
+}
+
+JNIEXPORT void JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeFreeDirect(
+    JNIEnv* env, jclass, jobject j_buf) {
+    if (!j_buf) return;
+    void* ptr = env->GetDirectBufferAddress(j_buf);
+    if (ptr) std::free(ptr);
 }
 
 }  // extern "C"

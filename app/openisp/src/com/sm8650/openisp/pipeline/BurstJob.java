@@ -1,8 +1,16 @@
 package com.sm8650.openisp.pipeline;
 
+import android.graphics.Bitmap;
+
 import java.nio.ByteBuffer;
 
 public final class BurstJob {
+    public interface LiveCoverCallback {
+        void onCoverReady(byte[] jpegBytes, boolean hasGainmap, String baseName,
+                          Bitmap thumbnail, String engineLogSummary);
+        void onCoverFailed(String error);
+    }
+
     public final ByteBuffer[] frameBuffers;
     public final int width;
     public final int height;
@@ -42,6 +50,8 @@ public final class BurstJob {
     public final byte[] dngTemplateBytes;
     public final long captureTimeMs;
     public final Runnable onReleaseFrameBuffers;
+    public float vibrance = 0.0f;
+    public LiveCoverCallback liveCoverCallback = null;
 
     public BurstJob(
             ByteBuffer[] frameBuffers,

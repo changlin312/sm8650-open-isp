@@ -57,6 +57,7 @@ struct HdrDevelopParams {
     int wb_mode = WB_MODE_RESTORE;  // WbAtmosphereMode
     float wb_natural_strength = 0.50f; // [0.0, 1.0] natural WB retention strength (0.50 = default v3 calibration)
     float sat_boost_scale = 1.0f;   // [0,1] scale on extra midtone saturation boost (0.25f = natural restrained)
+    float vibrance = 0.0f;          // [0.0, 1.0] global hue-preserving gamut-safe natural vibrance
     const int16_t* mfsr_detail_y_q14 = nullptr; // optional 1.5x [mfsr_h * mfsr_w] signed fixed-point (1/16384)
     const uint8_t* mfsr_gate_u8 = nullptr;      // optional 1.5x [mfsr_h * mfsr_w] SNR+robustness gate [0..255]
     int mfsr_w = 0;

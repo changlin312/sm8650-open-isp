@@ -119,6 +119,7 @@ public final class RawVideoRecorderController {
     private int bitrateMbps = 180;
     private int wbMode = RawColorScience.WB_MODE_ATMOSPHERE;
     private float wbNaturalStrength = 0.50f;
+    private volatile float vibrance = 0.0f;
     private int deviceOrientationDeg = 0;
     private int sensorOrientationDeg = 90;
     private boolean isFrontCamera = false;
@@ -320,6 +321,7 @@ public final class RawVideoRecorderController {
                     int pw = surfaceWidth > 0 ? surfaceWidth : targetPrevBufW;
                     int ph = surfaceHeight > 0 ? surfaceHeight : targetPrevBufH;
                     if (nextPipe.init(displaySurface, pw, ph)) {
+                        nextPipe.setVibrance(vibrance);
                         glPipeline = nextPipe;
                         String fmtTag = (rawFormat == ImageFormat.RAW10) ? "RAW10" : "RAW16";
                         String resTag = openGate ? ("OG " + outW + "x" + outH) : ("4K" + activeFps);
@@ -361,6 +363,11 @@ public final class RawVideoRecorderController {
         this.wbMode = (mode == RawColorScience.WB_MODE_RESTORE)
                 ? RawColorScience.WB_MODE_RESTORE : RawColorScience.WB_MODE_ATMOSPHERE;
         this.wbNaturalStrength = Math.max(0f, Math.min(1f, strength));
+    }
+
+    public void setVibrance(float v) {
+        this.vibrance = Math.max(0f, Math.min(1f, v));
+        if (glPipeline != null) glPipeline.setVibrance(this.vibrance);
     }
 
     public void setDeviceOrientationDeg(int deg) {
@@ -440,7 +447,14 @@ public final class RawVideoRecorderController {
             if (p != null) p.addOnLayoutChangeListener(parentLayoutListener);
         });
         Surface s = surfaceView.getHolder().getSurface();
-        if (s != null && s.isValid()) surfaceReady = true;
+        if (s != null && s.isValid()) {
+            surfaceReady = true;
+            Rect frame = surfaceView.getHolder().getSurfaceFrame();
+            if (frame != null && frame.width() > 0 && frame.height() > 0) {
+                surfaceWidth = frame.width();
+                surfaceHeight = frame.height();
+            }
+        }
 
         camHandler.post(this::openCameraInternal);
     }
@@ -746,6 +760,7 @@ public final class RawVideoRecorderController {
             if (!glPipeline.init(displaySurface, pw, ph)) {
                 throw new IllegalStateException("RawVideoGlPipeline init failed");
             }
+            glPipeline.setVibrance(vibrance);
 
             rawReader = ImageReader.newInstance(rawW, rawH, rawFormat, 6);
             rawReader.setOnImageAvailableListener(this::onRawImageAvailable, rawImgHandler);

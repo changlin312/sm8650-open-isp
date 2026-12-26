@@ -84,6 +84,9 @@ private val WB_MODE_LABELS = persistentListOf("自然（推荐）", "还原（�
 private val WB_STRENGTH_PRESETS = floatArrayOf(0.25f, 0.50f, 0.75f, 1.00f)
 private val WB_STRENGTH_LABELS = persistentListOf("0.25 轻", "0.50 推荐", "0.75 浓", "1.00 强")
 
+private val VIBRANCE_PRESETS = floatArrayOf(0.00f, 0.25f, 0.50f, 0.75f)
+private val VIBRANCE_LABELS = persistentListOf("0.00 默认", "0.25 轻", "0.50 鲜明", "0.75 浓郁")
+
 private val EXP_POLICY_LABELS = persistentListOf("全局 ROI（自然）", "旧基线（提亮）")
 
 private val FRAME_VALUES = intArrayOf(0, 4, 6, 8)
@@ -105,6 +108,7 @@ private fun SettingsScreen(onBack: () -> Unit) {
     var hdrHeadroom by remember { mutableFloatStateOf(OpenIspSettings.getHdrHeadroom(ctx)) }
     var wbMode by remember { mutableIntStateOf(OpenIspSettings.getWbMode(ctx)) }
     var wbStrength by remember { mutableFloatStateOf(OpenIspSettings.getWbStrength(ctx)) }
+    var vibrance by remember { mutableFloatStateOf(OpenIspSettings.getVibrance(ctx)) }
     var expPolicy by remember { mutableIntStateOf(OpenIspSettings.getExpPolicy(ctx)) }
     var burstFrames by remember { mutableIntStateOf(OpenIspSettings.getBurstFrames(ctx)) }
     var fullAiAlpha by remember { mutableStateOf(OpenIspSettings.getFullAiAlpha(ctx)) }
@@ -269,6 +273,34 @@ private fun SettingsScreen(onBack: () -> Unit) {
                         )
                     }
 
+                    val vibTag = if (vibrance < 0.01f) {
+                        "0.00 默认"
+                    } else {
+                        String.format(Locale.US, "+%.2f", vibrance)
+                    }
+                    MochiListSliderRow(
+                        value = vibrance,
+                        onValueChange = { v ->
+                            val snapped = ((v / 0.05f).roundToInt().coerceIn(0, 20)) * 0.05f
+                            vibrance = snapped
+                            OpenIspSettings.setVibrance(ctx, snapped)
+                        },
+                        valueRange = 0f..1f,
+                        steps = 19,
+                        title = "全局自然饱和度（Vibrance）",
+                        valueText = vibTag,
+                        supportingText = "作用于拍照、实况与视频（步进 0.05）：优先提振低饱和色彩、保护肤色并严格锁定色域边缘零色偏。",
+                    )
+                    SegmentedRowContainer(
+                        selectedIndex = nearestFloatIndex(VIBRANCE_PRESETS, vibrance),
+                        items = VIBRANCE_LABELS,
+                        onSelect = { idx ->
+                            val v = VIBRANCE_PRESETS[idx]
+                            vibrance = v
+                            OpenIspSettings.setVibrance(ctx, v)
+                        },
+                    )
+
                     LabeledSegmentBlock(
                         icon = "contrast",
                         title = "测光与显影反差策略",
@@ -416,6 +448,7 @@ private fun SettingsScreen(onBack: () -> Unit) {
                         hdrHeadroom = OpenIspSettings.getHdrHeadroom(ctx)
                         wbMode = OpenIspSettings.getWbMode(ctx)
                         wbStrength = OpenIspSettings.getWbStrength(ctx)
+                        vibrance = OpenIspSettings.getVibrance(ctx)
                         expPolicy = OpenIspSettings.getExpPolicy(ctx)
                         burstFrames = OpenIspSettings.getBurstFrames(ctx)
                         fullAiAlpha = OpenIspSettings.getFullAiAlpha(ctx)

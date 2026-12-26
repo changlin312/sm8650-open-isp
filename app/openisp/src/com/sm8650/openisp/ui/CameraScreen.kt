@@ -370,7 +370,32 @@ private fun TopCameraBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (state.cameraMode == 2) {
+            if (state.cameraMode == 3) {
+                TopChip(
+                    label = "4:3 实况",
+                    active = true,
+                    onClick = {},
+                )
+                TopChip(
+                    label = "12M HLG10",
+                    active = true,
+                    onClick = {},
+                )
+                TopChip(
+                    label = if (state.wbMode == 0) "WB 自然" else "WB 还原",
+                    active = state.wbMode == 0,
+                    onClick = callbacks::onCycleWb,
+                )
+                TopChip(
+                    label = if (state.hdrHeadroom > 0.01f) {
+                        String.format(Locale.US, "HDR %.1f", state.hdrHeadroom)
+                    } else {
+                        "SDR"
+                    },
+                    active = state.hdrHeadroom > 0.01f,
+                    onClick = callbacks::onCycleHdr,
+                )
+            } else if (state.cameraMode == 2) {
                 TopChip(
                     label = if (state.rawOpenGate) "4:3 OG" else "16:9 4K",
                     active = state.rawOpenGate,
@@ -550,6 +575,7 @@ private fun TelemetryStrip(state: CameraUiState) {
         3 -> Triple(Color(0xFFEF4444), "REC", true)                  // Recording video
         4 -> Triple(Color(0xFF22C55E), "SAVED", false)               // Saved to gallery
         5 -> Triple(Color(0xFFF43F5E), "ERR", true)                  // Error
+        6 -> Triple(OpenIspPalette.HasselbladOrange, "LIVE", true)   // Recording 1.5s Live post-roll
         else -> Triple(Color(0xFF3A3B42), "", false)                 // Idle / Ready
     }
     val dotAlpha = if (isPulsing) pulseAlpha else 1.0f
@@ -959,10 +985,11 @@ private fun ModeSwitchRow(
     onSelect: (Int) -> Unit,
 ) {
     Row(
-        horizontalArrangement = Arrangement.spacedBy(24.dp),
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ModeLabel(text = "拍照", active = mode == 0, onClick = { onSelect(0) })
+        ModeLabel(text = "实况", active = mode == 3, onClick = { onSelect(3) })
         ModeLabel(text = "视频", active = mode == 2, onClick = { onSelect(2) })
         ModeLabel(text = "快速视频", active = mode == 1, onClick = { onSelect(1) })
     }

@@ -1387,6 +1387,35 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
             }
         }
 
+        // Global hue-preserving, gamut-safe Natural Vibrance ([0.0, 1.0]):
+        // Boosts muted/flat colors more than already-vivid colors, protects skin tones,
+        // and clamps scalar s_safe so ALL 3 channels stay inside [0, 1] with ZERO hue shift.
+        const float vib_user = clampf(p.vibrance, 0.0f, 1.0f);
+        if (vib_user > 1e-3f) {
+            const float yv = 0.2289746f * r + 0.6917385f * g + 0.0792869f * b;
+            const float mxv = std::max(r, std::max(g, b));
+            const float mnv = std::min(r, std::min(g, b));
+            const float chv = (mxv > 1e-4f) ? ((mxv - mnv) / mxv) : 0.0f;
+            const float muted_w = 1.0f - smoothstep(0.15f, 0.85f, chv);
+            const float tone_w = smoothstep(0.02f, 0.12f, yv) * (1.0f - smoothstep(0.75f, 0.96f, yv));
+            float skin_guard = 1.0f;
+            if (r > g && g > b && chv < 0.58f) {
+                const float hue_rg = (r - g) / std::max(1e-4f, r - b);
+                if (hue_rg >= 0.22f && hue_rg <= 0.58f) skin_guard = 0.55f;
+            }
+            float s_max = 1.0f + vib_user * 0.65f * (0.35f + 0.65f * muted_w) * tone_w * skin_guard;
+            if (r < yv - 1e-5f) s_max = std::min(s_max, yv / (yv - r));
+            else if (r > yv + 1e-5f) s_max = std::min(s_max, (1.0f - yv) / (r - yv));
+            if (g < yv - 1e-5f) s_max = std::min(s_max, yv / (yv - g));
+            else if (g > yv + 1e-5f) s_max = std::min(s_max, (1.0f - yv) / (g - yv));
+            if (b < yv - 1e-5f) s_max = std::min(s_max, yv / (yv - b));
+            else if (b > yv + 1e-5f) s_max = std::min(s_max, (1.0f - yv) / (b - yv));
+            const float s_safe = std::max(1.0f, s_max);
+            r = yv + (r - yv) * s_safe;
+            g = yv + (g - yv) * s_safe;
+            b = yv + (b - yv) * s_safe;
+        }
+
         // Gentle highlight desaturation (preserves warm wood, skin tones, and highlights)
         if (y_sdr > 0.82f) {
             float desat = 0.18f * smoothstep(0.82f, 0.99f, y_sdr);

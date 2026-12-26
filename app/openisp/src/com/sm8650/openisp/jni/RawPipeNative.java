@@ -55,6 +55,7 @@ public final class RawPipeNative {
             float postRawBoost,
             int wbMode,
             float wbStrength,
+            float vibrance,
             int exposurePolicy,
             int roiType,
             float[] roiRect,
@@ -69,4 +70,21 @@ public final class RawPipeNative {
             double[] outTimings);
 
     public static native void nativeDestroy(long handle);
+
+    /**
+     * Unpack MIPI CSI-2 RAW10 (5 bytes per 4 pixels) into tightly packed uint16_t (width * 2 bytes/row)
+     * DirectByteBuffer suitable for nativeProcessBurst().
+     */
+    public static native boolean nativeUnpackRaw10ToU16(
+            ByteBuffer srcRaw10,
+            int srcRowStrideBytes,
+            ByteBuffer dstU16,
+            int width,
+            int height);
+
+    /** Allocate native off-heap DirectByteBuffer (outside Android ART 512MB Java heap limit). */
+    public static native ByteBuffer nativeAllocDirect(int sizeBytes);
+
+    /** Free a DirectByteBuffer previously allocated by nativeAllocDirect(). */
+    public static native void nativeFreeDirect(ByteBuffer buf);
 }

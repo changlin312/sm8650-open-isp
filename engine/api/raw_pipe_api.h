@@ -75,6 +75,7 @@ typedef struct {
     int32_t roi_type;               // 0 = CENTER, 1 = TAP, 2 = FACE
     float roi_rect[4];              // normalized [left, top, right, bottom] in cropped frame
     float scene_bv;                 // pre-ETTR metered BV; <= -90.0f means unknown (fallback 6.0)
+    float vibrance;                 // [0.0, 1.0], step 0.05; hue-preserving gamut-safe natural vibrance (0.0 = default)
 } PipelineConfig;
 
 typedef struct {

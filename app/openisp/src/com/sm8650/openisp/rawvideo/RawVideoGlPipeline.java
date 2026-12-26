@@ -238,6 +238,7 @@ public final class RawVideoGlPipeline {
             "uniform float uExposureGain;\n" + // Calibrated linear gain (default ~1.35)
             "uniform float uChromaNr;\n" +     // ISO-adaptive chroma bilateral strength [0..0.85]
             "uniform float uSatScale;\n" +     // Natural saturation (default ~0.96)
+            "uniform float uVibrance;\n" +     // Global hue-preserving gamut-safe vibrance [0..1]
             "\n" +
             "const vec3 BT2020_Y = vec3(0.2627, 0.6780, 0.0593);\n" +
             "const float HLG_A = 0.17883277;\n" +
@@ -320,6 +321,30 @@ public final class RawVideoGlPipeline {
             "    float effSat = uSatScale * highSatDamp * hiDesat;\n" +
             "    rgb = max(vec3(0.0), vec3(yCur) + (rgb - vec3(yCur)) * effSat);\n" +
             "\n" +
+            "    // 3b. Hue-preserving, gamut-safe Natural Vibrance ([0..1])\n" +
+            "    if (uVibrance > 0.001) {\n" +
+            "        float yv = max(dot(rgb, BT2020_Y), 1e-6);\n" +
+            "        float mxv = max(rgb.r, max(rgb.g, rgb.b));\n" +
+            "        float mnv = min(rgb.r, min(rgb.g, rgb.b));\n" +
+            "        float chv = (mxv > 1e-4) ? ((mxv - mnv) / mxv) : 0.0;\n" +
+            "        float mutedW = 1.0 - smoothstep(0.15, 0.85, chv);\n" +
+            "        float toneW = smoothstep(0.01, 0.06, yv) * (1.0 - smoothstep(0.28, 0.72, yv));\n" +
+            "        float skinGuard = 1.0;\n" +
+            "        if (rgb.r > rgb.g && rgb.g > rgb.b && chv < 0.58) {\n" +
+            "            float hueRg = (rgb.r - rgb.g) / max(1e-4, rgb.r - rgb.b);\n" +
+            "            if (hueRg >= 0.22 && hueRg <= 0.58) skinGuard = 0.55;\n" +
+            "        }\n" +
+            "        float sMax = 1.0 + uVibrance * 0.65 * (0.35 + 0.65 * mutedW) * toneW * skinGuard;\n" +
+            "        if (rgb.r < yv - 1e-5) sMax = min(sMax, yv / (yv - rgb.r));\n" +
+            "        else if (rgb.r > yv + 1e-5) sMax = min(sMax, (1.0 - yv) / (rgb.r - yv));\n" +
+            "        if (rgb.g < yv - 1e-5) sMax = min(sMax, yv / (yv - rgb.g));\n" +
+            "        else if (rgb.g > yv + 1e-5) sMax = min(sMax, (1.0 - yv) / (rgb.g - yv));\n" +
+            "        if (rgb.b < yv - 1e-5) sMax = min(sMax, yv / (yv - rgb.b));\n" +
+            "        else if (rgb.b > yv + 1e-5) sMax = min(sMax, (1.0 - yv) / (rgb.b - yv));\n" +
+            "        float sSafe = max(1.0, sMax);\n" +
+            "        rgb = vec3(yv) + (rgb - vec3(yv)) * sSafe;\n" +
+            "    }\n" +
+            "\n" +
             "    // 4. Forward BT.2100 HLG OETF -> 10-bit output\n" +
             "    outHlg = vec4(linearToHlg(rgb), 1.0);\n" +
             "}\n";
@@ -379,7 +404,7 @@ public final class RawVideoGlPipeline {
     // Cached uniform locations
     private int p0Mvp, p0RawTex, p0LscTex, p0IsRaw10, p0CfaId, p0Bl, p0Wl, p0HasLsc, p0SubOrigin, p0SensorSize;
     private int p1Mvp, p1BayerTex, p1LscTex, p1CfaId, p1Halo, p1HasLsc, p1CropOrigin, p1SensorSize, p1Wb, p1Ccm;
-    private int p2Mvp, p2LinTex, p2TexelSize, p2ExpGain, p2ChromaNr, p2SatScale;
+    private int p2Mvp, p2LinTex, p2TexelSize, p2ExpGain, p2ChromaNr, p2SatScale, p2Vibrance;
     private int p3Mvp, p3HlgTex;
 
     private final FloatBuffer posBuf;
@@ -391,6 +416,7 @@ public final class RawVideoGlPipeline {
     private volatile int previewViewportW = 1080;
     private volatile int previewViewportH = 1920;
     private volatile boolean recordingActive = false;
+    private volatile float vibrance = 0.0f;
     private volatile long renderedFrames = 0;
     private volatile double lastGpuMs = 0.0;
 
@@ -437,6 +463,7 @@ public final class RawVideoGlPipeline {
     public double getLastGpuMs() { return lastGpuMs; }
     public long getRenderedFrames() { return renderedFrames; }
     public boolean isBusy() { return inFlight.get() >= MAX_IN_FLIGHT; }
+    public void setVibrance(float v) { this.vibrance = Math.max(0.0f, Math.min(1.0f, v)); }
 
     public boolean init(Surface previewSurface, int previewW, int previewH) {
         this.previewViewportW = Math.max(1, previewW);
@@ -681,6 +708,7 @@ public final class RawVideoGlPipeline {
         p2ExpGain = GLES30.glGetUniformLocation(progPass2, "uExposureGain");
         p2ChromaNr = GLES30.glGetUniformLocation(progPass2, "uChromaNr");
         p2SatScale = GLES30.glGetUniformLocation(progPass2, "uSatScale");
+        p2Vibrance = GLES30.glGetUniformLocation(progPass2, "uVibrance");
 
         p3Mvp = GLES30.glGetUniformLocation(progPass3, "uMvp");
         p3HlgTex = GLES30.glGetUniformLocation(progPass3, "uHlgTex");
@@ -854,6 +882,7 @@ public final class RawVideoGlPipeline {
         GLES30.glUniform1f(p2ExpGain, exposureGain);
         GLES30.glUniform1f(p2ChromaNr, chromaNr);
         GLES30.glUniform1f(p2SatScale, satScale);
+        GLES30.glUniform1f(p2Vibrance, vibrance);
         drawQuad(texUnitBuf);
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
