@@ -681,46 +681,74 @@ public final class Camera2Controller {
     };
 
     private void applySurfaceViewLayout() {
-        surfaceView.post(() -> {
-            attachParentLayoutListener();
-            ViewGroup parent = (ViewGroup) surfaceView.getParent();
-            if (parent == null || previewSize == null) return;
-            int pw = parent.getWidth();
-            int ph = parent.getHeight();
-            if (pw <= 0 || ph <= 0) return;
+        applySurfaceViewLayoutInternal(null);
+    }
 
-            // Explicit fixed buffer size eliminates Camera2 SurfaceView stretching!
-            surfaceView.getHolder().setFixedSize(previewSize.getWidth(), previewSize.getHeight());
+    private void applySurfaceViewLayoutSync() {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            applySurfaceViewLayoutInternal(null);
+            return;
+        }
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        applySurfaceViewLayoutInternal(latch);
+        try {
+            latch.await(300, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
 
-            float targetAspect = (sensorOrientationDeg == 90 || sensorOrientationDeg == 270)
-                    ? ((float) previewSize.getHeight() / (float) previewSize.getWidth())
-                    : ((float) previewSize.getWidth() / (float) previewSize.getHeight());
-            int targetW;
-            int targetH;
-            float viewAspect = (float) pw / (float) ph;
-            if (viewAspect > targetAspect) {
-                targetH = ph;
-                targetW = Math.round(ph * targetAspect);
-            } else {
-                targetW = pw;
-                targetH = Math.round(pw / targetAspect);
+    private void applySurfaceViewLayoutInternal(java.util.concurrent.CountDownLatch doneLatch) {
+        Runnable task = () -> {
+            try {
+                attachParentLayoutListener();
+                ViewGroup parent = (ViewGroup) surfaceView.getParent();
+                if (parent == null || previewSize == null) return;
+                int pw = parent.getWidth();
+                int ph = parent.getHeight();
+                if (pw <= 0 || ph <= 0) return;
+
+                // Explicit fixed buffer size eliminates Camera2 SurfaceView stretching!
+                surfaceView.getHolder().setFixedSize(previewSize.getWidth(), previewSize.getHeight());
+
+                float targetAspect = (sensorOrientationDeg == 90 || sensorOrientationDeg == 270)
+                        ? ((float) previewSize.getHeight() / (float) previewSize.getWidth())
+                        : ((float) previewSize.getWidth() / (float) previewSize.getHeight());
+                int targetW;
+                int targetH;
+                float viewAspect = (float) pw / (float) ph;
+                if (viewAspect > targetAspect) {
+                    targetH = ph;
+                    targetW = Math.round(ph * targetAspect);
+                } else {
+                    targetW = pw;
+                    targetH = Math.round(pw / targetAspect);
+                }
+                ViewGroup.LayoutParams cur = surfaceView.getLayoutParams();
+                if (cur == null || cur.width != targetW || cur.height != targetH) {
+                    FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                            targetW, targetH, Gravity.CENTER);
+                    surfaceView.setLayoutParams(lp);
+                }
+            } finally {
+                if (doneLatch != null) doneLatch.countDown();
             }
-            ViewGroup.LayoutParams cur = surfaceView.getLayoutParams();
-            if (cur == null || cur.width != targetW || cur.height != targetH) {
-                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                        targetW, targetH, Gravity.CENTER);
-                surfaceView.setLayoutParams(lp);
-            }
-        });
+        };
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            task.run();
+        } else {
+            surfaceView.post(task);
+        }
     }
 
     private void createSession() {
         if (cameraDevice == null || !surfaceReady || camExecutor == null) return;
+        // Guarantee SurfaceHolder.setFixedSize(1440, 1080) & 3:4 layout run BEFORE HAL session creation
+        applySurfaceViewLayoutSync();
         Surface displaySurface = surfaceView.getHolder().getSurface();
         if (displaySurface == null || !displaySurface.isValid()) return;
 
         previewFrameCount = 0;
-        applySurfaceViewLayout();
 
         try {
             OutputConfiguration prevCfg = new OutputConfiguration(displaySurface);

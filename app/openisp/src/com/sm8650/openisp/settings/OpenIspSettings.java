@@ -18,6 +18,8 @@ public final class OpenIspSettings {
     public static final String KEY_EXP_POLICY      = "exp_policy";
     public static final String KEY_BURST_FRAMES    = "burst_frames";
     public static final String KEY_FULL_AI_ALPHA   = "full_ai_alpha";
+    public static final String KEY_SHOW_ENG_HUD    = "show_eng_hud";
+    public static final String KEY_SHOW_LEVEL      = "show_level";
 
     // Factory defaults
     public static final int     DEFAULT_JPEG_QUALITY  = 92;
@@ -29,6 +31,8 @@ public final class OpenIspSettings {
     public static final int     DEFAULT_EXP_POLICY    = 0;     // 0=全局ROI, 1=旧基线
     public static final int     DEFAULT_BURST_FRAMES  = 0;     // 0=自动(4/6/8f), 4, 6, 8
     public static final boolean DEFAULT_FULL_AI_ALPHA = false; // false=自适应(0.85/0.15), true=全AI(1.0)
+    public static final boolean DEFAULT_SHOW_ENG_HUD  = false;
+    public static final boolean DEFAULT_SHOW_LEVEL    = true;
 
     private OpenIspSettings() {}
 
@@ -117,6 +121,22 @@ public final class OpenIspSettings {
         prefs(ctx).edit().putBoolean(KEY_FULL_AI_ALPHA, v).apply();
     }
 
+    public static boolean getShowEngHud(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_SHOW_ENG_HUD, DEFAULT_SHOW_ENG_HUD);
+    }
+
+    public static void setShowEngHud(Context ctx, boolean v) {
+        prefs(ctx).edit().putBoolean(KEY_SHOW_ENG_HUD, v).apply();
+    }
+
+    public static boolean getShowLevel(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_SHOW_LEVEL, DEFAULT_SHOW_LEVEL);
+    }
+
+    public static void setShowLevel(Context ctx, boolean v) {
+        prefs(ctx).edit().putBoolean(KEY_SHOW_LEVEL, v).apply();
+    }
+
     public static void resetAllToDefaults(Context ctx) {
         prefs(ctx).edit()
                 .putInt(KEY_JPEG_QUALITY, DEFAULT_JPEG_QUALITY)
@@ -128,6 +148,8 @@ public final class OpenIspSettings {
                 .putInt(KEY_EXP_POLICY, DEFAULT_EXP_POLICY)
                 .putInt(KEY_BURST_FRAMES, DEFAULT_BURST_FRAMES)
                 .putBoolean(KEY_FULL_AI_ALPHA, DEFAULT_FULL_AI_ALPHA)
+                .putBoolean(KEY_SHOW_ENG_HUD, DEFAULT_SHOW_ENG_HUD)
+                .putBoolean(KEY_SHOW_LEVEL, DEFAULT_SHOW_LEVEL)
                 .apply();
     }
 }

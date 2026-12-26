@@ -5,9 +5,23 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
 ## [Unreleased]
 
 ### Planned
-- **Phase 3C (`SpectraLab` Film Simulation)** & **Phase 3D (`VIDEO` slot)**:
-  - Film simulation mode reusing **SpectraLab** (Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette, unified GLES preview & final pass).
-  - Minimal Camera2 + `MediaRecorder` `VIDEO` slot.
+- **Phase 3D (`VIDEO` stream)** & **Phase 3C (`SpectraLab` Film Simulation)**:
+  - Minimal Camera2 + `MediaRecorder` / hardware-encoded `VIDEO` mode wired to the new `拍照 / 视频` UI slot.
+  - Film simulation mode reusing **SpectraLab** (Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette).
+
+## [1.4.0] - 2026-12-26
+
+### Added & Improved
+- **Unified Hasselblad `#F26E22` × `mochi-compose` Camera & Settings UI (`feat/ui-mochi-phase1`)**:
+  - Migrated `app/openisp/` to a self-contained Gradle + Kotlin `2.3.0` + Jetpack Compose + `mochi-compose:0.7.0` + `mochi-icons:0.7.0` build (`build_and_install.ps1` now runs `assembleRelease` with debug signing, eliminating Android 15/16 debuggable 16 KB warnings while preserving `engine/build_android.ps1` and uncompressed QNN model/JSON asset staging).
+  - Introduced [OpenIspTheme.kt](app/openisp/src/com/sm8650/openisp/ui/theme/OpenIspTheme.kt) locked to Hasselblad shutter orange (`#F26E22`) with **all liquid glass / live blur disabled** for zero preview latency and zero emojis across the UI (replaced with crisp Lucide vector icons).
+  - Rebuilt [SettingsActivity.kt](app/openisp/src/com/sm8650/openisp/ui/SettingsActivity.kt) in clean light mode (`#F5F5F7` canvas + pure white G2 rounded grouped cards, `MochiLargeTitleScaffold`, `MochiListSliderRow`, `MochiSwitch`, `MochiSegmentedControl`, `MochiConfirmationDialog`, plus `双轴水平仪` and `显示工程调试 HUD` toggles).
+  - Rebuilt the camera main screen ([CameraScreen.kt](app/openisp/src/com/sm8650/openisp/ui/CameraScreen.kt) hosted by [MainActivity.java](app/openisp/src/com/sm8650/openisp/ui/MainActivity.java)) while preserving native `SurfaceView`, `Camera2Controller`, and `CaptureQueue`: minimal top utility strip, 4-corner framing marks, calm monospace telemetry bar, `MochiSegmentedControl` (`0.7× / 1× / 2× / 5×`) + expandable zoom rail, spring-animated Hasselblad precision tick dial drawer (`ISO / S / EV` with `origin=0` EV slider), `拍照 / 视频` mode switch, and machined `#F26E22` mechanical shutter button with background queue arc + flip camera button.
+  - Added precision **two-stage dual-axis spirit level** ([SpiritLevelOverlay.kt](app/openisp/src/com/sm8650/openisp/ui/SpiritLevelOverlay.kt)): Stage 1 horizontal Roll snap (`≤ 0.45°`, soft amber + `CLOCK_TICK` haptic), Stage 2 full Roll+Pitch lock (`≤ 0.45° & ≤ 0.70°`, vivid `#F26E22` + `CONFIRM` haptic), automatic GCam-style top-down crosshair mode (`≤ 0.60°`), and auto-fade on steep tilts.
+  - Replaced App launcher icons (`mdpi`–`xxxhdpi`) with a bespoke matte dark graphite Hasselblad optical lens icon featuring generous breathing room and a crisp upper-right `#F26E22` indicator dot.
+
+### Fixed
+- **Intermittent Viewfinder Aspect-Ratio Stretch**: Synchronized `SurfaceHolder.setFixedSize(previewSize)` and 3:4 layout (`applySurfaceViewLayoutSync`) on the UI thread before `CameraDevice.createCaptureSession()` in `Camera2Controller.java`, and locked the Compose viewfinder container to `aspectRatio(3f / 4f)` in `CameraScreen.kt`.
 
 ## [1.3.2] - 2026-12-26
 
