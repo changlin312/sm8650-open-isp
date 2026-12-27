@@ -1109,12 +1109,8 @@ public class MainActivity extends ComponentActivity {
 
     private void setThumbnailBitmap(Bitmap bmp) {
         if (bmp == null) return;
-        Bitmap old = lastThumbBmp;
         lastThumbBmp = bmp;
         uiState.setThumbBitmap(bmp);
-        if (old != null && old != bmp && !old.isRecycled()) {
-            old.recycle();
-        }
     }
 
     private final CaptureQueue.Listener queueListener = new CaptureQueue.Listener() {
@@ -1585,11 +1581,18 @@ public class MainActivity extends ComponentActivity {
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        if (requestCode == REQ_CAMERA && grantResults.length > 0
-                && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            if (camera != null) camera.start();
-        } else {
-            setStatus("CAMERA permission denied");
+        if (requestCode == REQ_CAMERA) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                if (camera != null) camera.start();
+            } else {
+                setStatus("CAMERA permission denied");
+            }
+        } else if (requestCode == REQ_CAMERA + 1) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                setStatus("RECORD_AUDIO granted");
+            } else {
+                setStatus("RECORD_AUDIO denied (video will record muted)");
+            }
         }
     }
 }

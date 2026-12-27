@@ -45,8 +45,8 @@ android {
         applicationId = "com.sm8650.openisp"
         minSdk = 31
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.4.1-preview-fix"
+        versionCode = 8
+        versionName = "1.6.1-hardened"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

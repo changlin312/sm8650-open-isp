@@ -6,7 +6,7 @@
 param(
   [string]$SdkRoot = "C:\ANDROID\Sdk",
   [string]$QairtRoot = "C:\QualcomnSDK\qairt\2.53.0.261127",
-  [string]$AndroidPlatform = "android-33",
+  [string]$AndroidPlatform = "android-31",
   [switch]$Clean
 )
 

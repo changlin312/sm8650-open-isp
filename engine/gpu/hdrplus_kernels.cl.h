@@ -1063,8 +1063,9 @@ __kernel void mfsr_splat_1_5x(
     float l_c  = tens.w;
 
     // Tile coordinates for bilinear flow interpolation in 4ch space
-    float tx_f = clamp(lx / (float)tile_stride - 0.5f, 0.0f, (float)(nx - 1));
-    float ty_f = clamp(ly / (float)tile_stride - 0.5f, 0.0f, (float)(ny - 1));
+    // Tile (r, c) center is at (r * tile_stride + tile_size/2) = (r + 1) * tile_stride
+    float tx_f = clamp(lx / (float)tile_stride - 1.0f, 0.0f, (float)(nx - 1));
+    float ty_f = clamp(ly / (float)tile_stride - 1.0f, 0.0f, (float)(ny - 1));
     int tx0 = (int)floor(tx_f);
     int ty0 = (int)floor(ty_f);
     int tx1 = min(tx0 + 1, nx - 1);

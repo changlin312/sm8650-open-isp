@@ -2,6 +2,7 @@
 #include "rcd_demosaic.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <thread>
@@ -44,19 +45,18 @@ inline float lerpf(float a, float b, float t) {
 }
 
 const uint8_t* get_p3_srgb_lut() {
-    static uint8_t lut[4096];
-    static bool init = false;
-    if (!init) {
+    static const std::array<uint8_t, 4096> lut = []() {
+        std::array<uint8_t, 4096> table{};
         for (int i = 0; i < 4096; ++i) {
             double x = static_cast<double>(i) / 4095.0;
             double y = (x <= 0.0031308) ? (12.92 * x)
                                         : (1.055 * std::pow(x, 1.0 / 2.4) - 0.055);
             int q = static_cast<int>(std::llround(std::min(1.0, std::max(0.0, y)) * 255.0));
-            lut[i] = static_cast<uint8_t>(clamp_i(q, 0, 255));
+            table[static_cast<size_t>(i)] = static_cast<uint8_t>(clamp_i(q, 0, 255));
         }
-        init = true;
-    }
-    return lut;
+        return table;
+    }();
+    return lut.data();
 }
 
 bool invert_3x3(const double m[9], double inv[9]) {
@@ -542,19 +542,20 @@ inline float hncs_sdr_curve(float x) {
     constexpr int kN = 4096;
     constexpr float kXMax = 4.0f;
     constexpr float kScale = static_cast<float>(kN) / kXMax;
-    static float lut[kN + 1];
-    static bool init = false;
-    if (!init) {
+    static const std::array<float, kN + 1> lut = []() {
+        std::array<float, kN + 1> table{};
         for (int i = 0; i <= kN; ++i) {
-            lut[i] = hncs_sdr_curve_exact(static_cast<float>(i) * (kXMax / static_cast<float>(kN)));
+            table[static_cast<size_t>(i)] =
+                hncs_sdr_curve_exact(static_cast<float>(i) * (kXMax / static_cast<float>(kN)));
         }
-        init = true;
-    }
+        return table;
+    }();
     if (x >= kXMax) return hncs_sdr_curve_exact(x);
     const float f = x * kScale;
     const int idx = static_cast<int>(f);
     const float frac = f - static_cast<float>(idx);
-    return lut[idx] + (lut[idx + 1] - lut[idx]) * frac;
+    return lut[static_cast<size_t>(idx)] +
+           (lut[static_cast<size_t>(idx + 1)] - lut[static_cast<size_t>(idx)]) * frac;
 }
 
 float compute_min_lsc_gain(const HdrDevelopParams& p) {

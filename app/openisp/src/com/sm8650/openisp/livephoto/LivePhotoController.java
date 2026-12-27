@@ -494,8 +494,9 @@ public final class LivePhotoController {
      */
     public boolean triggerLiveShot(CaptureQueue queue) {
         if (!started || rawRingPool == null || encodedRing == null || queue == null) return false;
-        if (!queue.canAccept()) {
-            listener.onLiveStatus("处理队列繁忙 (Q:" + queue.getInFlight() + "/" + CaptureQueue.MAX_IN_FLIGHT + ")");
+        int totalPending = queue.getInFlight() + pendingShots.size();
+        if (!queue.canAccept() || totalPending >= CaptureQueue.MAX_IN_FLIGHT) {
+            listener.onLiveStatus("处理队列繁忙 (Q:" + totalPending + "/" + CaptureQueue.MAX_IN_FLIGHT + ")");
             return false;
         }
 

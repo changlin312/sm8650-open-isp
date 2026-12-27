@@ -523,7 +523,6 @@ public final class Camera2Controller {
             pendingResults.clear();
         }
         isCapturingBurst = false;
-        clearRawBufPool();
 
         if (camThread != null) {
             camThread.quitSafely();
@@ -534,10 +533,22 @@ public final class Camera2Controller {
         }
         if (copyThread != null) {
             copyThread.quitSafely();
-            try { copyThread.join(1000); } catch (InterruptedException ignored) {}
+            try { copyThread.join(1500); } catch (InterruptedException ignored) {}
             copyThread = null;
             copyHandler = null;
         }
+        synchronized (burstLock) {
+            if (burstBuffers != null) {
+                for (int i = 0; i < burstBuffers.length; i++) {
+                    if (burstBuffers[i] != null) {
+                        RawPipeNative.nativeFreeDirect(burstBuffers[i]);
+                        burstBuffers[i] = null;
+                    }
+                }
+                burstBuffers = null;
+            }
+        }
+        clearRawBufPool();
     }
 
     private final SurfaceHolder.Callback surfaceCallback = new SurfaceHolder.Callback() {
@@ -1514,7 +1525,7 @@ public final class Camera2Controller {
             int wbMode,
             float wbStrength,
             int exposurePolicy) {
-        if (isCapturingBurst || cameraDevice == null || captureSession == null || characteristics == null) {
+        if (isCapturingBurst || isSwitchingCamera || cameraDevice == null || captureSession == null || characteristics == null) {
             return false;
         }
         TotalCaptureResult ref = lastPreviewResult;
@@ -1739,7 +1750,13 @@ public final class Camera2Controller {
         try {
             img = reader.acquireNextImage();
         } catch (IllegalStateException e) {
-            evictOldestPreviewImage();
+            if (isCapturingBurst) {
+                Log.w(TAG, "Burst acquireNextImage overflow; counting as failed frame");
+                synchronized (burstLock) { failedFrames++; }
+                checkBurstReady();
+            } else {
+                evictOldestPreviewImage();
+            }
             return;
         } catch (Throwable t) {
             return;

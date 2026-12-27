@@ -1,6 +1,7 @@
 #include "isp_stage3.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <thread>
@@ -19,19 +20,18 @@ inline int clamp_i(int v, int lo, int hi) {
 }
 
 const uint8_t* get_srgb_lut() {
-    static uint8_t lut[4096];
-    static bool init = false;
-    if (!init) {
+    static const std::array<uint8_t, 4096> lut = []() {
+        std::array<uint8_t, 4096> table{};
         for (int i = 0; i < 4096; ++i) {
             double x = static_cast<double>(i) / 4095.0;
             double y = (x <= 0.0031308) ? (12.92 * x)
                                         : (1.055 * std::pow(x, 1.0 / 2.4) - 0.055);
             int q = static_cast<int>(std::llround(std::min(1.0, std::max(0.0, y)) * 255.0));
-            lut[i] = static_cast<uint8_t>(clamp_i(q, 0, 255));
+            table[static_cast<size_t>(i)] = static_cast<uint8_t>(clamp_i(q, 0, 255));
         }
-        init = true;
-    }
-    return lut;
+        return table;
+    }();
+    return lut.data();
 }
 
 bool invert_3x3(const double m[9], double inv[9]) {

@@ -558,17 +558,6 @@ private fun TelemetryStrip(state: CameraUiState) {
         "$focal$isz  ·  ${ExposureControlState.formatShutter(exp)}  ·  ISO $iso$q"
     }
 
-    val pulse = rememberInfiniteTransition(label = "ledPulse")
-    val pulseAlpha by pulse.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 520),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "ledAlpha",
-    )
-
     val (ledColor, ledLabel, isPulsing) = when (state.indicatorState) {
         1 -> Triple(OpenIspPalette.HasselbladOrange, "RAW", true)    // Capturing RAW frames
         2 -> Triple(Color(0xFF38BDF8), "PROC", true)                 // Background GPU+NPU processing
@@ -578,7 +567,21 @@ private fun TelemetryStrip(state: CameraUiState) {
         6 -> Triple(OpenIspPalette.HasselbladOrange, "LIVE", true)   // Recording 1.5s Live post-roll
         else -> Triple(Color(0xFF3A3B42), "", false)                 // Idle / Ready
     }
-    val dotAlpha = if (isPulsing) pulseAlpha else 1.0f
+    val dotAlpha = if (isPulsing) {
+        val pulse = rememberInfiniteTransition(label = "ledPulse")
+        val anim by pulse.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 520),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "ledAlpha",
+        )
+        anim
+    } else {
+        1.0f
+    }
 
     Row(
         modifier = Modifier

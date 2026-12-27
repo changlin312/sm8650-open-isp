@@ -396,6 +396,11 @@ public final class VideoRecorderController {
         Surface s = surfaceView.getHolder().getSurface();
         if (s != null && s.isValid()) {
             surfaceReady = true;
+            android.graphics.Rect f = surfaceView.getHolder().getSurfaceFrame();
+            if (f != null && f.width() > 0 && f.height() > 0) {
+                surfaceWidth = f.width();
+                surfaceHeight = f.height();
+            }
         }
         camHandler.post(this::openCameraInternal);
     }

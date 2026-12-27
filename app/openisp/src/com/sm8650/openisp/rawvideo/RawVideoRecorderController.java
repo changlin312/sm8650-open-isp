@@ -941,7 +941,22 @@ public final class RawVideoRecorderController {
     }
 
     private void onRawImageAvailable(ImageReader reader) {
-        Image img = reader.acquireNextImage();
+        Image img;
+        try {
+            img = reader.acquireNextImage();
+        } catch (IllegalStateException e) {
+            evictStalePending();
+            if (!pendingImages.isEmpty()) {
+                Long oldestTs = pendingImages.keySet().iterator().next();
+                Image old = pendingImages.remove(oldestTs);
+                if (old != null) {
+                    try { old.close(); } catch (Exception ignored) {}
+                }
+            }
+            return;
+        } catch (Throwable t) {
+            return;
+        }
         if (img == null) return;
         if (!started || glPipeline == null) {
             img.close();

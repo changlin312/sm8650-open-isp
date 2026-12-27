@@ -44,6 +44,7 @@ static constexpr cl_device_type CL_DEVICE_TYPE_GPU = (1ULL << 2);
 static constexpr cl_device_type CL_DEVICE_TYPE_ALL = 0xFFFFFFFFULL;
 static constexpr cl_device_info CL_DEVICE_NAME = 0x102B;
 static constexpr cl_device_info CL_DEVICE_VENDOR = 0x102C;
+static constexpr cl_device_info CL_DRIVER_VERSION = 0x102D;
 static constexpr cl_device_info CL_DEVICE_VERSION = 0x102F;
 static constexpr cl_device_info CL_DEVICE_MAX_COMPUTE_UNITS = 0x1002;
 static constexpr cl_device_info CL_DEVICE_LOCAL_MEM_SIZE = 0x1023;

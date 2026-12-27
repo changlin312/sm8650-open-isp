@@ -22,7 +22,7 @@ public final class Raw10RingPool {
 
     public static final class FrameSlot {
         public final int slotIndex;
-        public final ByteBuffer raw10Buf; // tightly packed (width/4*5) * height bytes
+        public ByteBuffer raw10Buf; // tightly packed (width/4*5) * height bytes (nulled on deferred release)
         public final int tightRowBytes;
         public final int width;
         public final int height;
@@ -217,6 +217,10 @@ public final class Raw10RingPool {
             for (FrameSlot s : pinned) {
                 if (s != null && s.refCount > 0) {
                     s.refCount--;
+                    if (released && s.refCount == 0 && s.raw10Buf != null) {
+                        RawPipeNative.nativeFreeDirect(s.raw10Buf);
+                        s.raw10Buf = null;
+                    }
                 }
             }
         }
@@ -228,9 +232,10 @@ public final class Raw10RingPool {
             released = true;
             for (FrameSlot s : slots) {
                 s.seqId = -1L;
-                s.refCount = 0;
-                if (s.raw10Buf != null) {
+                if (s.refCount <= 0 && s.raw10Buf != null) {
+                    s.refCount = 0;
                     RawPipeNative.nativeFreeDirect(s.raw10Buf);
+                    s.raw10Buf = null;
                 }
             }
         }

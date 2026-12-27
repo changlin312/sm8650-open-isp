@@ -245,15 +245,23 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
         n_outs = g0.graphInfoV1.numGraphOutputs;
         g_outs = g0.graphInfoV1.graphOutputs;
     }
-    if (n_ins < 1 || n_outs < 1) {
+    if (n_ins != 1 || n_outs != 1) {
         sys_api.systemContextFree(sys_ctx);
-        if (err) *err = "Graph must have at least 1 input and 1 output";
+        if (err) *err = "Graph must have exactly 1 input and 1 output";
         shutdown();
         return false;
     }
     extract_tensor_spec(g_ins[0], m0.in_spec);
     extract_tensor_spec(g_outs[0], m0.out_spec);
     sys_api.systemContextFree(sys_ctx);
+
+    if (m0.in_spec.data_type != QNN_DATATYPE_UFIXED_POINT_16 ||
+        m0.out_spec.data_type != QNN_DATATYPE_UFIXED_POINT_16 ||
+        m0.in_spec.rank != 4 || m0.out_spec.rank != 4) {
+        if (err) *err = "Primary model must be rank-4 uFxp_16 IO";
+        shutdown();
+        return false;
+    }
 
     // 3. Load QNN HTP backend
     lib_htp_ = dlopen(cfg.backend_so.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -409,6 +417,10 @@ bool QnnHtpRunner::init(const QnnHtpConfig& cfg, std::string* err) {
                             buf_is_rpcmem_ = true;
                             ion_ok = true;
                             mem_mode_ = "ION_ZERO_COPY";
+                        } else if (iface->memDeRegister) {
+                            for (int i = 0; i < kNumSlots * 2; ++i) {
+                                if (handles[i]) iface->memDeRegister(&handles[i], 1);
+                            }
                         }
                     }
                 }
@@ -530,17 +542,24 @@ bool QnnHtpRunner::load_extra_model(const std::string& context_bin_path, std::st
         n_outs = g0.graphInfoV1.numGraphOutputs;
         g_outs = g0.graphInfoV1.graphOutputs;
     }
-    if (n_ins < 1 || n_outs < 1) {
+    if (n_ins != 1 || n_outs != 1) {
         sys_api.systemContextFree(sys_ctx);
-        if (err) *err = "Extra graph must have at least 1 input and 1 output";
+        if (err) *err = "Extra graph must have exactly 1 input and 1 output";
         return false;
     }
     extract_tensor_spec(g_ins[0], m1.in_spec);
     extract_tensor_spec(g_outs[0], m1.out_spec);
     sys_api.systemContextFree(sys_ctx);
 
-    if (m1.in_spec.byte_size != m0.in_spec.byte_size || m1.out_spec.byte_size != m0.out_spec.byte_size) {
-        if (err) *err = "Extra model IO byte_size mismatch vs primary model";
+    if (m1.in_spec.byte_size != m0.in_spec.byte_size ||
+        m1.out_spec.byte_size != m0.out_spec.byte_size ||
+        m1.in_spec.data_type != m0.in_spec.data_type ||
+        m1.out_spec.data_type != m0.out_spec.data_type ||
+        m1.in_spec.rank != m0.in_spec.rank ||
+        m1.out_spec.rank != m0.out_spec.rank ||
+        m1.in_spec.dims != m0.in_spec.dims ||
+        m1.out_spec.dims != m0.out_spec.dims) {
+        if (err) *err = "Extra model IO spec (dtype/rank/dims/size) mismatch vs primary model";
         return false;
     }
 
@@ -593,6 +612,10 @@ bool QnnHtpRunner::load_extra_model(const std::string& context_bin_path, std::st
                 for (int s = 0; s < kNumSlots; ++s) {
                     m1.in_mem_handle[s] = handles[s * 2];
                     m1.out_mem_handle[s] = handles[s * 2 + 1];
+                }
+            } else if (iface->memDeRegister) {
+                for (int i = 0; i < kNumSlots * 2; ++i) {
+                    if (handles[i]) iface->memDeRegister(&handles[i], 1);
                 }
             }
         }

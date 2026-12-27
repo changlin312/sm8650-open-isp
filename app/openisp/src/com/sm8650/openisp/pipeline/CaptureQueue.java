@@ -143,11 +143,17 @@ public final class CaptureQueue {
 
     public boolean enqueue(BurstJob job) {
         if (!engineReady || handle == 0L) {
+            if (job != null && job.onReleaseFrameBuffers != null) {
+                job.onReleaseFrameBuffers.run();
+            }
             if (listener != null) listener.onShotFailed("Engine not ready");
             return false;
         }
         int cur = inFlight.get();
         if (cur >= MAX_IN_FLIGHT) {
+            if (job != null && job.onReleaseFrameBuffers != null) {
+                job.onReleaseFrameBuffers.run();
+            }
             if (listener != null) listener.onShotFailed("Queue full (" + cur + "/" + MAX_IN_FLIGHT + ")");
             return false;
         }
@@ -161,6 +167,13 @@ public final class CaptureQueue {
         final int slot = nextSlot;
         nextSlot = (nextSlot + 1) & 1;
         boolean handedToIo = false;
+        final java.util.concurrent.atomic.AtomicBoolean framesReleased =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        Runnable releaseFramesOnce = () -> {
+            if (job.onReleaseFrameBuffers != null && framesReleased.compareAndSet(false, true)) {
+                job.onReleaseFrameBuffers.run();
+            }
+        };
         try {
             final ByteBuffer rgbaBuf;
             final ByteBuffer gmBuf;
@@ -237,9 +250,7 @@ public final class CaptureQueue {
                             outTimings);
                 } finally {
                     // Return RAW DirectByteBuffers to Camera2Controller pool immediately
-                    if (job.onReleaseFrameBuffers != null) {
-                        job.onReleaseFrameBuffers.run();
-                    }
+                    releaseFramesOnce.run();
                 }
                 jniWallMs = (System.nanoTime() - tJni0) / 1e6;
             }
@@ -255,6 +266,7 @@ public final class CaptureQueue {
                 listener.onShotFailed(t.getMessage());
             }
         } finally {
+            releaseFramesOnce.run();
             if (!handedToIo) {
                 int rem = inFlight.decrementAndGet();
                 if (listener != null) listener.onQueueChanged(rem);

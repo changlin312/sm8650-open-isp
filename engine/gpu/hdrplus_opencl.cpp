@@ -171,7 +171,7 @@ void HdrPlusMerger::release_buffers() {
         rel(d_mfsr_detail_i16_); rel(d_mfsr_gate_u8_);
         rel(d_s3_rcd_h4_); rel(d_s3_rgba_out_); rel(d_s3_gm_out_);
         rel(d_s3_lsc_); rel(d_s3_base_x_);
-        for (int i = 0; i < 4; ++i) { rel(d_s3_tmp_[i]); buf_s3_tmp_bytes_[i] = 0; }
+        for (int i = 0; i < 6; ++i) { rel(d_s3_tmp_[i]); buf_s3_tmp_bytes_[i] = 0; }
         for (auto& m : ref_pyr_) rel(m);
         for (auto& m : alt_pyr_) rel(m);
     }
@@ -337,10 +337,14 @@ bool HdrPlusMerger::init_opencl(std::string* device_name,
     device_ = chosen;
 
     char name_buf[256] = {};
+    char drv_ver_buf[256] = {};
+    char dev_ver_buf[256] = {};
     cl_uint cu = 0;
     cl_ulong lmem = 0;
     if (cl_.clGetDeviceInfo) {
         cl_.clGetDeviceInfo(device_, CL_DEVICE_NAME, sizeof(name_buf), name_buf, nullptr);
+        cl_.clGetDeviceInfo(device_, CL_DRIVER_VERSION, sizeof(drv_ver_buf), drv_ver_buf, nullptr);
+        cl_.clGetDeviceInfo(device_, CL_DEVICE_VERSION, sizeof(dev_ver_buf), dev_ver_buf, nullptr);
         cl_.clGetDeviceInfo(device_, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(cu), &cu, nullptr);
         cl_.clGetDeviceInfo(device_, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(lmem), &lmem, nullptr);
     }
@@ -380,6 +384,8 @@ bool HdrPlusMerger::init_opencl(std::string* device_name,
     };
     for (int i = 0; i < 3; ++i) fnv_mix(src_ptrs[i], src_lens[i]);
     fnv_mix(device_name_.data(), device_name_.size());
+    fnv_mix(drv_ver_buf, std::strlen(drv_ver_buf));
+    fnv_mix(dev_ver_buf, std::strlen(dev_ver_buf));
     fnv_mix(kBuildOpts, std::strlen(kBuildOpts));
 
     bool loaded_from_cache = false;
@@ -1384,14 +1390,14 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
             }
         }
         if (!p5 || !p6) {
-            if (!ensure_buf(d_s3_tmp_[1], buf_s3_tmp_bytes_[1], crop_bytes, CL_MEM_READ_WRITE, "s3_p5") ||
-                !ensure_buf(d_s3_tmp_[2], buf_s3_tmp_bytes_[2], crop_bytes, CL_MEM_READ_WRITE, "s3_p6")) {
+            if (!ensure_buf(d_s3_tmp_[4], buf_s3_tmp_bytes_[4], crop_bytes, CL_MEM_READ_WRITE, "s3_p5") ||
+                !ensure_buf(d_s3_tmp_[5], buf_s3_tmp_bytes_[5], crop_bytes, CL_MEM_READ_WRITE, "s3_p6")) {
                 if (p4_owned) cl_.clReleaseMemObject(p4_owned);
                 cleanup_subs();
                 return false;
             }
-            p5 = d_s3_tmp_[1];
-            p6 = d_s3_tmp_[2];
+            p5 = d_s3_tmp_[4];
+            p6 = d_s3_tmp_[5];
         }
 
         auto fail_rcd = [&](const char* msg) -> bool {

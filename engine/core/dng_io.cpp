@@ -100,13 +100,18 @@ std::vector<IfdEntry> parse_ifd_entries(const std::vector<uint8_t>& buf, bool le
 
 const uint8_t* entry_data_ptr(const std::vector<uint8_t>& buf, bool le, const IfdEntry& e, size_t& out_bytes) {
     size_t sz = tiff_type_size(e.ftype);
+    if (sz == 0 || e.count == 0 || static_cast<size_t>(e.count) > (SIZE_MAX / sz)) {
+        out_bytes = 0;
+        return nullptr;
+    }
     out_bytes = sz * static_cast<size_t>(e.count);
-    if (sz == 0 || e.count == 0) return nullptr;
     if (out_bytes <= 4) {
+        if (e.entry_pos + 8 > buf.size() || out_bytes > buf.size() - (e.entry_pos + 8)) return nullptr;
         return buf.data() + e.entry_pos + 8;
     }
-    uint32_t off = read_u32(buf.data() + e.entry_pos + 8, le);
-    if (static_cast<size_t>(off) + out_bytes > buf.size()) return nullptr;
+    if (e.entry_pos + 12 > buf.size()) return nullptr;
+    size_t off = static_cast<size_t>(read_u32(buf.data() + e.entry_pos + 8, le));
+    if (off > buf.size() || out_bytes > buf.size() - off) return nullptr;
     return buf.data() + off;
 }
 
@@ -247,10 +252,13 @@ void patch_ifd_levels(std::vector<uint8_t>& buf, bool le, size_t ifd_off) {
         const bool is_black = (e.tag == 50714);
         const uint32_t target = is_black ? 0u : 65535u;
         size_t elem_sz = tiff_type_size(e.ftype);
+        if (elem_sz == 0 || e.count == 0 || static_cast<size_t>(e.count) > (SIZE_MAX / elem_sz)) continue;
         size_t total = elem_sz * static_cast<size_t>(e.count);
-        uint8_t* ptr = (total <= 4) ? (buf.data() + e.entry_pos + 8)
-                                    : (buf.data() + read_u32(buf.data() + e.entry_pos + 8, le));
-        if (ptr + total > buf.data() + buf.size()) continue;
+        if (e.entry_pos + 12 > buf.size()) continue;
+        size_t off = (total <= 4) ? (e.entry_pos + 8)
+                                  : static_cast<size_t>(read_u32(buf.data() + e.entry_pos + 8, le));
+        if (off > buf.size() || total > buf.size() - off) continue;
+        uint8_t* ptr = buf.data() + off;
         for (uint32_t i = 0; i < e.count; ++i) {
             if (e.ftype == 5) {  // RATIONAL
                 write_u32(ptr + i * 8, target, le);
@@ -288,8 +296,14 @@ bool patch_bayer_dng_buffer(std::vector<uint8_t>& buf,
         if (err) *err = std::string("DNG template missing width/height tags: ") + tag_label;
         return false;
     }
-    const int rw = static_cast<int>(read_entry_as_u32(buf, le, raw_ifd[256])[0]);
-    const int rh = static_cast<int>(read_entry_as_u32(buf, le, raw_ifd[257])[0]);
+    auto rw_v = read_entry_as_u32(buf, le, raw_ifd[256]);
+    auto rh_v = read_entry_as_u32(buf, le, raw_ifd[257]);
+    if (rw_v.empty() || rh_v.empty()) {
+        if (err) *err = std::string("DNG template has invalid width/height tags: ") + tag_label;
+        return false;
+    }
+    const int rw = static_cast<int>(rw_v[0]);
+    const int rh = static_cast<int>(rh_v[0]);
     if (rw != width || rh != height) {
         if (err) {
             *err = "write_bayer_dng_like shape mismatch: expected " + std::to_string(rw) + "x" +
@@ -308,7 +322,9 @@ bool patch_bayer_dng_buffer(std::vector<uint8_t>& buf,
     const size_t expected_bytes = n_px * 2;
     size_t cursor = 0;
     for (size_t i = 0; i < offs.size() && i < cnts.size(); ++i) {
-        if (static_cast<size_t>(offs[i]) + cnts[i] > buf.size() || cursor + cnts[i] > expected_bytes) {
+        const size_t o = static_cast<size_t>(offs[i]);
+        const size_t c = static_cast<size_t>(cnts[i]);
+        if (o > buf.size() || c > buf.size() - o || cursor > expected_bytes || c > expected_bytes - cursor) {
             if (err) *err = "Strip write out of bounds";
             return false;
         }
@@ -395,11 +411,31 @@ bool load_dng_frame(const std::string& path, RawImage& out, int iso_override, st
         if (err) *err = "DNG missing width/height tags: " + path;
         return false;
     }
-    const int w = static_cast<int>(read_entry_as_u32(buf, le, raw_ifd[256])[0]);
-    const int h = static_cast<int>(read_entry_as_u32(buf, le, raw_ifd[257])[0]);
+    auto w_v = read_entry_as_u32(buf, le, raw_ifd[256]);
+    auto h_v = read_entry_as_u32(buf, le, raw_ifd[257]);
+    if (w_v.empty() || h_v.empty()) {
+        if (err) *err = "DNG invalid width/height tags: " + path;
+        return false;
+    }
+    const int w = static_cast<int>(w_v[0]);
+    const int h = static_cast<int>(h_v[0]);
     if (w <= 0 || h <= 0 || (w % 2) != 0 || (h % 2) != 0) {
         if (err) *err = "DNG dimensions must be positive and even: " + path;
         return false;
+    }
+    if (raw_ifd.count(258)) {
+        auto bps = read_entry_as_u32(buf, le, raw_ifd[258]);
+        if (!bps.empty() && bps[0] != 16) {
+            if (err) *err = "Unsupported BitsPerSample=" + std::to_string(bps[0]) + " (expected 16): " + path;
+            return false;
+        }
+    }
+    if (raw_ifd.count(277)) {
+        auto spp = read_entry_as_u32(buf, le, raw_ifd[277]);
+        if (!spp.empty() && spp[0] != 1) {
+            if (err) *err = "Unsupported SamplesPerPixel=" + std::to_string(spp[0]) + " (expected 1): " + path;
+            return false;
+        }
     }
 
     // Check compression tag (259): we only support uncompressed (1)
@@ -419,12 +455,14 @@ bool load_dng_frame(const std::string& path, RawImage& out, int iso_override, st
         const size_t total_bytes = raw_u16.size() * 2;
         uint8_t* dst = reinterpret_cast<uint8_t*>(raw_u16.data());
         for (size_t i = 0; i < offs.size() && i < cnts.size(); ++i) {
-            if (static_cast<size_t>(offs[i]) + cnts[i] > buf.size()) {
+            const size_t o = static_cast<size_t>(offs[i]);
+            const size_t c = static_cast<size_t>(cnts[i]);
+            if (o > buf.size() || c > buf.size() - o) {
                 if (err) *err = "DNG strip out of bounds: " + path;
                 return false;
             }
-            size_t copy_n = std::min(static_cast<size_t>(cnts[i]), total_bytes - dst_byte);
-            std::memcpy(dst + dst_byte, buf.data() + offs[i], copy_n);
+            size_t copy_n = std::min(c, total_bytes - dst_byte);
+            std::memcpy(dst + dst_byte, buf.data() + o, copy_n);
             dst_byte += copy_n;
         }
         if (!le) {
@@ -433,20 +471,36 @@ bool load_dng_frame(const std::string& path, RawImage& out, int iso_override, st
             }
         }
     } else if (raw_ifd.count(322) && raw_ifd.count(323) && raw_ifd.count(324) && raw_ifd.count(325)) {
-        int tw = static_cast<int>(read_entry_as_u32(buf, le, raw_ifd[322])[0]);
-        int th = static_cast<int>(read_entry_as_u32(buf, le, raw_ifd[323])[0]);
+        auto tw_v = read_entry_as_u32(buf, le, raw_ifd[322]);
+        auto th_v = read_entry_as_u32(buf, le, raw_ifd[323]);
+        if (tw_v.empty() || th_v.empty()) {
+            if (err) *err = "DNG invalid tile dimensions: " + path;
+            return false;
+        }
+        int tw = static_cast<int>(tw_v[0]);
+        int th = static_cast<int>(th_v[0]);
+        if (tw <= 0 || th <= 0) {
+            if (err) *err = "DNG non-positive tile dimensions: " + path;
+            return false;
+        }
         auto offs = read_entry_as_u32(buf, le, raw_ifd[324]);
         auto cnts = read_entry_as_u32(buf, le, raw_ifd[325]);
         int nx = (w + tw - 1) / tw;
         for (size_t ti = 0; ti < offs.size() && ti < cnts.size(); ++ti) {
+            const size_t o = static_cast<size_t>(offs[ti]);
+            const size_t c = static_cast<size_t>(cnts[ti]);
+            if (o > buf.size() || c > buf.size() - o) {
+                if (err) *err = "DNG tile out of bounds: " + path;
+                return false;
+            }
             int tx = static_cast<int>(ti % nx) * tw;
             int ty = static_cast<int>(ti / nx) * th;
-            const uint8_t* src = buf.data() + offs[ti];
+            const uint8_t* src = buf.data() + o;
             for (int r = 0; r < th && (ty + r) < h; ++r) {
-                for (int c = 0; c < tw && (tx + c) < w; ++c) {
-                    size_t si = (static_cast<size_t>(r) * tw + c) * 2;
-                    if (si + 2 <= cnts[ti]) {
-                        raw_u16[static_cast<size_t>(ty + r) * w + (tx + c)] = read_u16(src + si, le);
+                for (int c_i = 0; c_i < tw && (tx + c_i) < w; ++c_i) {
+                    size_t si = (static_cast<size_t>(r) * tw + c_i) * 2;
+                    if (si + 2 <= c) {
+                        raw_u16[static_cast<size_t>(ty + r) * w + (tx + c_i)] = read_u16(src + si, le);
                     }
                 }
             }

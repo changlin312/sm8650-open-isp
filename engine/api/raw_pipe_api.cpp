@@ -233,9 +233,6 @@ RawPipeHandle* raw_pipe_create(const RawPipeInitConfig* cfg, char* err_buf, int 
     // so the very first shot after cold launch pays ~0ms cl_alloc instead of ~145ms.
     if (h->opencl_ok) {
         h->prealloc_thread = std::thread([h]() {
-#ifdef __ANDROID__
-            setpriority(PRIO_PROCESS, 0, 10);
-#endif
             std::lock_guard<std::mutex> lk(h->exec_mutex);
             auto t0 = Clock::now();
             std::string perr;

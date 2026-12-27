@@ -3,10 +3,18 @@
 #include <android/log.h>
 #include <jni.h>
 
-#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
+
+namespace {
+std::mutex g_direct_alloc_mtx;
+std::unordered_set<void*> g_direct_allocs;
+}  // namespace
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -137,37 +145,61 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     }
 
     const int n_frames = env->GetArrayLength(j_frame_bufs);
-    if (n_frames <= 0) {
-        throw_runtime_or_log(env, "nativeProcessBurst: empty burst");
+    if (n_frames <= 0 || n_frames > 32 || width <= 0 || height <= 0 || (width & 1) != 0 || (height & 1) != 0) {
+        throw_runtime_or_log(env, "nativeProcessBurst: invalid burst count or dimensions");
+        return nullptr;
+    }
+    if (env->GetArrayLength(j_out_dims) < 4 || env->GetArrayLength(j_out_timings) < 10) {
+        throw_runtime_or_log(env, "nativeProcessBurst: output dims/timings array too small");
         return nullptr;
     }
 
     std::vector<jint> strides(n_frames, width * 2);
     if (j_row_strides) {
+        if (env->GetArrayLength(j_row_strides) < n_frames) {
+            throw_runtime_or_log(env, "nativeProcessBurst: j_row_strides too short");
+            return nullptr;
+        }
         env->GetIntArrayRegion(j_row_strides, 0, n_frames, strides.data());
     }
     std::vector<jfloat> bls(static_cast<size_t>(n_frames) * 4, 64.0f);
     if (j_black_levels) {
+        if (env->GetArrayLength(j_black_levels) < n_frames * 4) {
+            throw_runtime_or_log(env, "nativeProcessBurst: j_black_levels too short");
+            return nullptr;
+        }
         env->GetFloatArrayRegion(j_black_levels, 0, n_frames * 4, bls.data());
     }
     std::vector<jfloat> nps(static_cast<size_t>(n_frames) * 6, 0.0f);
     if (j_noise_profiles) {
+        if (env->GetArrayLength(j_noise_profiles) < n_frames * 6) {
+            throw_runtime_or_log(env, "nativeProcessBurst: j_noise_profiles too short");
+            return nullptr;
+        }
         env->GetFloatArrayRegion(j_noise_profiles, 0, n_frames * 6, nps.data());
     }
 
     std::vector<RawBurstFrameView> views(n_frames);
     for (int i = 0; i < n_frames; ++i) {
         jobject buf = env->GetObjectArrayElement(j_frame_bufs, i);
+        if (!buf) {
+            throw_runtime_or_log(env, "nativeProcessBurst: frame DirectByteBuffer element is null");
+            return nullptr;
+        }
         auto* ptr = static_cast<uint16_t*>(env->GetDirectBufferAddress(buf));
+        const jlong cap = env->GetDirectBufferCapacity(buf);
         env->DeleteLocalRef(buf);
-        if (!ptr) {
-            throw_runtime_or_log(env, "nativeProcessBurst: frame DirectByteBuffer pointer is null");
+        const jlong min_row = static_cast<jlong>(width) * 2;
+        const jlong row_s = strides[i] >= min_row ? strides[i] : min_row;
+        const jlong need_cap = static_cast<jlong>(height - 1) * row_s + min_row;
+        if (!ptr || cap < need_cap) {
+            throw_runtime_or_log(env, "nativeProcessBurst: frame DirectByteBuffer null or too small");
             return nullptr;
         }
         views[i].data = ptr;
         views[i].width = width;
         views[i].height = height;
-        views[i].row_stride_bytes = strides[i];
+        views[i].row_stride_bytes = static_cast<int>(row_s);
         std::memcpy(views[i].black_level, &bls[static_cast<size_t>(i) * 4], 4 * sizeof(float));
         views[i].white_level = white_level;
         std::memcpy(views[i].noise_profile, &nps[static_cast<size_t>(i) * 6], 6 * sizeof(float));
@@ -197,9 +229,14 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
         env->GetFloatArrayRegion(j_color_correction_transform, 0, 9, pcfg.color_correction_transform);
     }
     if (j_lsc_buf && lsc_w >= 2 && lsc_h >= 2) {
-        pcfg.lsc_map = static_cast<const float*>(env->GetDirectBufferAddress(j_lsc_buf));
-        pcfg.lsc_w = lsc_w;
-        pcfg.lsc_h = lsc_h;
+        auto* lsc_ptr = static_cast<const float*>(env->GetDirectBufferAddress(j_lsc_buf));
+        const jlong lsc_cap = env->GetDirectBufferCapacity(j_lsc_buf);
+        const jlong need_lsc = static_cast<jlong>(lsc_w) * static_cast<jlong>(lsc_h) * 4 * static_cast<jlong>(sizeof(float));
+        if (lsc_ptr && lsc_cap >= need_lsc) {
+            pcfg.lsc_map = lsc_ptr;
+            pcfg.lsc_w = lsc_w;
+            pcfg.lsc_h = lsc_h;
+        }
     }
     pcfg.orientation_deg = orientation_deg;
     pcfg.alpha_shadow = alpha_shadow;
@@ -299,28 +336,30 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     jbyteArray j_dng_out = nullptr;
     if (pcfg.save_dng && out.bayer_u16_out && j_dng_template) {
         const jsize tpl_len = env->GetArrayLength(j_dng_template);
-        jbyte* tpl_ptr = env->GetByteArrayElements(j_dng_template, nullptr);
-        uint8_t* dng_mem = nullptr;
-        size_t dng_sz = 0;
-        int prc = raw_pipe_patch_dng_mem(reinterpret_cast<const uint8_t*>(tpl_ptr),
-                                         static_cast<size_t>(tpl_len),
-                                         out.bayer_u16_out,
-                                         out.raw_width,
-                                         out.raw_height,
-                                         &dng_mem,
-                                         &dng_sz,
-                                         err,
-                                         sizeof(err));
-        env->ReleaseByteArrayElements(j_dng_template, tpl_ptr, JNI_ABORT);
-        if (prc == 0 && dng_mem && dng_sz > 0) {
-            j_dng_out = env->NewByteArray(static_cast<jsize>(dng_sz));
-            if (j_dng_out) {
-                env->SetByteArrayRegion(j_dng_out, 0, static_cast<jsize>(dng_sz),
-                                        reinterpret_cast<const jbyte*>(dng_mem));
+        jbyte* tpl_ptr = (tpl_len > 0) ? env->GetByteArrayElements(j_dng_template, nullptr) : nullptr;
+        if (tpl_ptr) {
+            uint8_t* dng_mem = nullptr;
+            size_t dng_sz = 0;
+            int prc = raw_pipe_patch_dng_mem(reinterpret_cast<const uint8_t*>(tpl_ptr),
+                                             static_cast<size_t>(tpl_len),
+                                             out.bayer_u16_out,
+                                             out.raw_width,
+                                             out.raw_height,
+                                             &dng_mem,
+                                             &dng_sz,
+                                             err,
+                                             sizeof(err));
+            env->ReleaseByteArrayElements(j_dng_template, tpl_ptr, JNI_ABORT);
+            if (prc == 0 && dng_mem && dng_sz > 0) {
+                j_dng_out = env->NewByteArray(static_cast<jsize>(dng_sz));
+                if (j_dng_out) {
+                    env->SetByteArrayRegion(j_dng_out, 0, static_cast<jsize>(dng_sz),
+                                            reinterpret_cast<const jbyte*>(dng_mem));
+                }
+                raw_pipe_free_buffer(dng_mem);
+            } else {
+                JNI_LOGE("raw_pipe_patch_dng_mem failed (rc=%d): %s", prc, err);
             }
-            raw_pipe_free_buffer(dng_mem);
-        } else {
-            JNI_LOGE("raw_pipe_patch_dng_mem failed (rc=%d): %s", prc, err);
         }
     }
 
@@ -418,7 +457,14 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeAllocDirect(
     if (size_bytes <= 0) return nullptr;
     void* ptr = std::malloc(static_cast<size_t>(size_bytes));
     if (!ptr) return nullptr;
-    return env->NewDirectByteBuffer(ptr, static_cast<jlong>(size_bytes));
+    jobject buf = env->NewDirectByteBuffer(ptr, static_cast<jlong>(size_bytes));
+    if (!buf) {
+        std::free(ptr);
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_direct_alloc_mtx);
+    g_direct_allocs.insert(ptr);
+    return buf;
 }
 
 JNIEXPORT void JNICALL
@@ -426,7 +472,21 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeFreeDirect(
     JNIEnv* env, jclass, jobject j_buf) {
     if (!j_buf) return;
     void* ptr = env->GetDirectBufferAddress(j_buf);
-    if (ptr) std::free(ptr);
+    if (!ptr) return;
+    bool owned = false;
+    {
+        std::lock_guard<std::mutex> lk(g_direct_alloc_mtx);
+        auto it = g_direct_allocs.find(ptr);
+        if (it != g_direct_allocs.end()) {
+            g_direct_allocs.erase(it);
+            owned = true;
+        }
+    }
+    if (owned) {
+        std::free(ptr);
+    } else {
+        JNI_LOGE("nativeFreeDirect ignored unknown/double-freed pointer %p", ptr);
+    }
 }
 
 }  // extern "C"

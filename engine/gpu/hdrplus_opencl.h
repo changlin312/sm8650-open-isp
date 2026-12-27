@@ -183,13 +183,13 @@ private:
     size_t buf_s3_gm_bytes_ = 0;
     size_t buf_s3_lsc_bytes_ = 0;
     size_t buf_s3_bx_bytes_ = 0;
-    size_t buf_s3_tmp_bytes_[4] = {0, 0, 0, 0};
+    size_t buf_s3_tmp_bytes_[6] = {0, 0, 0, 0, 0, 0};
     cl_mem d_s3_rcd_h4_ = nullptr;
     cl_mem d_s3_rgba_out_ = nullptr;
     cl_mem d_s3_gm_out_ = nullptr;
     cl_mem d_s3_lsc_ = nullptr;
     cl_mem d_s3_base_x_ = nullptr;
-    cl_mem d_s3_tmp_[4] = {nullptr, nullptr, nullptr, nullptr};
+    cl_mem d_s3_tmp_[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     std::vector<cl_mem> ref_pyr_;
     std::vector<cl_mem> alt_pyr_;
     std::vector<int> pyr_h_;
