@@ -163,6 +163,9 @@ public final class CaptureQueue {
         return true;
     }
 
+    private final boolean useNativeUhdr = RawPipeNative.nativeIsUhdrEncoderAvailable();
+    private final ByteBuffer thumbScratchBuf = ByteBuffer.allocateDirect(192 * 192 * 4);
+
     private void processJob(BurstJob job) {
         final int slot = nextSlot;
         nextSlot = (nextSlot + 1) & 1;
@@ -177,7 +180,7 @@ public final class CaptureQueue {
         try {
             final ByteBuffer rgbaBuf;
             final ByteBuffer gmBuf;
-            final int[] outDims = new int[4];
+            final int[] outDims = new int[5];
             final float[] outGmParams = new float[8];
             final double[] outTimings = new double[10];
             final byte[] dngBytes;
@@ -187,7 +190,9 @@ public final class CaptureQueue {
                 boolean useMfsr15 = job.mfsr15x && job.frameBuffers != null && job.frameBuffers.length >= 2;
                 int maxOutW = useMfsr15 ? ((job.width * 3) / 2) : job.width;
                 int maxOutH = useMfsr15 ? ((job.height * 3) / 2) : job.height;
-                int needBytes = maxOutW * maxOutH * 4;
+                int needBytes = useNativeUhdr
+                        ? (maxOutW * maxOutH * 3 / 2)
+                        : (maxOutW * maxOutH * 4);
                 if (reusableRgbaBufs[slot] == null || reusableRgbaCaps[slot] < needBytes) {
                     reusableRgbaBufs[slot] = ByteBuffer.allocateDirect(needBytes);
                     reusableRgbaCaps[slot] = needBytes;
@@ -195,7 +200,9 @@ public final class CaptureQueue {
                 rgbaBuf = reusableRgbaBufs[slot];
                 rgbaBuf.clear();
 
-                int needGmBytes = (maxOutW / 2) * (maxOutH / 2);
+                int needGmBytes = useNativeUhdr
+                        ? ((maxOutW / 4) * (maxOutH / 4))
+                        : ((maxOutW / 2) * (maxOutH / 2));
                 if (job.hdrHeadroomStops > 0.01f &&
                         (reusableGmBufs[slot] == null || reusableGmCaps[slot] < needGmBytes)) {
                     reusableGmBufs[slot] = ByteBuffer.allocateDirect(needGmBytes);
@@ -242,6 +249,7 @@ public final class CaptureQueue {
                             job.sceneBv,
                             job.saveDng,
                             job.mfsr15x,
+                            useNativeUhdr,
                             job.dngTemplateBytes,
                             rgbaBuf,
                             gmBuf,
@@ -306,6 +314,100 @@ public final class CaptureQueue {
                     stamp, lensTag, job.displayZoom, hasHdrGainmap ? "_HDR" : "_SDR");
 
             long tJpg0 = System.nanoTime();
+            boolean isYuv420 = outDims.length >= 5 && outDims[4] != 0;
+            String exifDt = new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US)
+                    .format(new Date(job.captureTimeMs));
+
+            // Fast S2 native path: parallel 2-thread libjpeg-turbo NEON + libultrahdr ISO 21496-1 + EXIF
+            // Zero 108MB Bitmap alloc, zero 108MB copyPixelsFromBuffer, zero 27MP CPU thumbnail downscale!
+            if (useNativeUhdr) {
+                byte[] encodedJpeg;
+                Bitmap thumb;
+                synchronized (slotLocks[slot]) {
+                    thumbScratchBuf.clear();
+                    encodedJpeg = RawPipeNative.nativeEncodeUhdrJpeg(
+                            rgbaBuf,
+                            isYuv420,
+                            sdrW,
+                            sdrH,
+                            jpegQuality,
+                            hasHdrGainmap ? gmBuf : null,
+                            hasHdrGainmap ? gmW : 0,
+                            hasHdrGainmap ? gmH : 0,
+                            outGmParams,
+                            Build.MANUFACTURER,
+                            Build.MODEL + " (SM8650 OpenISP)",
+                            Math.round(job.iso),
+                            job.exposureNs,
+                            exifDt,
+                            thumbScratchBuf,
+                            192);
+                    thumbScratchBuf.position(0);
+                    thumbScratchBuf.limit(192 * 192 * 4);
+                    thumb = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888);
+                    thumb.copyPixelsFromBuffer(thumbScratchBuf);
+                }
+                if (encodedJpeg == null || encodedJpeg.length < 4) {
+                    thumb.recycle();
+                    throw new IOException("Native libultrahdr JPEG encode returned empty");
+                }
+
+                if (job.liveCoverCallback != null) {
+                    double jpgMs = (System.nanoTime() - tJpg0) / 1e6;
+                    String liveBase = String.format(Locale.US, "OPENISP_LIVE_%s_%s%.1fx%s",
+                            stamp, lensTag, job.displayZoom, hasHdrGainmap ? "_HDR" : "_SDR");
+                    String summary = String.format(Locale.US,
+                            "%.2fs | %s%.2fEV | jpg=%.0fms",
+                            outTimings[8] / 1000.0, hasHdrGainmap ? "HDR " : "SDR ", gmHeadroomStops, jpgMs);
+                    Log.i(TAG, "OPENISP_LIVE_COVER_DONE " + liveBase + " bytes=" + encodedJpeg.length
+                            + " gm=" + gmW + "x" + gmH + " yuv=" + isYuv420 + " " + summary);
+                    job.liveCoverCallback.onCoverReady(encodedJpeg, hasHdrGainmap, liveBase, thumb, summary);
+                    return;
+                }
+
+                boolean[] verifiedGm = new boolean[]{false};
+                float[] verifiedRatioMax = new float[]{1.0f};
+                Uri[] savedUriHolder = new Uri[1];
+                String jpgName = saveJpegBytesToMediaStore(
+                        baseName + ".jpg", encodedJpeg, hasHdrGainmap, verifiedGm, verifiedRatioMax, savedUriHolder);
+                double jpgMs = (System.nanoTime() - tJpg0) / 1e6;
+
+                String dngName = "none";
+                double dngMs = 0.0;
+                if (dngBytes != null && dngBytes.length > 0) {
+                    long tDng0 = System.nanoTime();
+                    dngName = saveDngToMediaStore(baseName + ".dng", dngBytes);
+                    dngMs = (System.nanoTime() - tDng0) / 1e6;
+                }
+
+                String logMsg = String.format(
+                        Locale.US,
+                        "OPENISP_SHOT_DONE cam=%s slot=%d zoom=%.1fx isz=%s dz=%.2f rot=%d frames=%d iso=%.0f boost=%.2f n_eff=%.3f " +
+                                "cl_alloc=%.1f upload=%.1f align=%.1f wiener=%.1f dl=%.1f " +
+                                "s2_wall=%.1f s2_npu=%.1f s3_dev=%.1f engine_total=%.1f jni_wall=%.1f " +
+                                "jpg_ms=%.1f jpg_q=%d yuv=%s dng_ms=%.1f out=%dx%d gm=%dx%d ratioMax=%.3f headroom=%.2fEV " +
+                                "verified_gm=%s verified_rmax=%.3f jpg=%s dng=%s",
+                        job.cameraId, job.profileSlot, job.displayZoom, job.iszActive, job.digitalCropZoom, job.orientationDeg, job.frameBuffers.length, job.iso, job.postRawBoost, outTimings[9],
+                        outTimings[0], outTimings[1], outTimings[2], outTimings[3], outTimings[4],
+                        outTimings[5], outTimings[6], outTimings[7], outTimings[8], jniWallMs,
+                        jpgMs, jpegQuality, isYuv420, dngMs, sdrW, sdrH, gmW, gmH, gmRatioMax, gmHeadroomStops,
+                        verifiedGm[0], verifiedRatioMax[0], jpgName, dngName);
+                Log.i(TAG, logMsg);
+                if (listener != null) {
+                    String uiSummary = String.format(
+                            Locale.US,
+                            "Saved %s%s (%.2fs, jpg=%.0fms | %s%.2fEV)",
+                            jpgName,
+                            dngBytes != null ? " + DNG" : "",
+                            outTimings[8] / 1000.0,
+                            jpgMs,
+                            hasHdrGainmap ? "HDR " : "SDR ",
+                            gmHeadroomStops);
+                    listener.onShotCompleted(uiSummary, savedUriHolder[0], thumb);
+                }
+                return;
+            }
+
             Bitmap bmp;
             Bitmap gmBmp = null;
             synchronized (slotLocks[slot]) {
@@ -483,6 +585,67 @@ public final class CaptureQueue {
                 }
             }
 
+            ContentValues pub = new ContentValues();
+            pub.put(MediaStore.Images.Media.IS_PENDING, 0);
+            cr.update(uri, pub, null, null);
+
+            if (hasGainmap && Build.VERSION.SDK_INT >= 34) {
+                if (!gainmapVerifiedOnce) {
+                    try (InputStream is = cr.openInputStream(uri)) {
+                        if (is != null) {
+                            BitmapFactory.Options opts = new BitmapFactory.Options();
+                            opts.inSampleSize = 8;
+                            Bitmap check = BitmapFactory.decodeStream(is, null, opts);
+                            if (check != null) {
+                                outVerifiedGm[0] = check.hasGainmap();
+                                if (check.hasGainmap() && check.getGainmap() != null) {
+                                    float[] rm = check.getGainmap().getRatioMax();
+                                    if (rm != null && rm.length >= 1) outVerifiedRmax[0] = rm[0];
+                                    gainmapVerifiedOnce = true;
+                                }
+                                check.recycle();
+                            }
+                        }
+                    } catch (Exception e) {
+                        Log.w(TAG, "Gainmap decode verify failed: " + e.getMessage());
+                    }
+                } else {
+                    outVerifiedGm[0] = true;
+                }
+            }
+            if (outUri != null && outUri.length > 0) outUri[0] = uri;
+            return displayName;
+        } catch (IOException e) {
+            cr.delete(uri, null, null);
+            throw e;
+        }
+    }
+
+    private String saveJpegBytesToMediaStore(
+            String displayName,
+            byte[] jpegBytes,
+            boolean hasGainmap,
+            boolean[] outVerifiedGm,
+            float[] outVerifiedRmax,
+            Uri[] outUri) throws IOException {
+        ContentResolver cr = appCtx.getContentResolver();
+        ContentValues cv = new ContentValues();
+        cv.put(MediaStore.Images.Media.DISPLAY_NAME, displayName);
+        cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+        cv.put(MediaStore.Images.Media.RELATIVE_PATH, DCIM_SUBDIR);
+        cv.put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis());
+        cv.put(MediaStore.Images.Media.IS_PENDING, 1);
+
+        Uri uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+        if (uri == null) throw new IOException("MediaStore insert failed for " + displayName);
+        try {
+            try (OutputStream rawOs = cr.openOutputStream(uri)) {
+                if (rawOs == null) throw new IOException("Null output stream for " + uri);
+                try (java.io.BufferedOutputStream bos = new java.io.BufferedOutputStream(rawOs, 256 * 1024)) {
+                    bos.write(jpegBytes);
+                    bos.flush();
+                }
+            }
             ContentValues pub = new ContentValues();
             pub.put(MediaStore.Images.Media.IS_PENDING, 0);
             cr.update(uri, pub, null, null);

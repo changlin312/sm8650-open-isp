@@ -76,6 +76,7 @@ typedef struct {
     float roi_rect[4];              // normalized [left, top, right, bottom] in cropped frame
     float scene_bv;                 // pre-ETTR metered BV; <= -90.0f means unknown (fallback 6.0)
     float vibrance;                 // [0.0, 1.0], step 0.05; hue-preserving gamut-safe natural vibrance (0.0 = default)
+    int32_t yuv420_out;             // 1 = request GPU planar YUV420 + 1/4-res GainMap (for native libultrahdr JPEG)
 } PipelineConfig;
 
 typedef struct {
@@ -109,6 +110,7 @@ typedef struct {
     float applied_global_ev;
     float awb_cct_k;
     float final_cct_k;
+    int32_t yuv420_used;            // 1 if sdr_rgba8_out holds planar YUV420 (w*h*3/2) & gainmap is 1/4-res
 } RawPipeOutput;
 
 RawPipeHandle* raw_pipe_create(const RawPipeInitConfig* cfg, char* err_buf, int err_len);

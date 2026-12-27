@@ -34,6 +34,7 @@ bool OpenCLApi::load(std::string* err) {
     clReleaseContext = reinterpret_cast<decltype(clReleaseContext)>(sym("clReleaseContext"));
     clCreateCommandQueue = reinterpret_cast<decltype(clCreateCommandQueue)>(sym("clCreateCommandQueue"));
     clReleaseCommandQueue = reinterpret_cast<decltype(clReleaseCommandQueue)>(sym("clReleaseCommandQueue"));
+    clFlush = reinterpret_cast<decltype(clFlush)>(sym("clFlush"));
     clFinish = reinterpret_cast<decltype(clFinish)>(sym("clFinish"));
     clCreateBuffer = reinterpret_cast<decltype(clCreateBuffer)>(sym("clCreateBuffer"));
     clCreateSubBuffer = reinterpret_cast<decltype(clCreateSubBuffer)>(sym("clCreateSubBuffer"));
@@ -70,9 +71,9 @@ void OpenCLApi::unload() {
 #ifdef __ANDROID__
     if (lib_handle) {
         dlclose(lib_handle);
-        lib_handle = nullptr;
     }
 #endif
+    *this = OpenCLApi{};
 }
 
 }  // namespace sm8650

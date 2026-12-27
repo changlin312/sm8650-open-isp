@@ -395,6 +395,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                                  num_frames >= 2 && handle->opencl_ok);
     hcfg.enable_mfsr_1_5x = want_mfsr_1_5x;
     hcfg.mfsr_keep_on_gpu = want_mfsr_1_5x && handle->opencl_ok;
+    hcfg.mfsr_async = hcfg.mfsr_keep_on_gpu;  // Overlap GPU MFSR 1.5x (~205ms) with Stage-2 HTP (~196ms)
     std::memcpy(hcfg.mfsr_asn, cfg->as_shot_neutral, sizeof(hcfg.mfsr_asn));
     sm8650::Mfsr15xDetailOutput mfsr_out;
     sm8650::SpatialNeffMap neff_map;
@@ -471,6 +472,8 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
             }
         } else {
             const size_t pad_px = static_cast<size_t>(grid.padded_h) * grid.padded_w;
+            // Pre-vote HTP power burst BEFORE ~118 MB acc/wsum zero-init so DSP clocks ramp concurrently
+            HtpPowerBurstGuard pwr_guard(handle->npu);
             std::vector<float>& acc = handle->scratch_acc;
             std::vector<float>& wsum = handle->scratch_wsum;
             acc.resize(pad_px);
@@ -494,7 +497,6 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
             }
 
             {
-                HtpPowerBurstGuard pwr_guard(handle->npu);
                 if (s2_active_tiles == 1) {
                     sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, active_tiles[0], grid.tile_size,
                                                   ks, handle->npu.input_spec().scale, handle->npu.input_spec().offset,
@@ -606,6 +608,13 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     }
     const double stage2_wall_ms = ms_since(t_s2_0);
 
+    // Join async GPU MFSR 1.5x before Stage-3 reuses Stage-1 VRAM
+    if (hcfg.mfsr_async) {
+        double mfsr_wait_ms = 0.0;
+        handle->merger.finish_mfsr_async(&mfsr_out, &mfsr_wait_ms);
+        OPENISP_LOGI("MFSR 1.5x async overlapped with Stage-2 (tail wait=%.1f ms)", mfsr_wait_ms);
+    }
+
     // Optional 16-bit linear Bayer output for DNG saving
     out->raw_width = img_w;
     out->raw_height = img_h;
@@ -637,7 +646,10 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                                   mfsr_out.out_h == (((img_h * 3) / 2) & ~1));
         const int max_dev_w = mfsr_active ? mfsr_out.out_w : img_w;
         const int max_dev_h = mfsr_active ? mfsr_out.out_h : img_h;
-        const size_t rgba_bytes = static_cast<size_t>(max_dev_w) * static_cast<size_t>(max_dev_h) * 4;
+        const bool want_yuv = (cfg->yuv420_out != 0 && handle->opencl_ok);
+        const size_t rgba_bytes = want_yuv
+            ? (static_cast<size_t>(max_dev_w) * static_cast<size_t>(max_dev_h) * 3 / 2)
+            : (static_cast<size_t>(max_dev_w) * static_cast<size_t>(max_dev_h) * 4);
         const bool use_ext_rgba = (cfg->ext_rgba8_out != nullptr && cfg->ext_rgba8_cap >= rgba_bytes);
         uint8_t* rgba_out = use_ext_rgba ? cfg->ext_rgba8_out : static_cast<uint8_t*>(std::malloc(rgba_bytes));
         if (!rgba_out) {
@@ -649,7 +661,9 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         uint8_t* gm_out = nullptr;
         bool use_ext_gm = false;
         if (want_gm) {
-            const size_t gm_bytes = static_cast<size_t>(max_dev_w / 2) * static_cast<size_t>(max_dev_h / 2);
+            const size_t gm_bytes = want_yuv
+                ? (static_cast<size_t>(max_dev_w / 4) * static_cast<size_t>(max_dev_h / 4))
+                : (static_cast<size_t>(max_dev_w / 2) * static_cast<size_t>(max_dev_h / 2));
             use_ext_gm = (cfg->ext_gainmap_out != nullptr && cfg->ext_gainmap_cap >= gm_bytes);
             gm_out = use_ext_gm ? cfg->ext_gainmap_out : static_cast<uint8_t*>(std::malloc(gm_bytes));
             if (!gm_out) {
@@ -704,6 +718,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
             ? std::min(1.0f, std::max(0.0f, cfg->wb_natural_strength))
             : 0.50f;
         hp.vibrance = std::min(1.0f, std::max(0.0f, cfg->vibrance));
+        hp.yuv420_out = want_yuv;
         hp.iso = static_cast<float>(iso);
         hp.digital_zoom = eff_dz;
         if (use_isz || eff_dz >= 1.5f) {
@@ -749,6 +764,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         out->gainmap_r8_out = gm_out;
         out->ext_rgba8_used = use_ext_rgba ? 1 : 0;
         out->ext_gainmap_used = use_ext_gm ? 1 : 0;
+        out->yuv420_used = gm_meta.yuv420_used ? 1 : 0;
         out->width = ow;
         out->height = oh;
         out->gainmap_w = gm_meta.gainmap_w;

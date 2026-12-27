@@ -72,6 +72,7 @@ struct OpenCLApi {
     cl_int (*clReleaseContext)(cl_context) = nullptr;
     cl_command_queue (*clCreateCommandQueue)(cl_context, cl_device_id, cl_command_queue_properties, cl_int*) = nullptr;
     cl_int (*clReleaseCommandQueue)(cl_command_queue) = nullptr;
+    cl_int (*clFlush)(cl_command_queue) = nullptr;
     cl_int (*clFinish)(cl_command_queue) = nullptr;
     cl_mem (*clCreateBuffer)(cl_context, cl_mem_flags, size_t, void*, cl_int*) = nullptr;
     cl_mem (*clCreateSubBuffer)(cl_mem, cl_mem_flags, cl_buffer_create_type, const void*, cl_int*) = nullptr;

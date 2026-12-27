@@ -1087,9 +1087,11 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     constexpr float kEpsSdr = 1.0f / 64.0f;
     constexpr float kEpsHdr = 1.0f / 64.0f;
 
-    // 1. Unclamped bilinear LSC over full sensor coordinates (preserves exact radial vignetting)
+    // 1. Skip 12MP CPU LSC (96 MB DRAM traffic) when GPU Stage-3 is active; GPU s3_rcd_wb_lsc applies
+    // unclamped bilinear LSC inline, and Pass-1 metering applies LSC inline on its 18k samples.
     std::vector<float> lsc_buf;
-    const float* src = apply_unclamped_lsc_if_enabled(bayer_01, p, lsc_buf);
+    const bool defer_lsc_to_gpu = (p.gpu_post_rcd_fn != nullptr);
+    const float* src = defer_lsc_to_gpu ? bayer_01 : apply_unclamped_lsc_if_enabled(bayer_01, p, lsc_buf);
 
     // Global atmosphere-preserving WB (100% original Tint / Duv preserved; Mired CCT damping)
     const AtmosphereWbResult wb_res = resolve_atmosphere_wb(
@@ -1156,6 +1158,13 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                     const int lx = std::min(cw - 1, lx0 + sx * sub_dx);
                     float rc, gc, bc, pr, pg, pb, yp;
                     malvar_demosaic_pixel(src, W, H, cy0 + ly, cx0 + lx, cfa_id, rc, gc, bc);
+                    if (defer_lsc_to_gpu && has_lsc) {
+                        float lr = 1.0f, lg = 1.0f, lb = 1.0f;
+                        sample_rgb_lsc_gains(p, cy0 + ly, cx0 + lx, inv_wm1, inv_hm1, lr, lg, lb);
+                        rc *= lr;
+                        gc *= lg;
+                        bc *= lb;
+                    }
                     wb_to_p3_luma(cy0 + ly, cx0 + lx,
                                   std::max(0.0f, rc) * wb_r,
                                   std::max(0.0f, gc) * wb_g,
@@ -1369,17 +1378,26 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         gargs.sat_boost_scale = p.sat_boost_scale;
         gargs.vibrance = p.vibrance;
         gargs.hdr_on = hdr_on;
+        gargs.yuv420_out = p.yuv420_out && ((out_w & 3) == 0) && ((out_h & 3) == 0);
         gargs.max_hdr = max_hdr;
         gargs.inv_log2_rmax = inv_log2_rmax;
         gargs.out_rgba8 = out_rgba8;
         gargs.out_gainmap_r8 = out_gainmap_r8;
 
         if (p.gpu_post_rcd_fn(gargs, p.gpu_post_rcd_ctx)) {
+            out_gm.yuv420_used = gargs.yuv420_out;
+            if (hdr_on && gargs.yuv420_out) {
+                out_gm.gainmap_w = out_w / 4;
+                out_gm.gainmap_h = out_h / 4;
+            }
             return true;
         }
         // Fallback to CPU if GPU path failed (requires CPU MFSR buffers if use_mfsr_1_5x)
         if (use_mfsr_1_5x && (!p.mfsr_detail_y_q14 || !p.mfsr_gate_u8)) {
             return false;
+        }
+        if (defer_lsc_to_gpu) {
+            src = apply_unclamped_lsc_if_enabled(bayer_01, p, lsc_buf);
         }
     }
 

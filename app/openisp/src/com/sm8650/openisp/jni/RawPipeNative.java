@@ -62,6 +62,7 @@ public final class RawPipeNative {
             float sceneBv,
             boolean saveDng,
             boolean mfsr15x,
+            boolean preferYuv420,
             byte[] dngTemplateBytes,
             ByteBuffer outRgbaBuf,
             ByteBuffer outGainmapBuf,
@@ -87,4 +88,29 @@ public final class RawPipeNative {
 
     /** Free a DirectByteBuffer previously allocated by nativeAllocDirect(). */
     public static native void nativeFreeDirect(ByteBuffer buf);
+
+    /** Returns true if native libjpeg-turbo + libultrahdr encoder is compiled in. */
+    public static native boolean nativeIsUhdrEncoderAvailable();
+
+    /**
+     * Fast native parallel 2-thread libjpeg-turbo NEON + libultrahdr ISO 21496-1 JPEG encoder
+     * with full APP1 EXIF & Display P3 ICC, plus <0.5ms square RGBA thumbnail generation.
+     */
+    public static native byte[] nativeEncodeUhdrJpeg(
+            ByteBuffer pixelBuf,
+            boolean isYuv420,
+            int width,
+            int height,
+            int quality,
+            ByteBuffer gmBuf,
+            int gmW,
+            int gmH,
+            float[] gmParams,
+            String make,
+            String model,
+            int iso,
+            long exposureNs,
+            String dateTime,
+            ByteBuffer outThumbRgbaBuf,
+            int thumbSize);
 }

@@ -1,4 +1,5 @@
 #include "api/raw_pipe_api.h"
+#include "develop/uhdr_jpeg_encoder.h"
 
 #include <android/log.h>
 #include <jni.h>
@@ -132,6 +133,7 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     jfloat scene_bv,
     jboolean save_dng,
     jboolean mfsr_1_5x,
+    jboolean prefer_yuv420,
     jbyteArray j_dng_template,
     jobject j_out_rgba_buf,
     jobject j_out_gainmap_buf,
@@ -255,6 +257,7 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     pcfg.scene_bv = scene_bv;
     pcfg.save_dng = (save_dng && j_dng_template != nullptr) ? 1 : 0;
     pcfg.mfsr_1_5x = mfsr_1_5x ? 1 : 0;
+    pcfg.yuv420_out = prefer_yuv420 ? 1 : 0;
 
     // Zero-copy direct write into caller's reusable DirectByteBuffers (eliminates 48+3 MB malloc+memcpy)
     auto* dst_rgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(j_out_rgba_buf));
@@ -282,19 +285,22 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeProcessBurst(
     }
 
     // Copy only if engine did not write directly into caller's DirectByteBuffer
-    const size_t need_bytes = static_cast<size_t>(out.width) * static_cast<size_t>(out.height) * 4;
+    const size_t need_bytes = out.yuv420_used
+        ? (static_cast<size_t>(out.width) * static_cast<size_t>(out.height) * 3 / 2)
+        : (static_cast<size_t>(out.width) * static_cast<size_t>(out.height) * 4);
     if (!out.ext_rgba8_used) {
         if (dst_rgba && out.sdr_rgba8_out && static_cast<jlong>(need_bytes) <= dst_cap) {
             std::memcpy(dst_rgba, out.sdr_rgba8_out, need_bytes);
         } else {
             raw_pipe_free_output(&out);
-            throw_runtime_or_log(env, "nativeProcessBurst: output RGBA DirectByteBuffer too small");
+            throw_runtime_or_log(env, "nativeProcessBurst: output DirectByteBuffer too small");
             return nullptr;
         }
     }
 
-    jint dims[4] = {out.width, out.height, out.raw_width, out.raw_height};
-    env->SetIntArrayRegion(j_out_dims, 0, 4, dims);
+    jint dims[5] = {out.width, out.height, out.raw_width, out.raw_height, out.yuv420_used};
+    const jsize dims_len = env->GetArrayLength(j_out_dims);
+    env->SetIntArrayRegion(j_out_dims, 0, dims_len >= 5 ? 5 : 4, dims);
 
     if (!out.ext_gainmap_used && j_out_gainmap_buf && out.gainmap_r8_out && out.gainmap_w > 0 && out.gainmap_h > 0) {
         auto* dst_gm = static_cast<uint8_t*>(env->GetDirectBufferAddress(j_out_gainmap_buf));
@@ -487,6 +493,103 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeFreeDirect(
     } else {
         JNI_LOGE("nativeFreeDirect ignored unknown/double-freed pointer %p", ptr);
     }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeIsUhdrEncoderAvailable(JNIEnv*, jclass) {
+    return sm8650::uhdr_native_encoder_available() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeEncodeUhdrJpeg(
+    JNIEnv* env, jclass,
+    jobject j_pixel_buf,
+    jboolean is_yuv420,
+    jint width,
+    jint height,
+    jint quality,
+    jobject j_gm_buf,
+    jint gm_w,
+    jint gm_h,
+    jfloatArray j_gm_params,
+    jstring j_make,
+    jstring j_model,
+    jint iso,
+    jlong exposure_ns,
+    jstring j_date_time,
+    jobject j_thumb_rgba_buf,
+    jint thumb_size) {
+    if (!j_pixel_buf || width <= 0 || height <= 0 || (width & 1) != 0 || (height & 1) != 0) {
+        return nullptr;
+    }
+    const auto* pix = static_cast<const uint8_t*>(env->GetDirectBufferAddress(j_pixel_buf));
+    const jlong pix_cap = env->GetDirectBufferCapacity(j_pixel_buf);
+    const size_t y_sz = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t c_sz = static_cast<size_t>(width >> 1) * static_cast<size_t>(height >> 1);
+    const size_t need_pix = is_yuv420 ? (y_sz + 2 * c_sz) : (y_sz * 4);
+    if (!pix || pix_cap < static_cast<jlong>(need_pix)) {
+        JNI_LOGE("nativeEncodeUhdrJpeg: pixel buffer null or too small");
+        return nullptr;
+    }
+
+    sm8650::UhdrJpegEncodeParams p;
+    p.width = width;
+    p.height = height;
+    p.quality = quality;
+    if (is_yuv420) {
+        p.y_plane = pix;
+        p.u_plane = pix + y_sz;
+        p.v_plane = pix + y_sz + c_sz;
+    } else {
+        p.rgba8 = pix;
+    }
+
+    if (j_gm_buf && gm_w > 0 && gm_h > 0 && j_gm_params && env->GetArrayLength(j_gm_params) >= 8) {
+        const auto* gm = static_cast<const uint8_t*>(env->GetDirectBufferAddress(j_gm_buf));
+        const jlong gm_cap = env->GetDirectBufferCapacity(j_gm_buf);
+        if (gm && gm_cap >= static_cast<jlong>(gm_w) * static_cast<jlong>(gm_h)) {
+            jfloat gmp[8] = {};
+            env->GetFloatArrayRegion(j_gm_params, 0, 8, gmp);
+            p.gainmap_r8 = gm;
+            p.gainmap_w = gm_w;
+            p.gainmap_h = gm_h;
+            p.gm_ratio_min = gmp[2];
+            p.gm_ratio_max = gmp[3];
+            p.gm_gamma = gmp[4];
+            p.gm_offset_sdr = gmp[5];
+            p.gm_offset_hdr = gmp[6];
+        }
+    }
+
+    p.exif.make = jstr_to_std(env, j_make);
+    p.exif.model = jstr_to_std(env, j_model);
+    p.exif.date_time = jstr_to_std(env, j_date_time);
+    p.exif.iso = iso;
+    p.exif.exposure_ns = static_cast<int64_t>(exposure_ns);
+
+    // Generate 192x192 square RGBA thumbnail directly from YUV420/RGBA in <0.5 ms
+    if (j_thumb_rgba_buf && thumb_size > 0) {
+        auto* tdst = static_cast<uint8_t*>(env->GetDirectBufferAddress(j_thumb_rgba_buf));
+        const jlong tcap = env->GetDirectBufferCapacity(j_thumb_rgba_buf);
+        const jlong tneed = static_cast<jlong>(thumb_size) * static_cast<jlong>(thumb_size) * 4;
+        if (tdst && tcap >= tneed) {
+            sm8650::generate_square_thumbnail_rgba(
+                width, height, p.y_plane, p.u_plane, p.v_plane, p.rgba8, thumb_size, tdst);
+        }
+    }
+
+    std::vector<uint8_t> out_jpg;
+    std::string err;
+    if (!sm8650::encode_uhdr_or_sdr_jpeg(p, out_jpg, &err) || out_jpg.empty()) {
+        JNI_LOGE("nativeEncodeUhdrJpeg failed: %s", err.c_str());
+        return nullptr;
+    }
+
+    jbyteArray j_out = env->NewByteArray(static_cast<jsize>(out_jpg.size()));
+    if (!j_out) return nullptr;
+    env->SetByteArrayRegion(j_out, 0, static_cast<jsize>(out_jpg.size()),
+                            reinterpret_cast<const jbyte*>(out_jpg.data()));
+    return j_out;
 }
 
 }  // extern "C"

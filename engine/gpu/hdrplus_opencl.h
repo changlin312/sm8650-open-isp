@@ -21,6 +21,7 @@ struct HdrPlusConfig {
     bool enable_dpc = true;            // P1: pre-alignment same-color 8-neighbor hot/dead pixel removal
     bool enable_mfsr_1_5x = false;     // 1.5x (27MP, 6000x4500) SNR-gated MFSR detail output
     bool mfsr_keep_on_gpu = false;     // Skip 81MB GPU->CPU readback when Stage-3 Post-RCD runs on OpenCL
+    bool mfsr_async = false;           // Overlap GPU MFSR 1.5x with Stage-2 NPU (caller must call finish_mfsr_async)
     float mfsr_asn[3] = {0.5f, 1.0f, 0.6f};
 };
 
@@ -114,6 +115,9 @@ public:
     // Pre-allocate default Stage-1 + MFSR OpenCL buffers in background to eliminate cold-shot cl_alloc latency.
     bool preallocate_default_opencl(int n_frames, int img_h, int img_w, bool enable_mfsr, std::string* err = nullptr);
 
+    // Wait for async GPU MFSR 1.5x dispatched during merge_opencl_u16 (when cfg.mfsr_async == true).
+    bool finish_mfsr_async(Mfsr15xDetailOutput* out_mfsr = nullptr, double* out_wait_ms = nullptr);
+
     // Public helper for unit testing 32x32 2D radix-2 FFT round-trip error.
     static void cpu_fft2d_32x32(float* re, float* im, bool inverse);
 
@@ -154,6 +158,7 @@ private:
     cl_kernel k_s3_rcd_fcs_bilat_h_ = nullptr;
     cl_kernel k_s3_rcd_fcs_bilat_v_out_ = nullptr;
     bool cl_ready_ = false;
+    bool mfsr_async_pending_ = false;
     std::string device_name_;
 
     // Persistent OpenCL buffer cache (avoids ~500 MB reallocation per burst)

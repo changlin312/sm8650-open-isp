@@ -983,7 +983,7 @@ public final class LiveVideoGlPipeline {
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rgbLinTex);
                 GLES30.glUniform1i(p2LinTex, 0);
                 GLES30.glUniformMatrix4fv(p2Mvp, 1, false, identityMvp, 0);
-                GLES30.glUniform2f(p2TexelSize, 1.0f / outW, 1.0f / outH);
+                GLES30.glUniform2f(p2TexelSize, 1.0f / rgbW, 1.0f / rgbH);
                 GLES30.glUniform1f(p2ExpGain, exposureGain);
                 GLES30.glUniform1f(p2ChromaNr, chromaNr);
                 GLES30.glUniform1f(p2SatScale, satScale);
@@ -1024,7 +1024,7 @@ public final class LiveVideoGlPipeline {
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rgbLinTex);
                 GLES30.glUniform1i(p2LinTex, 0);
                 GLES30.glUniformMatrix4fv(p2Mvp, 1, false, prevMvp, 0);
-                GLES30.glUniform2f(p2TexelSize, 1.0f / outW, 1.0f / outH);
+                GLES30.glUniform2f(p2TexelSize, 1.0f / rgbW, 1.0f / rgbH);
                 GLES30.glUniform1f(p2ExpGain, exposureGain);
                 GLES30.glUniform1f(p2ChromaNr, 0.0f);
                 GLES30.glUniform1f(p2SatScale, satScale);

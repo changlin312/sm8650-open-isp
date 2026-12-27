@@ -162,6 +162,7 @@ __kernel void s3_develop_hncs_hdr(
     float sat_boost_scale,
     float vibrance,
     int hdr_on,
+    int yuv_mode,
     float max_hdr,
     float inv_log2_rmax,
     __global uchar4* out_rgba8,
@@ -170,22 +171,88 @@ __kernel void s3_develop_hncs_hdr(
     int lx = get_local_id(0);
     int ly = get_local_id(1);
     int tid = ly * 16 + lx;
-    int ox = get_global_id(0);
-    int oy = get_global_id(1);
+    int gx0 = get_group_id(0) * 16;
+    int gy0 = get_group_id(1) * 16;
+    int ox = gx0 + lx;
+    int oy = gy0 + ly;
 
+    __local ushort4 rcd_smem[18][18];
     __local float y_smem[20][20];
     __local float y_hmem[20][16];
     __local float g_smem[16][16];
+    __local uchar4 r_smem[16][17];
+    __local uchar gm_smem[8][9];
 
+    float4 rgb4_reg = (float4)(0.0f);
     if (use_mfsr) {
-        int base_x = get_group_id(0) * 16 - 2;
-        int base_y = get_group_id(1) * 16 - 2;
+        float inv_sx = (float)cw / (float)dev_w;
+        float inv_sy = (float)ch / (float)dev_h;
+        int base_x = gx0 - 2;
+        int base_y = gy0 - 2;
+        int ix_min = (int)floor(((float)base_x + 0.5f) * inv_sx - 0.5f) - 1;
+        int iy_min = (int)floor(((float)base_y + 0.5f) * inv_sy - 0.5f) - 1;
+
+        for (int i = tid; i < 324; i += 256) {
+            int ry = i / 18;
+            int rx = i - ry * 18;
+            int sy = clamp(iy_min + ry, 0, ch - 1);
+            int sx = clamp(ix_min + rx, 0, cw - 1);
+            rcd_smem[ry][rx] = ((__global const ushort4*)in_rgb_h4)[(size_t)sy * (size_t)cw + (size_t)sx];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Compute 20x20 Catmull-Rom patch from LDS; cache each thread's center (lx+2, ly+2) in rgb4_reg
         for (int i = tid; i < 400; i += 256) {
             int ty = i / 20;
             int tx = i - ty * 20;
-            int sy = clamp(base_y + ty, 0, dev_h - 1);
-            int sx = clamp(base_x + tx, 0, dev_w - 1);
-            y_smem[ty][tx] = in_up_y[(size_t)sy * (size_t)dev_w + (size_t)sx];
+            int py = clamp(base_y + ty, 0, dev_h - 1);
+            int px = clamp(base_x + tx, 0, dev_w - 1);
+            float fx = ((float)px + 0.5f) * inv_sx - 0.5f;
+            float fy = ((float)py + 0.5f) * inv_sy - 0.5f;
+            int ix = (int)floor(fx);
+            int iy = (int)floor(fy);
+            float wx[4], wy[4];
+            s3_catmull_w(fx - (float)ix, wx);
+            s3_catmull_w(fy - (float)iy, wy);
+            int lx0 = clamp(ix - 1 - ix_min, 0, 17);
+            int lx1 = clamp(ix + 0 - ix_min, 0, 17);
+            int lx2 = clamp(ix + 1 - ix_min, 0, 17);
+            int lx3 = clamp(ix + 2 - ix_min, 0, 17);
+            float4 acc = (float4)(0.0f);
+            for (int ky = 0; ky < 4; ++ky) {
+                int ly_k = clamp(iy + (ky - 1) - iy_min, 0, 17);
+                float4 r0 = vload_half4(0, (__local const half*)&rcd_smem[ly_k][lx0]);
+                float4 r1 = vload_half4(0, (__local const half*)&rcd_smem[ly_k][lx1]);
+                float4 r2 = vload_half4(0, (__local const half*)&rcd_smem[ly_k][lx2]);
+                float4 r3 = vload_half4(0, (__local const half*)&rcd_smem[ly_k][lx3]);
+                acc += wy[ky] * (wx[0] * r0 + wx[1] * r1 + wx[2] * r2 + wx[3] * r3);
+            }
+            acc = max(acc, (float4)(0.0f));
+            y_smem[ty][tx] = 0.2126f * acc.x + 0.7152f * acc.y + 0.0722f * acc.z;
+        }
+        // Compute thread's own center rgb4 directly from fast LDS (zero global DRAM round-trip)
+        if (ox < dev_w && oy < dev_h) {
+            float fx = ((float)ox + 0.5f) * inv_sx - 0.5f;
+            float fy = ((float)oy + 0.5f) * inv_sy - 0.5f;
+            int ix = (int)floor(fx);
+            int iy = (int)floor(fy);
+            float wx[4], wy[4];
+            s3_catmull_w(fx - (float)ix, wx);
+            s3_catmull_w(fy - (float)iy, wy);
+            int lx0 = clamp(ix - 1 - ix_min, 0, 17);
+            int lx1 = clamp(ix + 0 - ix_min, 0, 17);
+            int lx2 = clamp(ix + 1 - ix_min, 0, 17);
+            int lx3 = clamp(ix + 2 - ix_min, 0, 17);
+            float4 acc = (float4)(0.0f);
+            for (int ky = 0; ky < 4; ++ky) {
+                int ly_k = clamp(iy + (ky - 1) - iy_min, 0, 17);
+                float4 r0 = vload_half4(0, (__local const half*)&rcd_smem[ly_k][lx0]);
+                float4 r1 = vload_half4(0, (__local const half*)&rcd_smem[ly_k][lx1]);
+                float4 r2 = vload_half4(0, (__local const half*)&rcd_smem[ly_k][lx2]);
+                float4 r3 = vload_half4(0, (__local const half*)&rcd_smem[ly_k][lx3]);
+                acc += wy[ky] * (wx[0] * r0 + wx[1] * r1 + wx[2] * r2 + wx[3] * r3);
+            }
+            rgb4_reg = max(acc, (float4)(0.0f));
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -201,9 +268,11 @@ __kernel void s3_develop_hncs_hdr(
     }
 
     float gnorm = 0.0f;
+    uchar4 out_px = (uchar4)(0, 0, 0, 255);
     if (ox < dev_w && oy < dev_h) {
-        size_t oidx = (size_t)oy * (size_t)dev_w + (size_t)ox;
-        float4 rgb4 = vload_half4(oidx, (__global const half*)in_rgb_h4);
+        float4 rgb4 = use_mfsr ? rgb4_reg
+                               : vload_half4((size_t)oy * (size_t)dev_w + (size_t)ox,
+                                             (__global const half*)in_rgb_h4);
         float rw = rgb4.x;
         float gw = rgb4.y;
         float bw = rgb4.z;
@@ -429,33 +498,187 @@ __kernel void s3_develop_hncs_hdr(
             gnorm = (ratio > 1.0f) ? clamp(native_log2(ratio) * inv_log2_rmax, 0.0f, 1.0f) : 0.0f;
         }
 
-        uchar4 px = (uchar4)(s3_p3_srgb_u8(r), s3_p3_srgb_u8(g), s3_p3_srgb_u8(b), (uchar)255);
-        int dx, dy;
-        if (rot == 90)       { dx = dev_h - 1 - oy; dy = ox; }
-        else if (rot == 270) { dx = oy;             dy = dev_w - 1 - ox; }
-        else if (rot == 180) { dx = dev_w - 1 - ox; dy = dev_h - 1 - oy; }
-        else                 { dx = ox;             dy = oy; }
-        out_rgba8[(size_t)dy * (size_t)out_w + (size_t)dx] = px;
+        out_px = (uchar4)(s3_p3_srgb_u8(r), s3_p3_srgb_u8(g), s3_p3_srgb_u8(b), (uchar)255);
+        if (!yuv_mode) {
+            if (rot == 0) {
+                out_rgba8[(size_t)oy * (size_t)out_w + (size_t)ox] = out_px;
+            } else if (rot == 180) {
+                out_rgba8[(size_t)(dev_h - 1 - oy) * (size_t)out_w + (size_t)(dev_w - 1 - ox)] = out_px;
+            }
+        }
+    }
+
+    if (yuv_mode) {
+        // Unified positively-oriented 16x16 transpose -> coalesced Planar BT.601 YUV420 + 1/4-res GainMap
+        r_smem[ly][lx] = out_px;
+        g_smem[ly][lx] = gnorm;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        int src_lx, src_ly, dx, dy;
+        if (rot == 90) {
+            src_lx = ly;
+            src_ly = 15 - lx;
+            dx = dev_h - 1 - (gy0 + src_ly);
+            dy = gx0 + src_lx;
+        } else if (rot == 270) {
+            src_lx = 15 - ly;
+            src_ly = lx;
+            dx = gy0 + src_ly;
+            dy = dev_w - 1 - (gx0 + src_lx);
+        } else if (rot == 180) {
+            src_lx = 15 - lx;
+            src_ly = 15 - ly;
+            dx = dev_w - 1 - (gx0 + src_lx);
+            dy = dev_h - 1 - (gy0 + src_ly);
+        } else {
+            src_lx = lx;
+            src_ly = ly;
+            dx = gx0 + src_lx;
+            dy = gy0 + src_ly;
+        }
+
+        __global uchar* out_y = (__global uchar*)out_rgba8;
+        const size_t y_plane_sz = (size_t)out_w * (size_t)out_h;
+        const size_t c_plane_sz = (size_t)(out_w >> 1) * (size_t)(out_h >> 1);
+        __global uchar* out_u = out_y + y_plane_sz;
+        __global uchar* out_v = out_u + c_plane_sz;
+
+        const bool valid_px = (gx0 + src_lx < dev_w) && (gy0 + src_ly < dev_h) &&
+                              (dx >= 0 && dx < out_w && dy >= 0 && dy < out_h);
+        if (valid_px) {
+            uchar4 p = r_smem[src_ly][src_lx];
+            float fr = (float)p.x;
+            float fg = (float)p.y;
+            float fb = (float)p.z;
+            int yv = clamp((int)rint(0.299f * fr + 0.587f * fg + 0.114f * fb), 0, 255);
+            out_y[(size_t)dy * (size_t)out_w + (size_t)dx] = (uchar)yv;
+        }
+
+        // Coalesced 2x2 chroma (U, V) averaged in LDS
+        if ((lx & 1) == 0 && (ly & 1) == 0 && valid_px && (dx + 1 < out_w) && (dy + 1 < out_h)) {
+            int s_lx0 = src_lx, s_ly0 = src_ly;
+            int s_lx1, s_ly1, s_lx2, s_ly2, s_lx3, s_ly3;
+            if (rot == 90) {
+                s_lx1 = s_lx0;     s_ly1 = s_ly0 - 1;
+                s_lx2 = s_lx0 + 1; s_ly2 = s_ly0;
+                s_lx3 = s_lx0 + 1; s_ly3 = s_ly0 - 1;
+            } else if (rot == 270) {
+                s_lx1 = s_lx0;     s_ly1 = s_ly0 + 1;
+                s_lx2 = s_lx0 - 1; s_ly2 = s_ly0;
+                s_lx3 = s_lx0 - 1; s_ly3 = s_ly0 + 1;
+            } else if (rot == 180) {
+                s_lx1 = s_lx0 - 1; s_ly1 = s_ly0;
+                s_lx2 = s_lx0;     s_ly2 = s_ly0 - 1;
+                s_lx3 = s_lx0 - 1; s_ly3 = s_ly0 - 1;
+            } else {
+                s_lx1 = s_lx0 + 1; s_ly1 = s_ly0;
+                s_lx2 = s_lx0;     s_ly2 = s_ly0 + 1;
+                s_lx3 = s_lx0 + 1; s_ly3 = s_ly0 + 1;
+            }
+            uchar4 p0 = r_smem[s_ly0][s_lx0];
+            uchar4 p1 = r_smem[s_ly1][s_lx1];
+            uchar4 p2 = r_smem[s_ly2][s_lx2];
+            uchar4 p3 = r_smem[s_ly3][s_lx3];
+            float mr = 0.25f * ((float)p0.x + (float)p1.x + (float)p2.x + (float)p3.x);
+            float mg = 0.25f * ((float)p0.y + (float)p1.y + (float)p2.y + (float)p3.y);
+            float mb = 0.25f * ((float)p0.z + (float)p1.z + (float)p2.z + (float)p3.z);
+            int uv = clamp((int)rint(-0.168736f * mr - 0.331264f * mg + 0.5f * mb + 128.0f), 0, 255);
+            int vv = clamp((int)rint(0.5f * mr - 0.418688f * mg - 0.081312f * mb + 128.0f), 0, 255);
+            size_t cidx = (size_t)(dy >> 1) * (size_t)(out_w >> 1) + (size_t)(dx >> 1);
+            out_u[cidx] = (uchar)uv;
+            out_v[cidx] = (uchar)vv;
+        }
+
+        // Coalesced 4x4 (1/4-res) GainMap averaged in LDS
+        if (hdr_on && (lx & 3) == 0 && (ly & 3) == 0 && valid_px && (dx + 3 < out_w) && (dy + 3 < out_h)) {
+            float gsum = 0.0f;
+            for (int jy = 0; jy < 4; ++jy) {
+                for (int jx = 0; jx < 4; ++jx) {
+                    int slx, sly;
+                    if (rot == 90)       { slx = src_lx + jy; sly = src_ly - jx; }
+                    else if (rot == 270) { slx = src_lx - jy; sly = src_ly + jx; }
+                    else if (rot == 180) { slx = src_lx - jx; sly = src_ly - jy; }
+                    else                 { slx = src_lx + jx; sly = src_ly + jy; }
+                    gsum += g_smem[sly][slx];
+                }
+            }
+            int gm_ow = out_w >> 2;
+            out_gainmap_r8[(size_t)(dy >> 2) * (size_t)gm_ow + (size_t)(dx >> 2)] =
+                (uchar)clamp((int)rint(gsum * (255.0f / 16.0f)), 0, 255);
+        }
+        return;
+    }
+
+    // Coalesced in-WG transpose for portrait rotations (rot=90/270): eliminates 16-32x write amplification
+    if (rot == 90 || rot == 270) {
+        r_smem[ly][lx] = out_px;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (rot == 90) {
+            int ox_s = gx0 + ly;
+            int oy_s = gy0 + (15 - lx);
+            if (ox_s < dev_w && oy_s < dev_h) {
+                int dx = dev_h - 1 - oy_s;
+                int dy = ox_s;
+                out_rgba8[(size_t)dy * (size_t)out_w + (size_t)dx] = r_smem[15 - lx][ly];
+            }
+        } else {
+            int ox_s = gx0 + ly;
+            int oy_s = gy0 + lx;
+            if (ox_s < dev_w && oy_s < dev_h) {
+                int dx = oy_s;
+                int dy = dev_w - 1 - ox_s;
+                out_rgba8[(size_t)dy * (size_t)out_w + (size_t)dx] = r_smem[lx][ly];
+            }
+        }
     }
 
     if (hdr_on) {
         g_smem[ly][lx] = gnorm;
         barrier(CLK_LOCAL_MEM_FENCE);
-        if ((lx & 1) == 0 && (ly & 1) == 0 && ox + 1 < dev_w && oy + 1 < dev_h) {
-            float gavg = 0.25f * (g_smem[ly][lx] + g_smem[ly][lx + 1] +
-                                  g_smem[ly + 1][lx] + g_smem[ly + 1][lx + 1]);
-            int gx = ox >> 1;
-            int gy = oy >> 1;
-            int gm_raw_w = dev_w >> 1;
-            int gm_raw_h = dev_h >> 1;
-            int gm_ow = out_w >> 1;
-            int gdx, gdy;
-            if (rot == 90)       { gdx = gm_raw_h - 1 - gy; gdy = gx; }
-            else if (rot == 270) { gdx = gy;                gdy = gm_raw_w - 1 - gx; }
-            else if (rot == 180) { gdx = gm_raw_w - 1 - gx; gdy = gm_raw_h - 1 - gy; }
-            else                 { gdx = gx;                gdy = gy; }
-            out_gainmap_r8[(size_t)gdy * (size_t)gm_ow + (size_t)gdx] =
-                (uchar)clamp((int)rint(gavg * 255.0f), 0, 255);
+        int gm_raw_w = dev_w >> 1;
+        int gm_raw_h = dev_h >> 1;
+        int gm_ow = out_w >> 1;
+        if (lx < 8 && ly < 8) {
+            int bx = lx << 1;
+            int by = ly << 1;
+            int gx = (gx0 >> 1) + lx;
+            int gy = (gy0 >> 1) + ly;
+            uchar gv = 0;
+            if (gx < gm_raw_w && gy < gm_raw_h) {
+                float gavg = 0.25f * (g_smem[by][bx] + g_smem[by][bx + 1] +
+                                      g_smem[by + 1][bx] + g_smem[by + 1][bx + 1]);
+                gv = (uchar)clamp((int)rint(gavg * 255.0f), 0, 255);
+                if (rot == 0) {
+                    out_gainmap_r8[(size_t)gy * (size_t)gm_ow + (size_t)gx] = gv;
+                } else if (rot == 180) {
+                    out_gainmap_r8[(size_t)(gm_raw_h - 1 - gy) * (size_t)gm_ow + (size_t)(gm_raw_w - 1 - gx)] = gv;
+                }
+            }
+            if (rot == 90 || rot == 270) {
+                gm_smem[ly][lx] = gv;
+            }
+        }
+        if (rot == 90 || rot == 270) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lx < 8 && ly < 8) {
+                int gbase_x = gx0 >> 1;
+                int gbase_y = gy0 >> 1;
+                if (rot == 90) {
+                    int gx_s = gbase_x + ly;
+                    int gy_s = gbase_y + (7 - lx);
+                    if (gx_s < gm_raw_w && gy_s < gm_raw_h) {
+                        out_gainmap_r8[(size_t)gx_s * (size_t)gm_ow + (size_t)(gm_raw_h - 1 - gy_s)] =
+                            gm_smem[7 - lx][ly];
+                    }
+                } else {
+                    int gx_s = gbase_x + ly;
+                    int gy_s = gbase_y + lx;
+                    if (gx_s < gm_raw_w && gy_s < gm_raw_h) {
+                        out_gainmap_r8[(size_t)(gm_raw_w - 1 - gx_s) * (size_t)gm_ow + (size_t)gy_s] =
+                            gm_smem[lx][ly];
+                    }
+                }
+            }
         }
     }
 }

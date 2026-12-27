@@ -28,6 +28,7 @@ set(ENGINE_DEVELOP_SRCS
     develop/isp_stage3.cpp
     develop/rcd_demosaic.cpp
     develop/hdr_iso21496.cpp
+    develop/uhdr_jpeg_encoder.cpp
 )
 
 set(ENGINE_API_SRCS
@@ -42,38 +43,64 @@ set(ALL_ENGINE_SRCS
     ${ENGINE_API_SRCS}
 )
 
+# Compile engine sources once into an OBJECT library (shared by myrawpipe and myrawpipe_static)
+add_library(myrawpipe_obj OBJECT ${ALL_ENGINE_SRCS})
+target_include_directories(myrawpipe_obj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+if(ANDROID)
+    target_compile_options(myrawpipe_obj PRIVATE -O3 -march=armv8.2-a+fp16+dotprod -ffunction-sections -fdata-sections -fPIC -Wall -Wextra)
+else()
+    target_compile_options(myrawpipe_obj PRIVATE -O3 -Wall -Wextra)
+endif()
+
 # Shared library for Android APK / JNI integration
-set(SHARED_ENGINE_SRCS ${ALL_ENGINE_SRCS})
 set(OPENISP_JNI_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../app/openisp/jni/openisp_jni.cpp")
 if(ANDROID AND EXISTS "${OPENISP_JNI_SRC}")
-    list(APPEND SHARED_ENGINE_SRCS "${OPENISP_JNI_SRC}")
+    add_library(myrawpipe SHARED $<TARGET_OBJECTS:myrawpipe_obj> "${OPENISP_JNI_SRC}")
+    target_compile_options(myrawpipe PRIVATE -O3 -march=armv8.2-a+fp16+dotprod -ffunction-sections -fdata-sections -Wall -Wextra)
+else()
+    add_library(myrawpipe SHARED $<TARGET_OBJECTS:myrawpipe_obj>)
 endif()
-add_library(myrawpipe SHARED ${SHARED_ENGINE_SRCS})
 target_include_directories(myrawpipe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_options(myrawpipe PRIVATE -O3 -Wall -Wextra)
 
-# Static library linked into CLI
-add_library(myrawpipe_static STATIC ${ALL_ENGINE_SRCS})
+# Static library linked into CLI & unit tests
+add_library(myrawpipe_static STATIC $<TARGET_OBJECTS:myrawpipe_obj>)
 target_include_directories(myrawpipe_static PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_options(myrawpipe_static PRIVATE -O3 -Wall -Wextra)
+
+# Optional native libjpeg-turbo + libultrahdr static integration (S2 fast Ultra HDR + EXIF)
+set(THIRD_PARTY_ARM64_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../local_data/third_party/install_arm64")
+if(ANDROID AND EXISTS "${THIRD_PARTY_ARM64_DIR}/lib/libuhdr.a" AND EXISTS "${THIRD_PARTY_ARM64_DIR}/lib/libturbojpeg.a")
+    message(STATUS "Enabling native libultrahdr + libjpeg-turbo NEON encoder from ${THIRD_PARTY_ARM64_DIR}")
+    target_compile_definitions(myrawpipe_obj PUBLIC ENABLE_UHDR=1)
+    target_include_directories(myrawpipe_obj PRIVATE "${THIRD_PARTY_ARM64_DIR}/include")
+    foreach(tgt myrawpipe myrawpipe_static)
+        target_compile_definitions(${tgt} PUBLIC ENABLE_UHDR=1)
+        target_include_directories(${tgt} PRIVATE "${THIRD_PARTY_ARM64_DIR}/include")
+        target_link_libraries(${tgt} PUBLIC
+            "${THIRD_PARTY_ARM64_DIR}/lib/libuhdr.a"
+            "${THIRD_PARTY_ARM64_DIR}/lib/libturbojpeg.a"
+            "${THIRD_PARTY_ARM64_DIR}/lib/libjpeg.a"
+        )
+    endforeach()
+endif()
 
 if(ANDROID AND ENABLE_QNN)
     if(NOT EXISTS "${QAIRT_SDK_ROOT}/include/QNN/QnnInterface.h")
         message(FATAL_ERROR "QAIRT QNN headers not found at ${QAIRT_SDK_ROOT}/include/QNN")
     endif()
-    foreach(tgt myrawpipe myrawpipe_static)
+    foreach(tgt myrawpipe_obj myrawpipe myrawpipe_static)
         target_compile_definitions(${tgt} PUBLIC ENABLE_QNN=1)
         target_include_directories(${tgt} PRIVATE "${QAIRT_SDK_ROOT}/include/QNN")
     endforeach()
 endif()
 
 if(ANDROID AND ENABLE_OPENCL)
-    foreach(tgt myrawpipe myrawpipe_static)
+    foreach(tgt myrawpipe_obj myrawpipe myrawpipe_static)
         target_compile_definitions(${tgt} PUBLIC ENABLE_OPENCL=1)
     endforeach()
 endif()
 
 if(ANDROID)
+    target_link_options(myrawpipe PRIVATE -Wl,--gc-sections -Wl,--strip-debug)
     target_link_libraries(myrawpipe PUBLIC dl log)
     target_link_libraries(myrawpipe_static PUBLIC dl log)
 endif()

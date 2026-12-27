@@ -1181,10 +1181,18 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
         out_mfsr->out_w = out_w;
         out_mfsr->out_h = out_h;
         if (cfg.mfsr_keep_on_gpu) {
-            cl_.clFinish(queue_);
-            out_mfsr->gpu_resident = true;
-            out_mfsr->detail_y_q14.clear();
-            out_mfsr->gate_u8.clear();
+            if (cfg.mfsr_async) {
+                if (cl_.clFlush) cl_.clFlush(queue_);
+                mfsr_async_pending_ = true;
+                out_mfsr->gpu_resident = true;
+                out_mfsr->detail_y_q14.clear();
+                out_mfsr->gate_u8.clear();
+            } else {
+                cl_.clFinish(queue_);
+                out_mfsr->gpu_resident = true;
+                out_mfsr->detail_y_q14.clear();
+                out_mfsr->gate_u8.clear();
+            }
         } else {
             out_mfsr->gpu_resident = false;
             out_mfsr->detail_y_q14.resize(n_out);
@@ -1250,6 +1258,22 @@ bool HdrPlusMerger::preallocate_default_opencl(int n_frames, int img_h, int img_
     return true;
 }
 
+bool HdrPlusMerger::finish_mfsr_async(Mfsr15xDetailOutput* out_mfsr, double* out_wait_ms) {
+    if (!mfsr_async_pending_) {
+        if (out_wait_ms) *out_wait_ms = 0.0;
+        return true;
+    }
+    const auto t0 = Clock::now();
+    if (cl_ready_ && queue_ && cl_.clFinish) {
+        cl_.clFinish(queue_);
+    }
+    mfsr_async_pending_ = false;
+    const double wms = ms_since(t0);
+    if (out_wait_ms) *out_wait_ms = wms;
+    if (out_mfsr) out_mfsr->mfsr_ms += wms;
+    return true;
+}
+
 bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, std::string* err) {
     if (!cl_ready_ || !k_s3_catmull_ || !k_s3_develop_ ||
         (!a.bayer_01 && !a.rcd_rgb_h4) || !a.out_rgba8 || !a.ccm9) {
@@ -1279,8 +1303,14 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
     };
 
     const size_t rcd_bytes = static_cast<size_t>(a.cw) * static_cast<size_t>(a.ch) * 4 * sizeof(uint16_t);
-    const size_t rgba_bytes = static_cast<size_t>(a.out_w) * static_cast<size_t>(a.out_h) * 4;
-    const size_t gm_bytes = a.hdr_on ? (static_cast<size_t>(a.out_w / 2) * static_cast<size_t>(a.out_h / 2)) : 16;
+    const size_t rgba_bytes = a.yuv420_out
+        ? (static_cast<size_t>(a.out_w) * static_cast<size_t>(a.out_h) * 3 / 2)
+        : (static_cast<size_t>(a.out_w) * static_cast<size_t>(a.out_h) * 4);
+    const size_t gm_bytes = a.hdr_on
+        ? (a.yuv420_out
+            ? (static_cast<size_t>(a.out_w / 4) * static_cast<size_t>(a.out_h / 4))
+            : (static_cast<size_t>(a.out_w / 2) * static_cast<size_t>(a.out_h / 2)))
+        : 16;
     const size_t lsc_bytes = (a.lsc_map && a.lsc_w >= 2 && a.lsc_h >= 2)
         ? (static_cast<size_t>(a.lsc_w) * static_cast<size_t>(a.lsc_h) * 4 * sizeof(float)) : 16;
     const size_t bx_bytes = (a.base_x_grid && a.grid_w >= 4 && a.grid_h >= 4)
@@ -1412,9 +1442,10 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
 
         const size_t gs_full[2] = {static_cast<size_t>(a.W), static_cast<size_t>(a.H)};
         const size_t gs_crop[2] = {static_cast<size_t>(a.cw), static_cast<size_t>(a.ch)};
-        const int zero_i = 0;
+        const int rcd_lsc_w = (a.lsc_map && a.lsc_w >= 2 && a.lsc_h >= 2) ? a.lsc_w : 0;
+        const int rcd_lsc_h = (a.lsc_map && a.lsc_w >= 2 && a.lsc_h >= 2) ? a.lsc_h : 0;
 
-        // Pass 0: WB pre-scale (bayer_01 already has unclamped LSC applied for exact Pass-1 parity)
+        // Pass 0: Unclamped bilinear LSC + WB pre-scale on GPU (eliminates 96MB CPU 12MP LSC pass)
         {
             cl_uint k = 0;
             cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(cl_mem), &p_bayer);
@@ -1422,8 +1453,8 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
             cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(int), &a.W);
             cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(int), &a.H);
             cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(int), &a.cfa_id);
-            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(int), &zero_i);
-            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(int), &zero_i);
+            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(int), &rcd_lsc_w);
+            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(int), &rcd_lsc_h);
             cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(float), &a.wb_r);
             cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(float), &a.wb_g);
             cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(float), &a.wb_b);
@@ -1608,33 +1639,15 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
         if (rc != CL_SUCCESS) { if (err) *err = "s3 upload rcd failed"; return false; }
     }
 
+    // Catmull-Rom 1.5x is fused directly into s3_develop_hncs_hdr via LDS (eliminates 648 MB DRAM traffic!)
     cl_mem dev_in_rgb = d_rcd;
-    cl_mem dev_up_y = d_s3_lsc_;       // dummy non-null binding when use_mfsr == 0
-    cl_mem dev_mfsr_det = d_s3_lsc_;   // dummy non-null binding when use_mfsr == 0
-    cl_mem dev_mfsr_gate = d_s3_gm_out_;
-
-    if (a.use_mfsr_1_5x) {
-        // Reuse dead d_mfsr_gw_ (216 MB) as half4 upsampled RGB & d_mfsr_y_ (108 MB) as float upsampled luma!
-        cl_uint carg = 0;
-        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(cl_mem), &d_rcd);
-        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(int), &a.cw);
-        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(int), &a.ch);
-        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(int), &a.dev_w);
-        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(int), &a.dev_h);
-        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(cl_mem), &d_mfsr_gw_);
-        cl_.clSetKernelArg(k_s3_catmull_, carg++, sizeof(cl_mem), &d_mfsr_y_);
-        size_t cgs[2] = {static_cast<size_t>(a.dev_w), static_cast<size_t>(a.dev_h)};
-        rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_catmull_, 2, nullptr, cgs, nullptr, 0, nullptr, nullptr);
-        if (rc != CL_SUCCESS) { if (err) *err = "s3_catmull_1_5x failed"; return false; }
-
-        dev_in_rgb = d_mfsr_gw_;
-        dev_up_y = d_mfsr_y_;
-        dev_mfsr_det = d_mfsr_detail_i16_;
-        dev_mfsr_gate = d_mfsr_gate_u8_;
-    }
+    cl_mem dev_up_y = d_s3_lsc_;       // unused in fused kernel (dummy non-null binding)
+    cl_mem dev_mfsr_det = a.use_mfsr_1_5x ? d_mfsr_detail_i16_ : d_s3_lsc_;
+    cl_mem dev_mfsr_gate = a.use_mfsr_1_5x ? d_mfsr_gate_u8_ : d_s3_lsc_;
 
     const int use_mfsr_i = a.use_mfsr_1_5x ? 1 : 0;
     const int hdr_on_i = a.hdr_on ? 1 : 0;
+    const int yuv_mode_i = a.yuv420_out ? 1 : 0;
     const int lsc_w_i = (a.lsc_map && a.lsc_w >= 2 && a.lsc_h >= 2) ? a.lsc_w : 0;
     const int lsc_h_i = (a.lsc_map && a.lsc_w >= 2 && a.lsc_h >= 2) ? a.lsc_h : 0;
     const int grid_w_i = (a.base_x_grid && a.grid_w >= 4 && a.grid_h >= 4) ? a.grid_w : 0;
@@ -1681,6 +1694,7 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.sat_boost_scale);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.vibrance);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &hdr_on_i);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &yuv_mode_i);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.max_hdr);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.inv_log2_rmax);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(cl_mem), &d_s3_rgba_out_);

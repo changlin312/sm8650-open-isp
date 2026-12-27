@@ -665,7 +665,11 @@ bool QnnHtpRunner::set_power_burst(bool enable) {
         rpc.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
         rpc.rpcControlLatencyConfig = rpc_control_latency_;
 
-        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&dcvs, &rpc, nullptr};
+        QnnHtpPerfInfrastructure_PowerConfig_t poll = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_INIT;
+        poll.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
+        poll.rpcPollingTimeConfig = 9999;
+
+        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&dcvs, &rpc, &poll, nullptr};
         if (htp_infra->perfInfra.setPowerConfig(power_cfg_id_, cfgs) == QNN_SUCCESS) {
             power_burst_active_ = true;
             return true;
@@ -684,7 +688,11 @@ bool QnnHtpRunner::set_power_burst(bool enable) {
         dcvs.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_NOM;
         dcvs.dcvsV3Config.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_TURBO;
 
-        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&dcvs, nullptr};
+        QnnHtpPerfInfrastructure_PowerConfig_t poll = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_INIT;
+        poll.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
+        poll.rpcPollingTimeConfig = 0;
+
+        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&dcvs, &poll, nullptr};
         if (htp_infra->perfInfra.setPowerConfig(power_cfg_id_, cfgs) == QNN_SUCCESS) {
             power_burst_active_ = false;
             return true;

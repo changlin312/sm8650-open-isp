@@ -216,6 +216,9 @@ public final class Hlg10GlPipeline {
     private FloatBuffer texBuf;
     private final float[] texMatrix = new float[16];
     private final float[] identityMvp = new float[16];
+    private final float[] encMvp = new float[16];
+    private final float[] prevMvp = new float[16];
+    private final int[] surfSize = new int[2];
 
     private SurfaceTexture cameraSurfaceTexture;
     private Surface cameraInputSurface;
@@ -507,7 +510,6 @@ public final class Hlg10GlPipeline {
         if (recordingActive && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
             if (EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
                 GLES30.glViewport(0, 0, width, height);
-                float[] encMvp = new float[16];
                 Matrix.setIdentityM(encMvp, 0);
                 if (texHas90Rot) {
                     Matrix.rotateM(encMvp, 0, sensorOrientationDeg, 0f, 0f, 1f);
@@ -521,7 +523,6 @@ public final class Hlg10GlPipeline {
         // 2. Render to live SurfaceView preview (aspect-locked + orientation-correct)
         if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
             if (EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
-                int[] surfSize = new int[2];
                 EGL14.eglQuerySurface(eglDisplay, previewEglSurface, EGL14.EGL_WIDTH, surfSize, 0);
                 EGL14.eglQuerySurface(eglDisplay, previewEglSurface, EGL14.EGL_HEIGHT, surfSize, 1);
                 int vw = surfSize[0] > 0 ? surfSize[0] : previewViewportW;
@@ -542,7 +543,6 @@ public final class Hlg10GlPipeline {
                     sy = viewAspect / contentAspect;
                 }
 
-                float[] prevMvp = new float[16];
                 Matrix.setIdentityM(prevMvp, 0);
                 Matrix.scaleM(prevMvp, 0, isFrontCamera ? -sx : sx, sy, 1f);
                 // Only rotate in MVP if SurfaceTexture did NOT already bake the sensor rotation

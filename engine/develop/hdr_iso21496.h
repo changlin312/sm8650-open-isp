@@ -45,6 +45,7 @@ struct Stage3PostRcdGpuArgs {
     float shadow_lift_max_gain = 1.0f;
     float sat_boost_scale = 0.25f, vibrance = 0.0f;
     bool hdr_on = false;
+    bool yuv420_out = false; // true = output planar BT.601 YUV420 + 1/4-res GainMap
     float max_hdr = 1.0f, inv_log2_rmax = 0.0f;
     uint8_t* out_rgba8 = nullptr;
     uint8_t* out_gainmap_r8 = nullptr;
@@ -89,6 +90,7 @@ struct HdrDevelopParams {
     int mfsr_w = 0;
     int mfsr_h = 0;
     bool mfsr_on_gpu_only = false;              // true when MFSR buffers stay resident on GPU (zero 81MB readback)
+    bool yuv420_out = false;                    // true = request GPU planar YUV420 + 1/4-res GainMap output
     Stage3PostRcdGpuFn gpu_post_rcd_fn = nullptr;
     void* gpu_post_rcd_ctx = nullptr;
 };
@@ -110,6 +112,7 @@ struct HdrGainMapMeta {
     float awb_duv = 0.0f;
     float final_cct_k = 0.0f;
     float final_wb_neutral[3] = {0.0f, 0.0f, 0.0f};
+    bool yuv420_used = false;
 };
 
 // Pure helpers exposed for deterministic unit testing and offline diagnostics.
