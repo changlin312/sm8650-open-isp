@@ -1469,9 +1469,16 @@ public final class LivePhotoController {
             }
 
             // 9. Submit RAW10 to LiveVideoGlPipeline (10-bit HLG10 BT.2408 calibrated preview + HEVC Main10)
+            // Align dynamic video exposure to the static cover's spotlight-immune GLOBAL_ROI metering!
             float isoLog = (float) (Math.log(Math.max(100.0, iso) / 100.0) / Math.log(2.0));
             float chromaNr = Math.max(0.20f, Math.min(0.75f, 0.20f + 0.11f * isoLog));
-            float exposureGain = 0.56f; // BT.2408 HLG10 OLED-tuned anchor (matches Mode 2 RawVideo)
+            float globalScale = (exposurePolicy == 0)
+                    ? colorScience.resolveGlobalRoiExposureScaleRaw10(
+                            rawPlaneBuf, rawRowStride, img.getWidth(), img.getHeight(), cfaId,
+                            frameBlRggb, whiteLevel, colorParams.wbGains, colorParams.camToBt2020,
+                            postRawBoost, sceneBv, hdrHeadroomStops > 0.01f, 0.14f)
+                    : Math.max(0.5f, postRawBoost);
+            float exposureGain = 0.56f * globalScale;
             float satScale = 1.00f;
 
             boolean accepted = glPipeline.submitRawFrame(

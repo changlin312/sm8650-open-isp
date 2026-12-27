@@ -455,12 +455,39 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
         s2_total_tiles = grid.tiles.size();
 
         // Filter out highlight-only tiles where ks_safe forces alpha == 0.0 everywhere (bit-exact skip)
+        // and compute per-tile local N_eff K-Sigma so moving regions (~N_eff=1.2) receive full
+        // physical noise normalization instead of being under-denoised by global frame N_eff (~6.5).
         std::vector<sm8650::TileCoord> active_tiles;
+        std::vector<sm8650::KSigmaAffine> active_ks;
         active_tiles.reserve(s2_total_tiles);
+        active_ks.reserve(s2_total_tiles);
+        std::vector<float> tile_neff_vals;
+        tile_neff_vals.reserve(256);
         for (const auto& tc : grid.tiles) {
             if (!ks_safe.enabled ||
                 sm8650::tile_needs_npu_under_ks_safe(merged_bayer.data(), img_h, img_w, tc, grid.tile_size, ks_safe)) {
+                double tile_neff = std::max(1.0, static_cast<double>(n_eff));
+                if (neff_map.valid() && neff_map.tile_stride > 0) {
+                    const int r0 = std::max(0, (tc.y / 2) / neff_map.tile_stride);
+                    const int r1 = std::min(neff_map.ny - 1, ((tc.y + grid.tile_size) / 2) / neff_map.tile_stride);
+                    const int c0 = std::max(0, (tc.x / 2) / neff_map.tile_stride);
+                    const int c1 = std::min(neff_map.nx - 1, ((tc.x + grid.tile_size) / 2) / neff_map.tile_stride);
+                    tile_neff_vals.clear();
+                    for (int r = r0; r <= r1; ++r) {
+                        const float* row = neff_map.grid.data() + static_cast<size_t>(r) * neff_map.nx;
+                        for (int c = c0; c <= c1; ++c) {
+                            tile_neff_vals.push_back(row[c]);
+                        }
+                    }
+                    if (!tile_neff_vals.empty()) {
+                        const size_t q25 = tile_neff_vals.size() / 4;
+                        std::nth_element(tile_neff_vals.begin(), tile_neff_vals.begin() + q25, tile_neff_vals.end());
+                        const double loc = std::max(1.0, static_cast<double>(tile_neff_vals[q25]));
+                        tile_neff = std::min(tile_neff, loc);
+                    }
+                }
                 active_tiles.push_back(tc);
+                active_ks.push_back(sm8650::compute_ksigma_affine(src_prof, anchor_prof, iso, tile_neff));
             }
         }
         s2_active_tiles = active_tiles.size();
@@ -499,7 +526,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
             {
                 if (s2_active_tiles == 1) {
                     sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, active_tiles[0], grid.tile_size,
-                                                  ks, handle->npu.input_spec().scale, handle->npu.input_spec().offset,
+                                                  active_ks[0], handle->npu.input_spec().scale, handle->npu.input_spec().offset,
                                                   handle->npu.input_buffer(0));
                     double ex = 0.0;
                     if (!handle->npu.execute_slot(0, &ex, &err)) {
@@ -507,12 +534,12 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                         return -3;
                     }
                     npu_ms += ex;
-                    sm8650::unpack_nchw_u16_and_accumulate(handle->npu.output_buffer(0), grid, active_tiles[0], cfa, ks,
+                    sm8650::unpack_nchw_u16_and_accumulate(handle->npu.output_buffer(0), grid, active_tiles[0], cfa, active_ks[0],
                                                            handle->npu.output_spec().scale, handle->npu.output_spec().offset,
                                                            acc, wsum);
                 } else {
                     sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, active_tiles[0], grid.tile_size,
-                                                  ks, handle->npu.input_spec().scale, handle->npu.input_spec().offset,
+                                                  active_ks[0], handle->npu.input_spec().scale, handle->npu.input_spec().offset,
                                                   handle->npu.input_buffer(0));
 
                     std::mutex mtx;
@@ -537,13 +564,13 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                             const int other = (i & 1) ^ 1;
                             if (i > 0) {
                                 sm8650::unpack_nchw_u16_and_accumulate(
-                                    handle->npu.output_buffer(other), grid, active_tiles[i - 1], cfa, ks,
+                                    handle->npu.output_buffer(other), grid, active_tiles[i - 1], cfa, active_ks[i - 1],
                                     handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
                             }
                             if (static_cast<size_t>(i + 1) < s2_active_tiles) {
                                 sm8650::pack_tile_to_nchw_u16(
                                     merged_bayer.data(), img_h, img_w, cfa, active_tiles[i + 1], grid.tile_size,
-                                    ks, handle->npu.input_spec().scale, handle->npu.input_spec().offset,
+                                    active_ks[i + 1], handle->npu.input_spec().scale, handle->npu.input_spec().offset,
                                     handle->npu.input_buffer(other));
                             }
                             {
@@ -588,7 +615,8 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                     }
                     const int last_slot = static_cast<int>((s2_active_tiles - 1) & 1);
                     sm8650::unpack_nchw_u16_and_accumulate(
-                        handle->npu.output_buffer(last_slot), grid, active_tiles[s2_active_tiles - 1], cfa, ks,
+                        handle->npu.output_buffer(last_slot), grid, active_tiles[s2_active_tiles - 1], cfa,
+                        active_ks[s2_active_tiles - 1],
                         handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
                 }
             }

@@ -60,6 +60,13 @@ public final class RawColorScience {
             0f, 1f, 0f,
             0f, 0f, 1f
     };
+    // Preallocated scratch for zero-alloc Global ROI metering (20x15 = 300 cells)
+    private static final int METER_GW = 20;
+    private static final int METER_GH = 15;
+    private final float[] meterGrid = new float[METER_GW * METER_GH];
+    private final float[] meterSorted = new float[METER_GW * METER_GH];
+    private boolean hasGlobalEvHistory = false;
+    private float smoothGlobalEv = 0.0f;
 
     public static final class FrameColorParams {
         public final float[] wbGains = {1.0f, 1.0f, 1.0f};     // Highlight-safe min-normalized [R, G, B]
@@ -71,6 +78,8 @@ public final class RawColorScience {
 
     public void resetTemporalState() {
         hasHistory = false;
+        hasGlobalEvHistory = false;
+        smoothGlobalEv = 0.0f;
     }
 
     /**
@@ -500,5 +509,135 @@ public final class RawColorScience {
 
     private static double lerp(double a, double b, double t) {
         return a + (b - a) * t;
+    }
+
+    /**
+     * Exact Java port of Stage-3 compute_global_roi_ev() (engine/develop/hdr_iso21496.cpp)
+     * sampled directly from a RAW10 frame (20x15 = 300 Bayer quads, <0.05 ms, zero heap alloc).
+     * Aligns Live Photo dynamic video exposure to the static cover's spotlight-immune GLOBAL_ROI
+     * metering (center-weighted Gaussian geometric mean, sigma=0.36, P99.0 spotlight clamp).
+     */
+    public float resolveGlobalRoiExposureScaleRaw10(
+            java.nio.ByteBuffer raw10Buf,
+            int rowStrideBytes,
+            int width,
+            int height,
+            int cfaId,
+            float[] blRggb,
+            float whiteLevel,
+            float[] wbGains,
+            float[] camToBt2020,
+            float postRawBoost,
+            float sceneBv,
+            boolean hdrOn,
+            float emaAlpha) {
+        if (raw10Buf == null || width < 64 || height < 64) {
+            return Math.max(0.5f, postRawBoost);
+        }
+        final int nCells = METER_GW * METER_GH;
+        final float blMean = 0.25f * (blRggb[0] + blRggb[1] + blRggb[2] + blRggb[3]);
+        final float invRange = 1.0f / Math.max(1.0f, whiteLevel - blMean);
+        final float boost = Math.max(0.5f, Math.min(8.0f, postRawBoost > 0f ? postRawBoost : 1.0f));
+        final int cap = raw10Buf.capacity();
+
+        final float wyR = 0.2627f * camToBt2020[0] + 0.6780f * camToBt2020[3] + 0.0593f * camToBt2020[6];
+        final float wyG = 0.2627f * camToBt2020[1] + 0.6780f * camToBt2020[4] + 0.0593f * camToBt2020[7];
+        final float wyB = 0.2627f * camToBt2020[2] + 0.6780f * camToBt2020[5] + 0.0593f * camToBt2020[8];
+
+        int idx = 0;
+        for (int gy = 0; gy < METER_GH; gy++) {
+            int y = (((gy * 2 + 1) * height) / (METER_GH * 2)) & ~1;
+            if (y + 1 >= height) y = (height - 2) & ~1;
+            int row0 = y * rowStrideBytes;
+            int row1 = (y + 1) * rowStrideBytes;
+            for (int gx = 0; gx < METER_GW; gx++) {
+                int x = (((gx * 2 + 1) * width) / (METER_GW * 2)) & ~3;
+                if (x + 3 >= width) x = (width - 4) & ~3;
+                int grpOff = (x >> 2) * 5;
+                if (row1 + grpOff + 5 > cap) {
+                    meterGrid[idx] = 0.18f;
+                    meterSorted[idx] = 0.18f;
+                    idx++;
+                    continue;
+                }
+                int r0b0 = raw10Buf.get(row0 + grpOff) & 0xFF;
+                int r0b1 = raw10Buf.get(row0 + grpOff + 1) & 0xFF;
+                int r0lo = raw10Buf.get(row0 + grpOff + 4) & 0xFF;
+                int r1b0 = raw10Buf.get(row1 + grpOff) & 0xFF;
+                int r1b1 = raw10Buf.get(row1 + grpOff + 1) & 0xFF;
+                int r1lo = raw10Buf.get(row1 + grpOff + 4) & 0xFF;
+
+                float p00 = (float) ((r0b0 << 2) | (r0lo & 0x03));
+                float p01 = (float) ((r0b1 << 2) | ((r0lo >> 2) & 0x03));
+                float p10 = (float) ((r1b0 << 2) | (r1lo & 0x03));
+                float p11 = (float) ((r1b1 << 2) | ((r1lo >> 2) & 0x03));
+
+                float rRaw, grRaw, gbRaw, bRaw;
+                switch (cfaId & 3) {
+                    case 0: // GBRG
+                        gbRaw = p00; bRaw = p01; rRaw = p10; grRaw = p11; break;
+                    case 2: // GRBG
+                        grRaw = p00; rRaw = p01; bRaw = p10; gbRaw = p11; break;
+                    case 3: // BGGR
+                        bRaw = p00; gbRaw = p01; grRaw = p10; rRaw = p11; break;
+                    default: // RGGB
+                        rRaw = p00; grRaw = p01; gbRaw = p10; bRaw = p11; break;
+                }
+                float r01 = Math.max(0f, (rRaw - blRggb[0]) * invRange) * wbGains[0];
+                float g01 = Math.max(0f, (0.5f * (grRaw + gbRaw) - 0.5f * (blRggb[1] + blRggb[2])) * invRange) * wbGains[1];
+                float b01 = Math.max(0f, (bRaw - blRggb[3]) * invRange) * wbGains[2];
+                float yLin = Math.max(0f, wyR * r01 + wyG * g01 + wyB * b01);
+                float xVal = ((yLin * yLin) / (yLin + 0.0035f)) * boost;
+                meterGrid[idx] = xVal;
+                meterSorted[idx] = xVal;
+                idx++;
+            }
+        }
+
+        Arrays.sort(meterSorted, 0, nCells);
+        float xP99 = meterSorted[Math.min(nCells - 1, (int) (nCells * 0.990f))];
+        float hiCap = Math.max(1e-4f, xP99);
+
+        final double inv2Sig2 = 0.5 / (0.36 * 0.36);
+        final float invGw = 1.0f / METER_GW;
+        final float invGh = 1.0f / METER_GH;
+        double logSum = 0.0;
+        double wSum = 0.0;
+        for (int gy = 0; gy < METER_GH; gy++) {
+            double dv = (gy + 0.5) * invGh - 0.5;
+            for (int gx = 0; gx < METER_GW; gx++) {
+                double du = (gx + 0.5) * invGw - 0.5;
+                double w = Math.exp(-(du * du + dv * dv) * inv2Sig2);
+                float v = Math.min(hiCap, Math.max(1e-4f, meterGrid[gy * METER_GW + gx]));
+                logSum += w * Math.log(v);
+                wSum += w;
+            }
+        }
+        float lRoi = (wSum > 1e-9) ? (float) Math.exp(logSum / wSum) : 0.18f;
+
+        float bv = (sceneBv > -90.0f) ? sceneBv : 6.0f;
+        float nightT = (float) smoothstep(0.0, 3.5, bv);
+        float lTarget = 0.18f * (float) lerp(0.60, 1.0, nightT);
+        float evMaxEff = (float) lerp(0.35, 1.0, nightT);
+
+        float ev = (float) (Math.log(lTarget / Math.max(lRoi, 1e-4f)) / Math.log(2.0));
+        if (ev > 0.0f && xP99 > 0.05f) {
+            float hlLimit = hdrOn ? 2.80f : 1.35f;
+            float evHlCap = Math.max(0.0f, (float) (Math.log(hlLimit / xP99) / Math.log(2.0)));
+            if (evHlCap < evMaxEff) {
+                float softCap = (float) lerp(evHlCap, evMaxEff, 0.25);
+                ev = Math.min(ev, softCap);
+            }
+        }
+        ev = (float) clamp(ev, -0.3, Math.max(-0.3, evMaxEff));
+
+        float a = Math.max(0.02f, Math.min(1.0f, emaAlpha));
+        if (!hasGlobalEvHistory) {
+            smoothGlobalEv = ev;
+            hasGlobalEvHistory = true;
+        } else {
+            smoothGlobalEv += a * (ev - smoothGlobalEv);
+        }
+        return boost * (float) Math.pow(2.0, smoothGlobalEv);
     }
 }

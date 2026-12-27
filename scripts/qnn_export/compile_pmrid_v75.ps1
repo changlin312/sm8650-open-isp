@@ -60,7 +60,7 @@ if ($LASTEXITCODE -ne 0) { throw "qairt-converter failed ($LASTEXITCODE)" }
 
 Write-Host ""
 Write-Host "=== 1b. Inspect FP32 DLC ==="
-$fp32InfoTxt = Join-Path $InfoOutDir "pmrid_eld_v1_fp32_dlc_info.txt"
+$fp32InfoTxt = Join-Path $InfoOutDir "${ModelName}_fp32_dlc_info.txt"
 & $PythonExe $QairtDlcInfo -i $Fp32Dlc > $fp32InfoTxt
 if ($LASTEXITCODE -ne 0) { throw "qairt-dlc-info (fp32) failed ($LASTEXITCODE)" }
 Get-Content $fp32InfoTxt -TotalCount 30
@@ -81,7 +81,7 @@ if ($LASTEXITCODE -ne 0) { throw "qairt-quantizer failed ($LASTEXITCODE)" }
 
 Write-Host ""
 Write-Host "=== 2b. Inspect W8A16 DLC ==="
-$w8a16InfoTxt = Join-Path $InfoOutDir "pmrid_eld_v1_w8a16_dlc_info.txt"
+$w8a16InfoTxt = Join-Path $InfoOutDir "${ModelName}_w8a16_dlc_info.txt"
 & $PythonExe $QairtDlcInfo -i $W8a16Dlc > $w8a16InfoTxt
 if ($LASTEXITCODE -ne 0) { throw "qairt-dlc-info (w8a16) failed ($LASTEXITCODE)" }
 Get-Content $w8a16InfoTxt -TotalCount 40
@@ -89,6 +89,44 @@ Get-Content $w8a16InfoTxt | Select-Object -Last 20
 
 Write-Host ""
 Write-Host "=== 3. qnn-context-binary-generator: W8A16 DLC -> SM8650 HTP v75 .bin ==="
+$TmpExtJson = Join-Path $InfoOutDir "${ModelName}_htp_ext.json"
+$TmpCfgJson = Join-Path $InfoOutDir "${ModelName}_htp_compile.json"
+$Utf8NoBom = New-Object System.Text.UTF8Encoding $false
+$ExtJsonStr = @"
+{
+  "graphs": [
+    {
+      "graph_names": ["${ModelName}_fp32"],
+      "vtcm_mb": 8,
+      "O": 3
+    }
+  ],
+  "devices": [
+    {
+      "soc_id": 57,
+      "dsp_arch": "v75",
+      "cores": [
+        {
+          "perf_profile": "burst"
+        }
+      ]
+    }
+  ]
+}
+"@
+[System.IO.File]::WriteAllText($TmpExtJson, $ExtJsonStr, $Utf8NoBom)
+
+$ExtFwd = $TmpExtJson -replace "\\", "/"
+$CfgJsonStr = @"
+{
+  "backend_extensions": {
+    "shared_library_path": "QnnHtpNetRunExtensions.dll",
+    "config_file_path": "$ExtFwd"
+  }
+}
+"@
+[System.IO.File]::WriteAllText($TmpCfgJson, $CfgJsonStr, $Utf8NoBom)
+
 Push-Location $ScriptDir
 try {
   & "$SdkRoot\bin\x86_64-windows-msvc\qnn-context-binary-generator.exe" `
@@ -96,7 +134,7 @@ try {
     --dlc_path $W8a16Dlc `
     --output_dir $OutDir `
     --binary_file $BinName `
-    --config_file "htp_pmrid_sm8650_compile.json"
+    --config_file $TmpCfgJson
   if ($LASTEXITCODE -ne 0) { throw "qnn-context-binary-generator failed ($LASTEXITCODE)" }
 } finally {
   Pop-Location
