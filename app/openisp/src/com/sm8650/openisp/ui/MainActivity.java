@@ -518,7 +518,7 @@ public class MainActivity extends ComponentActivity {
             videoFps = intent.getIntExtra("video_fps", 60);
         }
         if (intent.hasExtra("video_bitrate")) {
-            videoBitrateMbps = Math.max(60, Math.min(240, intent.getIntExtra("video_bitrate", videoBitrateMbps)));
+            videoBitrateMbps = Math.max(20, Math.min(240, intent.getIntExtra("video_bitrate", videoBitrateMbps)));
             uiState.setVideoBitrateMbps(videoBitrateMbps);
         }
         if (intent.hasExtra("record_sec")) {
@@ -1034,10 +1034,14 @@ public class MainActivity extends ComponentActivity {
         if (mime == null || mime.isEmpty()) {
             mime = lastPhotoUri.toString().contains("/video/") ? "video/mp4" : "image/jpeg";
         }
+        int galleryPref = OpenIspSettings.getGalleryApp(this);
+        String preferredPkg = (galleryPref == OpenIspSettings.GALLERY_SYSTEM)
+                ? "com.coloros.gallery3d"
+                : "com.google.android.apps.photos";
         try {
             Intent view = new Intent(Intent.ACTION_VIEW);
             view.setDataAndType(lastPhotoUri, mime);
-            view.setPackage("com.google.android.apps.photos");
+            view.setPackage(preferredPkg);
             view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(view);
         } catch (Exception primaryErr) {

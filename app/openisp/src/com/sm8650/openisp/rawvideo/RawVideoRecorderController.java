@@ -364,7 +364,7 @@ public final class RawVideoRecorderController {
     }
 
     public void setBitrateMbps(int mbps) {
-        this.bitrateMbps = Math.max(60, Math.min(240, mbps));
+        this.bitrateMbps = Math.max(20, Math.min(240, mbps));
     }
 
     public void setWbSettings(int mode, float strength) {

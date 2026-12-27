@@ -23,6 +23,10 @@ public final class OpenIspSettings {
     public static final String KEY_SHOW_LEVEL      = "show_level";
     public static final String KEY_VIDEO_BITRATE   = "video_bitrate_mbps";
     public static final String KEY_VIDEO_EIS       = "video_eis";
+    public static final String KEY_GALLERY_APP     = "gallery_app";
+
+    public static final int GALLERY_GOOGLE_PHOTOS  = 0;
+    public static final int GALLERY_SYSTEM         = 1;
 
     // Factory defaults
     public static final int     DEFAULT_JPEG_QUALITY  = 92;
@@ -37,8 +41,9 @@ public final class OpenIspSettings {
     public static final boolean DEFAULT_FULL_AI_ALPHA = false; // false=自适应(0.85/0.15), true=全AI(1.0)
     public static final boolean DEFAULT_SHOW_ENG_HUD  = false;
     public static final boolean DEFAULT_SHOW_LEVEL    = true;
-    public static final int     DEFAULT_VIDEO_BITRATE = 180;   // Mbps [60..240]
+    public static final int     DEFAULT_VIDEO_BITRATE = 180;   // Mbps [20..240]
     public static final boolean DEFAULT_VIDEO_EIS     = false; // false=Pure OIS (zero crop), true=OIS+EIS
+    public static final int     DEFAULT_GALLERY_APP   = GALLERY_GOOGLE_PHOTOS; // 0=Google Photos, 1=System Gallery
 
     private OpenIspSettings() {}
 
@@ -157,12 +162,12 @@ public final class OpenIspSettings {
     public static int getVideoBitrateMbps(Context ctx) {
         int v = prefs(ctx).getInt(KEY_VIDEO_BITRATE, DEFAULT_VIDEO_BITRATE);
         int snapped = Math.round(v / 10.0f) * 10;
-        return Math.max(60, Math.min(240, snapped));
+        return Math.max(20, Math.min(240, snapped));
     }
 
     public static void setVideoBitrateMbps(Context ctx, int mbps) {
         int snapped = Math.round(mbps / 10.0f) * 10;
-        prefs(ctx).edit().putInt(KEY_VIDEO_BITRATE, Math.max(60, Math.min(240, snapped))).apply();
+        prefs(ctx).edit().putInt(KEY_VIDEO_BITRATE, Math.max(20, Math.min(240, snapped))).apply();
     }
 
     public static boolean getVideoEis(Context ctx) {
@@ -171,6 +176,16 @@ public final class OpenIspSettings {
 
     public static void setVideoEis(Context ctx, boolean v) {
         prefs(ctx).edit().putBoolean(KEY_VIDEO_EIS, v).apply();
+    }
+
+    public static int getGalleryApp(Context ctx) {
+        int v = prefs(ctx).getInt(KEY_GALLERY_APP, DEFAULT_GALLERY_APP);
+        return (v == GALLERY_SYSTEM) ? GALLERY_SYSTEM : GALLERY_GOOGLE_PHOTOS;
+    }
+
+    public static void setGalleryApp(Context ctx, int galleryApp) {
+        int clean = (galleryApp == GALLERY_SYSTEM) ? GALLERY_SYSTEM : GALLERY_GOOGLE_PHOTOS;
+        prefs(ctx).edit().putInt(KEY_GALLERY_APP, clean).apply();
     }
 
     public static void resetAllToDefaults(Context ctx) {
@@ -189,6 +204,7 @@ public final class OpenIspSettings {
                 .putBoolean(KEY_SHOW_LEVEL, DEFAULT_SHOW_LEVEL)
                 .putInt(KEY_VIDEO_BITRATE, DEFAULT_VIDEO_BITRATE)
                 .putBoolean(KEY_VIDEO_EIS, DEFAULT_VIDEO_EIS)
+                .putInt(KEY_GALLERY_APP, DEFAULT_GALLERY_APP)
                 .apply();
     }
 }

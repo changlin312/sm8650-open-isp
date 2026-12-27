@@ -94,9 +94,10 @@ private val FRAME_LABELS = persistentListOf("自动", "4 帧", "6 帧", "8 帧")
 
 private val ALPHA_LABELS = persistentListOf("自适应保真", "全 AI (1.0)")
 
-private val VIDEO_BITRATE_PRESETS = intArrayOf(80, 120, 180, 220)
-private val VIDEO_BITRATE_LABELS = persistentListOf("80M", "120M", "180M 推荐", "220M")
+private val VIDEO_BITRATE_PRESETS = intArrayOf(20, 60, 120, 180)
+private val VIDEO_BITRATE_LABELS = persistentListOf("20M", "60M", "120M", "180M 推荐")
 private val VIDEO_EIS_LABELS = persistentListOf("纯光学 OIS（零裁切）", "OIS + 电子防抖")
+private val GALLERY_APP_LABELS = persistentListOf("Google 相册", "系统相册")
 
 @Composable
 private fun SettingsScreen(onBack: () -> Unit) {
@@ -116,6 +117,7 @@ private fun SettingsScreen(onBack: () -> Unit) {
     var showLevel by remember { mutableStateOf(OpenIspSettings.getShowLevel(ctx)) }
     var videoBitrateMbps by remember { mutableIntStateOf(OpenIspSettings.getVideoBitrateMbps(ctx)) }
     var videoEis by remember { mutableStateOf(OpenIspSettings.getVideoEis(ctx)) }
+    var galleryApp by remember { mutableIntStateOf(OpenIspSettings.getGalleryApp(ctx)) }
     var showResetDialog by remember { mutableStateOf(false) }
 
     Box(
@@ -343,8 +345,8 @@ private fun SettingsScreen(onBack: () -> Unit) {
                     )
                 }
 
-                // ================= Section 3.5: 视频录制（4K 60fps HLG10） =================
-                MochiListSection(header = "视频录制（4K 60fps 10-bit HLG10）") {
+                // ================= Section 3.5: 视频录制（10-bit HLG10） =================
+                MochiListSection(header = "视频录制（10-bit HLG10）") {
                     val brTag = when (videoBitrateMbps) {
                         180 -> "180 Mbps 推荐"
                         240 -> "240 Mbps 极限"
@@ -353,15 +355,15 @@ private fun SettingsScreen(onBack: () -> Unit) {
                     MochiListSliderRow(
                         value = videoBitrateMbps.toFloat(),
                         onValueChange = { v ->
-                            val snapped = ((v / 10f).roundToInt().coerceIn(6, 24)) * 10
+                            val snapped = ((v / 10f).roundToInt().coerceIn(2, 24)) * 10
                             videoBitrateMbps = snapped
                             OpenIspSettings.setVideoBitrateMbps(ctx, snapped)
                         },
-                        valueRange = 60f..240f,
-                        steps = 17,
+                        valueRange = 20f..240f,
+                        steps = 21,
                         title = "视频编码码率（HEVC Main 10）",
                         valueText = brTag,
-                        supportingText = "码率越高暗部颗粒与高频细节越扎实；默认 180 Mbps（约 1.35 GB/分钟）。",
+                        supportingText = "范围 20–240 Mbps（步进 10M）：码率越高暗部颗粒与高频细节越扎实；默认 180 Mbps。",
                     )
                     SegmentedRowContainer(
                         selectedIndex = nearestIntIndex(VIDEO_BITRATE_PRESETS, videoBitrateMbps),
@@ -389,6 +391,19 @@ private fun SettingsScreen(onBack: () -> Unit) {
 
                 // ================= Section 4: 界面与工程选项 =================
                 MochiListSection(header = "界面与工程选项") {
+                    LabeledSegmentBlock(
+                        icon = "image",
+                        title = "默认相册",
+                        subtitle = "点击左下角缩略图时默认调用的相册应用（若未安装则自动回退系统默认）。",
+                        items = GALLERY_APP_LABELS,
+                        selectedIndex = if (galleryApp == OpenIspSettings.GALLERY_SYSTEM) 1 else 0,
+                        onSelect = { idx ->
+                            val target = if (idx == 1) OpenIspSettings.GALLERY_SYSTEM else OpenIspSettings.GALLERY_GOOGLE_PHOTOS
+                            galleryApp = target
+                            OpenIspSettings.setGalleryApp(ctx, target)
+                        },
+                    )
+
                     MochiListRow(
                         title = "双轴水平仪",
                         subtitle = "水平与俯仰极简辅助线，端平自动哈苏橙吸附并轻震。",
@@ -456,6 +471,7 @@ private fun SettingsScreen(onBack: () -> Unit) {
                         showLevel = OpenIspSettings.getShowLevel(ctx)
                         videoBitrateMbps = OpenIspSettings.getVideoBitrateMbps(ctx)
                         videoEis = OpenIspSettings.getVideoEis(ctx)
+                        galleryApp = OpenIspSettings.getGalleryApp(ctx)
                         showResetDialog = false
                         Toast.makeText(ctx, "已恢复全部默认设置", Toast.LENGTH_SHORT).show()
                     },
