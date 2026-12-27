@@ -5,8 +5,33 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
 ## [Unreleased]
 
 ### Planned
-- **M7 — App Performance Optimization**: End-to-end latency, memory footprint, GPU/NPU scheduling, cold-start, and mode-switch profiling & optimization.
 - **Phase 3C (`SpectraLab` Film Simulation)**: Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette.
+
+## [1.6.0] - 2026-12-27
+
+### Added & Improved (M7 — App & Engine Performance Optimization, `26e80b0`..`9dc4fb6`)
+- **Full-GPU Stage-3 Pipeline on Adreno 750 OpenCL** ([stage3_kernels.cl.h](engine/gpu/stage3_kernels.cl.h), [hdrplus_opencl.cpp](engine/gpu/hdrplus_opencl.cpp), [hdr_iso21496.cpp](engine/develop/hdr_iso21496.cpp)):
+  - Migrated the entire 12MP RCD demosaic + highlight-edge Defringe + 3×3 median & 5-tap rational FCS + 1.5× Catmull-Rom + 5×5 MFSR detail injection + HNCS Display P3 + Color Science v4.0 + ISO 21496-1 GainMap + rotation to Adreno 750 OpenCL.
+  - Reuses dead Stage-1 OpenCL buffers (`d_ref_4ch_`, `d_acc_`, `d_bayer_in_`, `d_alt_stack_` via `clCreateSubBuffer`, `d_mfsr_y_`, `d_mfsr_gw_`) with **zero extra GPU VRAM** and skips 81 MB MFSR detail GPU→CPU readback (`mfsr_keep_on_gpu`).
+  - **Meizu 21 27MP 8-frame benchmark**: `s3_dev` dropped from **`1,547.5 ms → 429–439 ms` (-72.3%)**, `mfsr15` dropped from **`672.7 ms → 205.0 ms` (-69.5%)**, and cold-launch `engine_total` dropped from **`~3,700 ms → 1,664.7 ms` (-55%, 2.2× faster)** with `verified_gm=true` and `24/24` ARM64 unit tests passing.
+- **OpenCL Program Binary Disk Cache & Async Buffer Pre-Allocation** ([opencl_dyn.cpp](engine/gpu/opencl_dyn.cpp), [hdrplus_opencl.cpp](engine/gpu/hdrplus_opencl.cpp), [raw_pipe_api.cpp](engine/api/raw_pipe_api.cpp)):
+  - Added FNV-1a 64-bit source-verified OpenCL binary disk cache (`opencl_hdrplus_s3.bin`), cutting cold OpenCL initialization from `~450–600 ms` to **`36 ms`**.
+  - Added low-priority background pre-allocation of default 8-frame `4000×3000` + 27MP MFSR OpenCL buffers after engine init, eliminating cold-shot `cl_alloc` (`142.8 ms → 0.0 ms`).
+- **Stage-1/2 & JNI Vectorization** ([hdrplus_kernels.cl.h](engine/gpu/hdrplus_kernels.cl.h), [bayer_tiler.cpp](engine/core/bayer_tiler.cpp), [openisp_jni.cpp](app/openisp/jni/openisp_jni.cpp)):
+  - Vectorized `nativeUnpackRaw10ToU16` with ARM64 NEON (`vst4q_u16`, 32 px/iter), optimized OpenCL MFSR structure tensor & `__local` separable 5-tap detail gate, parallelized Stage-2 `acc`/`wsum` zero-init across 4 threads, vectorized `fill_quad_luma_row` with NEON, and scaled `finalize_and_blend_bayer` to 5 threads.
+- **Preview, Live Photo & Video GPU Bandwidth Reduction** ([LiveVideoGlPipeline.java](app/openisp/src/com/sm8650/openisp/livephoto/LiveVideoGlPipeline.java), [RawVideoGlPipeline.java](app/openisp/src/com/sm8650/openisp/rawvideo/RawVideoGlPipeline.java)):
+  - Added fused half-res 2×2 Bayer preview shader (`PASS1_HALF_DEMOSAIC_FRAG`) for Photo preview (`1440×1080`), skipping Pass 0 and cutting Pass 1 fillrate/bandwidth **4×** with identical HLG10 color science.
+  - Eliminated redundant `fboHlg + Pass 3A` full-res copy in both `RawVideoGlPipeline` (saves **88.4 MB/frame** & 44 MB VRAM, recording GPU time `32.2 ms → 4.9–5.5 ms`) and `LiveVideoGlPipeline` (saves **~39 MB/frame** & 20 MB VRAM, steady **30.0 fps**).
+  - Eliminated 30fps per-frame Java/GL heap allocations across Photo, Live Photo, and RAW Video controllers & GL pipelines.
+- **Faster 27MP Ultra HDR JPEG IO** ([CaptureQueue.java](app/openisp/src/com/sm8650/openisp/pipeline/CaptureQueue.java)):
+  - Promoted `OpenISP-IO` from `THREAD_PRIORITY_BACKGROUND` (A520 LITTLE cgroup) to `THREAD_PRIORITY_LESS_FAVORABLE` (A720 perf cores), buffered MediaStore output (256 KB), and switched one-time GainMap verify decode to 1/8 subsampling (`jpg_ms: 772 ms → 572.6 ms` on first shot, `~450 ms` steady).
+
+### Fixed
+- **Initial 1–2s RAW Video Recording Stutter & Frame Drops** ([RawVideoRecorderController.java](app/openisp/src/com/sm8650/openisp/rawvideo/RawVideoRecorderController.java), [RawVideoGlPipeline.java](app/openisp/src/com/sm8650/openisp/rawvideo/RawVideoGlPipeline.java)):
+  - Decoupled `startRecordingInternal()` / `stopRecordingInternal()` off `camHandler` onto dedicated `OpenISP-RawVideoRec` thread, pre-warmed AAC track format with 0-rebased audio PTS, set HEVC `KEY_PRIORITY=0` & `KEY_OPERATING_RATE=60`, and raised `rawReader` (`6 → 10`) & GL `MAX_IN_FLIGHT` (`2 → 4`, `URGENT_DISPLAY`).
+  - **Meizu 21 4:3 Open Gate `3840×2880` HLG10 verification**: sec-1/2 `inputFps` improved from **`24/24 → 31/30 fps`**, total drops from **`31 → 0`**, and final MP4 frame rate from **`22.8 fps → 29.6 fps`**.
+- **Lifecycle Memory Leaks, Duplicate Camera Open & UI-Thread Mode-Switch Stalls** ([Camera2Controller.java](app/openisp/src/com/sm8650/openisp/camera/Camera2Controller.java), [LivePhotoController.java](app/openisp/src/com/sm8650/openisp/livephoto/LivePhotoController.java), [MainActivity.java](app/openisp/src/com/sm8650/openisp/ui/MainActivity.java)):
+  - Fixed 192 MB `rawBufPool` invalidation bug in `Camera2Controller` and 192 MB native U16 leak in `LivePhotoController`; guarded duplicate `openCamera()` race; offloaded blocking `stop()`/`start()` mode switches to a serialized background `modeSwitchExecutor`.
 
 ## [1.5.0] - 2026-12-27
 
