@@ -111,6 +111,9 @@ public:
                               std::string* err = nullptr,
                               SpatialNeffMap* out_neff_map = nullptr);
 
+    // Pre-allocate default Stage-1 + MFSR OpenCL buffers in background to eliminate cold-shot cl_alloc latency.
+    bool preallocate_default_opencl(int n_frames, int img_h, int img_w, bool enable_mfsr, std::string* err = nullptr);
+
     // Public helper for unit testing 32x32 2D radix-2 FFT round-trip error.
     static void cpu_fft2d_32x32(float* re, float* im, bool inverse);
 
@@ -138,6 +141,18 @@ private:
     cl_kernel k_mfsr_detail_ = nullptr;
     cl_kernel k_s3_catmull_ = nullptr;
     cl_kernel k_s3_develop_ = nullptr;
+    cl_kernel k_s3_rcd_wb_lsc_ = nullptr;
+    cl_kernel k_s3_rcd_lpf_vh_ = nullptr;
+    cl_kernel k_s3_rcd_vh_disc_ = nullptr;
+    cl_kernel k_s3_rcd_green_ = nullptr;
+    cl_kernel k_s3_rcd_pq_raw_ = nullptr;
+    cl_kernel k_s3_rcd_rb_diag_ = nullptr;
+    cl_kernel k_s3_rcd_rb_g_ = nullptr;
+    cl_kernel k_s3_rcd_defringe_h_ = nullptr;
+    cl_kernel k_s3_rcd_defringe_v_ = nullptr;
+    cl_kernel k_s3_rcd_fcs_med_ = nullptr;
+    cl_kernel k_s3_rcd_fcs_bilat_h_ = nullptr;
+    cl_kernel k_s3_rcd_fcs_bilat_v_out_ = nullptr;
     bool cl_ready_ = false;
     std::string device_name_;
 
@@ -162,17 +177,19 @@ private:
     cl_mem d_mfsr_gw_ = nullptr;
     cl_mem d_mfsr_detail_i16_ = nullptr;
     cl_mem d_mfsr_gate_u8_ = nullptr;
-    // Stage-3 Post-RCD reusable GPU output & tiny metadata buffers
+    // Stage-3 reusable GPU output & fallback temporary planes
     size_t buf_s3_rcd_bytes_ = 0;
     size_t buf_s3_rgba_bytes_ = 0;
     size_t buf_s3_gm_bytes_ = 0;
     size_t buf_s3_lsc_bytes_ = 0;
     size_t buf_s3_bx_bytes_ = 0;
+    size_t buf_s3_tmp_bytes_[4] = {0, 0, 0, 0};
     cl_mem d_s3_rcd_h4_ = nullptr;
     cl_mem d_s3_rgba_out_ = nullptr;
     cl_mem d_s3_gm_out_ = nullptr;
     cl_mem d_s3_lsc_ = nullptr;
     cl_mem d_s3_base_x_ = nullptr;
+    cl_mem d_s3_tmp_[4] = {nullptr, nullptr, nullptr, nullptr};
     std::vector<cl_mem> ref_pyr_;
     std::vector<cl_mem> alt_pyr_;
     std::vector<int> pyr_h_;

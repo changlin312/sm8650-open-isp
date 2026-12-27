@@ -460,6 +460,593 @@ __kernel void s3_develop_hncs_hdr(
     }
 }
 
+// ============================================================================
+// Stage-3 Full-GPU RCD Demosaic + Highlight-Edge Defringe + FCS (12MP)
+// Exact math parity with engine/develop/rcd_demosaic.cpp; zero CPU upload of 96MB FP16.
+// ============================================================================
+
+inline int rcd_reflect_bayer(int i, int n) {
+    if (n <= 1) return 0;
+    if (i < 0) i = -i;
+    if (i >= n) i = 2 * (n - 1) - i;
+    if (i < 0) i = 0;
+    if (i >= n) i = n - 1;
+    return i;
+}
+
+inline int rcd_cfa_phase(int y, int x, int cid) {
+    int idx = ((y & 1) << 1) | (x & 1);
+    if (cid == 0) { // GBRG
+        return (idx == 0) ? 2 : ((idx == 1) ? 3 : ((idx == 2) ? 0 : 1));
+    } else if (cid == 1) { // RGGB
+        return idx;
+    } else if (cid == 2) { // GRBG
+        return (idx == 0) ? 1 : ((idx == 1) ? 0 : ((idx == 2) ? 3 : 2));
+    } else { // BGGR
+        return 3 - idx;
+    }
+}
+
+inline void rcd_sort2(float* a, float* b) {
+    float mn = fmin(*a, *b);
+    float mx = fmax(*a, *b);
+    *a = mn;
+    *b = mx;
+}
+
+inline float rcd_median9(float a0, float a1, float a2,
+                         float a3, float a4, float a5,
+                         float a6, float a7, float a8) {
+    rcd_sort2(&a1, &a2); rcd_sort2(&a0, &a1); rcd_sort2(&a1, &a2);
+    rcd_sort2(&a4, &a5); rcd_sort2(&a3, &a4); rcd_sort2(&a4, &a5);
+    rcd_sort2(&a7, &a8); rcd_sort2(&a6, &a7); rcd_sort2(&a7, &a8);
+    rcd_sort2(&a0, &a3); rcd_sort2(&a3, &a6);
+    rcd_sort2(&a5, &a8); rcd_sort2(&a2, &a5);
+    rcd_sort2(&a1, &a4); rcd_sort2(&a4, &a7); rcd_sort2(&a1, &a4);
+    rcd_sort2(&a6, &a4); rcd_sort2(&a4, &a2); rcd_sort2(&a6, &a4);
+    return a4;
+}
+
+inline float rcd_wb_at(__global const float* wb_buf, int W, int H, int gy, int gx) {
+    int ry = rcd_reflect_bayer(gy, H);
+    int rx = rcd_reflect_bayer(gx, W);
+    return wb_buf[(size_t)ry * (size_t)W + (size_t)rx];
+}
+
+inline float rcd_clamped(__global const float* buf, int cw, int ch, int y, int x) {
+    int cy = clamp(y, 0, ch - 1);
+    int cx = clamp(x, 0, cw - 1);
+    return buf[(size_t)cy * (size_t)cw + (size_t)cx];
+}
+
+// Pass 0: Unclamped bilinear LSC + WB pre-scale on full sensor (W x H) -> wb_buf
+__kernel void s3_rcd_wb_lsc(
+    __global const float* bayer_01,
+    __global const float* lsc_map,
+    int W, int H, int cfa_id,
+    int lsc_w, int lsc_h,
+    float wb_r, float wb_g, float wb_b,
+    __global float* wb_out)
+{
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+    if (x >= W || y >= H) return;
+
+    int ph = rcd_cfa_phase(y, x, cfa_id & 3);
+    float v = bayer_01[(size_t)y * (size_t)W + (size_t)x];
+    if (lsc_w >= 2 && lsc_h >= 2) {
+        float u = (W > 1) ? ((float)x / (float)(W - 1)) : 0.0f;
+        float vv = (H > 1) ? ((float)y / (float)(H - 1)) : 0.0f;
+        float g = s3_sample_lsc(lsc_map, lsc_w, lsc_h, u, vv, ph);
+        v = max(0.0f, v * g);
+    } else {
+        v = max(0.0f, v);
+    }
+    float wb = (ph == 0) ? wb_r : ((ph == 3) ? wb_b : wb_g);
+    wb_out[(size_t)y * (size_t)W + (size_t)x] = v * wb;
+}
+
+// Pass 1: Fused LPF (at R/B sites) + V_Stat/H_Stat -> lpf_buf & vh_raw (cw x ch)
+__kernel void s3_rcd_lpf_vh(
+    __global const float* wb_buf,
+    int W, int H, int cx0, int cy0, int cw, int ch, int cfa_id,
+    __global float* lpf_out,
+    __global float* vh_raw_out)
+{
+    int lx = get_global_id(0);
+    int ly = get_global_id(1);
+    if (lx >= cw || ly >= ch) return;
+
+    int gy = cy0 + ly;
+    int gx = cx0 + lx;
+    int ph = rcd_cfa_phase(gy, gx, cfa_id & 3);
+
+    float C   = rcd_wb_at(wb_buf, W, H, gy,     gx);
+    float N   = rcd_wb_at(wb_buf, W, H, gy - 1, gx);
+    float S   = rcd_wb_at(wb_buf, W, H, gy + 1, gx);
+    float Wp  = rcd_wb_at(wb_buf, W, H, gy,     gx - 1);
+    float E   = rcd_wb_at(wb_buf, W, H, gy,     gx + 1);
+    float NN  = rcd_wb_at(wb_buf, W, H, gy - 2, gx);
+    float SS  = rcd_wb_at(wb_buf, W, H, gy + 2, gx);
+    float WW  = rcd_wb_at(wb_buf, W, H, gy,     gx - 2);
+    float EE  = rcd_wb_at(wb_buf, W, H, gy,     gx + 2);
+    float NNN = rcd_wb_at(wb_buf, W, H, gy - 3, gx);
+    float SSS = rcd_wb_at(wb_buf, W, H, gy + 3, gx);
+    float WWW = rcd_wb_at(wb_buf, W, H, gy,     gx - 3);
+    float EEE = rcd_wb_at(wb_buf, W, H, gy,     gx + 3);
+    float NW  = rcd_wb_at(wb_buf, W, H, gy - 1, gx - 1);
+    float NE  = rcd_wb_at(wb_buf, W, H, gy - 1, gx + 1);
+    float SW  = rcd_wb_at(wb_buf, W, H, gy + 1, gx - 1);
+    float SE  = rcd_wb_at(wb_buf, W, H, gy + 1, gx + 1);
+
+    size_t idx = (size_t)ly * (size_t)cw + (size_t)lx;
+    if (ph == 0 || ph == 3) {
+        lpf_out[idx] = 0.25f * (C + 0.5f * (N + S + Wp + E) + 0.25f * (NW + NE + SW + SE));
+    } else {
+        lpf_out[idx] = C;
+    }
+
+    const float kEps = 1e-10f;
+    float v1 = 2.0f * C - NN - SS;
+    float v2 = N - S;
+    float v3 = NW - SW;
+    float v4 = NE - SE;
+    float v5 = 2.0f * N - NNN - S;
+    float v6 = 2.0f * S - SSS - N;
+    float V_Stat = kEps + v1 * v1 + v2 * v2 + 0.5f * (v3 * v3 + v4 * v4) + 0.25f * (v5 * v5 + v6 * v6);
+
+    float h1 = 2.0f * C - WW - EE;
+    float h2 = Wp - E;
+    float h3 = NW - NE;
+    float h4 = SW - SE;
+    float h5 = 2.0f * Wp - WWW - E;
+    float h6 = 2.0f * E - EEE - Wp;
+    float H_Stat = kEps + h1 * h1 + h2 * h2 + 0.5f * (h3 * h3 + h4 * h4) + 0.25f * (h5 * h5 + h6 * h6);
+
+    vh_raw_out[idx] = V_Stat / (V_Stat + H_Stat);
+}
+
+// Pass 2: 3x3 Gaussian smooth of vh_raw -> vh_disc (cw x ch)
+__kernel void s3_rcd_vh_disc(
+    __global const float* vh_raw,
+    int cw, int ch,
+    __global float* vh_disc_out)
+{
+    int lx = get_global_id(0);
+    int ly = get_global_id(1);
+    if (lx >= cw || ly >= ch) return;
+
+    float s =
+        rcd_clamped(vh_raw, cw, ch, ly - 1, lx - 1) +
+        2.0f * rcd_clamped(vh_raw, cw, ch, ly - 1, lx) +
+        rcd_clamped(vh_raw, cw, ch, ly - 1, lx + 1) +
+        2.0f * rcd_clamped(vh_raw, cw, ch, ly, lx - 1) +
+        4.0f * rcd_clamped(vh_raw, cw, ch, ly, lx) +
+        2.0f * rcd_clamped(vh_raw, cw, ch, ly, lx + 1) +
+        rcd_clamped(vh_raw, cw, ch, ly + 1, lx - 1) +
+        2.0f * rcd_clamped(vh_raw, cw, ch, ly + 1, lx) +
+        rcd_clamped(vh_raw, cw, ch, ly + 1, lx + 1);
+    vh_disc_out[(size_t)ly * (size_t)cw + (size_t)lx] = s * 0.0625f;
+}
+
+// Pass 3: Ratio-corrected directional Green interpolation at R/B sites -> g_buf (cw x ch)
+__kernel void s3_rcd_green(
+    __global const float* wb_buf,
+    __global const float* lpf_buf,
+    __global const float* vh_disc,
+    int W, int H, int cx0, int cy0, int cw, int ch, int cfa_id,
+    __global float* g_out)
+{
+    int lx = get_global_id(0);
+    int ly = get_global_id(1);
+    if (lx >= cw || ly >= ch) return;
+
+    int gy = cy0 + ly;
+    int gx = cx0 + lx;
+    int ph = rcd_cfa_phase(gy, gx, cfa_id & 3);
+    size_t idx = (size_t)ly * (size_t)cw + (size_t)lx;
+
+    float C = rcd_wb_at(wb_buf, W, H, gy, gx);
+    if (ph == 1 || ph == 2) {
+        g_out[idx] = C;
+        return;
+    }
+
+    float N   = rcd_wb_at(wb_buf, W, H, gy - 1, gx);
+    float S   = rcd_wb_at(wb_buf, W, H, gy + 1, gx);
+    float Wp  = rcd_wb_at(wb_buf, W, H, gy,     gx - 1);
+    float E   = rcd_wb_at(wb_buf, W, H, gy,     gx + 1);
+    float NN  = rcd_wb_at(wb_buf, W, H, gy - 2, gx);
+    float SS  = rcd_wb_at(wb_buf, W, H, gy + 2, gx);
+    float WW  = rcd_wb_at(wb_buf, W, H, gy,     gx - 2);
+    float EE  = rcd_wb_at(wb_buf, W, H, gy,     gx + 2);
+    float NNN = rcd_wb_at(wb_buf, W, H, gy - 3, gx);
+    float SSS = rcd_wb_at(wb_buf, W, H, gy + 3, gx);
+    float WWW = rcd_wb_at(wb_buf, W, H, gy,     gx - 3);
+    float EEE = rcd_wb_at(wb_buf, W, H, gy,     gx + 3);
+    float NW  = rcd_wb_at(wb_buf, W, H, gy - 1, gx - 1);
+    float NE  = rcd_wb_at(wb_buf, W, H, gy - 1, gx + 1);
+    float SW  = rcd_wb_at(wb_buf, W, H, gy + 1, gx - 1);
+    float SE  = rcd_wb_at(wb_buf, W, H, gy + 1, gx + 1);
+
+    float lpf_C  = lpf_buf[idx];
+    float lpf_NN = rcd_clamped(lpf_buf, cw, ch, ly - 2, lx);
+    float lpf_SS = rcd_clamped(lpf_buf, cw, ch, ly + 2, lx);
+    float lpf_WW = rcd_clamped(lpf_buf, cw, ch, ly, lx - 2);
+    float lpf_EE = rcd_clamped(lpf_buf, cw, ch, ly, lx + 2);
+
+    const float kEps = 1e-10f;
+    float d_ns = fabs(N - S);
+    float d_we = fabs(Wp - E);
+    float d_vd = 0.5f * (fabs(NW - SW) + fabs(NE - SE));
+    float d_hd = 0.5f * (fabs(NW - NE) + fabs(SW - SE));
+
+    float N_Grad = kEps + d_ns + fabs(C - NN) + fabs(N - NNN) + d_vd;
+    float S_Grad = kEps + d_ns + fabs(C - SS) + fabs(S - SSS) + d_vd;
+    float W_Grad = kEps + d_we + fabs(C - WW) + fabs(Wp - WWW) + d_hd;
+    float E_Grad = kEps + d_we + fabs(C - EE) + fabs(E - EEE) + d_hd;
+
+    float N_Est = N  + (C - NN) * (lpf_C / (lpf_C + lpf_NN + kEps));
+    float S_Est = S  + (C - SS) * (lpf_C / (lpf_C + lpf_SS + kEps));
+    float W_Est = Wp + (C - WW) * (lpf_C / (lpf_C + lpf_WW + kEps));
+    float E_Est = E  + (C - EE) * (lpf_C / (lpf_C + lpf_EE + kEps));
+
+    float G_V = (N_Est * S_Grad + S_Est * N_Grad) / (N_Grad + S_Grad);
+    float G_H = (W_Est * E_Grad + E_Est * W_Grad) / (W_Grad + E_Grad);
+    float vhd = vh_disc[idx];
+    g_out[idx] = max(0.0f, G_V * (1.0f - vhd) + G_H * vhd);
+}
+
+// Pass 4a: Full 5x5 diagonal P_Stat / Q_Stat -> pq_raw (cw x ch)
+__kernel void s3_rcd_pq_raw(
+    __global const float* wb_buf,
+    __global const float* g_buf,
+    int W, int H, int cx0, int cy0, int cw, int ch,
+    __global float* pq_raw_out)
+{
+    int lx = get_global_id(0);
+    int ly = get_global_id(1);
+    if (lx >= cw || ly >= ch) return;
+
+    int gy = cy0 + ly;
+    int gx = cx0 + lx;
+
+    float C   = rcd_wb_at(wb_buf, W, H, gy,     gx);
+    float NW  = rcd_wb_at(wb_buf, W, H, gy - 1, gx - 1);
+    float SE  = rcd_wb_at(wb_buf, W, H, gy + 1, gx + 1);
+    float NE  = rcd_wb_at(wb_buf, W, H, gy - 1, gx + 1);
+    float SW  = rcd_wb_at(wb_buf, W, H, gy + 1, gx - 1);
+    float NW2 = rcd_wb_at(wb_buf, W, H, gy - 2, gx - 2);
+    float SE2 = rcd_wb_at(wb_buf, W, H, gy + 2, gx + 2);
+    float NE2 = rcd_wb_at(wb_buf, W, H, gy - 2, gx + 2);
+    float SW2 = rcd_wb_at(wb_buf, W, H, gy + 2, gx - 2);
+    float NW3 = rcd_wb_at(wb_buf, W, H, gy - 3, gx - 3);
+    float SE3 = rcd_wb_at(wb_buf, W, H, gy + 3, gx + 3);
+    float NE3 = rcd_wb_at(wb_buf, W, H, gy - 3, gx + 3);
+    float SW3 = rcd_wb_at(wb_buf, W, H, gy + 3, gx - 3);
+
+    float g_N = rcd_clamped(g_buf, cw, ch, ly - 1, lx);
+    float g_S = rcd_clamped(g_buf, cw, ch, ly + 1, lx);
+    float g_W = rcd_clamped(g_buf, cw, ch, ly, lx - 1);
+    float g_E = rcd_clamped(g_buf, cw, ch, ly, lx + 1);
+
+    const float kEps = 1e-10f;
+    float p1 = 2.0f * C - NW2 - SE2;
+    float p2 = NW - SE;
+    float p3 = 2.0f * NW - NW3 - SE;
+    float p4 = 2.0f * SE - SE3 - NW;
+    float p5 = g_N - g_E;
+    float p6 = g_W - g_S;
+    float P_Stat = kEps + p1 * p1 + p2 * p2 + 0.25f * (p3 * p3 + p4 * p4) + 0.5f * (p5 * p5 + p6 * p6);
+
+    float q1 = 2.0f * C - NE2 - SW2;
+    float q2 = NE - SW;
+    float q3 = 2.0f * NE - NE3 - SW;
+    float q4 = 2.0f * SW - SW3 - NE;
+    float q5 = g_N - g_W;
+    float q6 = g_S - g_E;
+    float Q_Stat = kEps + q1 * q1 + q2 * q2 + 0.25f * (q3 * q3 + q4 * q4) + 0.5f * (q5 * q5 + q6 * q6);
+
+    pq_raw_out[(size_t)ly * (size_t)cw + (size_t)lx] = P_Stat / (P_Stat + Q_Stat);
+}
+
+// Pass 4b+4c fused: Inline 3x3 Gaussian pq_disc + diagonal R at B / B at R -> r_buf, b_buf
+__kernel void s3_rcd_rb_diag(
+    __global const float* wb_buf,
+    __global const float* g_buf,
+    __global const float* pq_raw,
+    int W, int H, int cx0, int cy0, int cw, int ch, int cfa_id,
+    __global float* r_out,
+    __global float* b_out)
+{
+    int lx = get_global_id(0);
+    int ly = get_global_id(1);
+    if (lx >= cw || ly >= ch) return;
+
+    int gy = cy0 + ly;
+    int gx = cx0 + lx;
+    int ph = rcd_cfa_phase(gy, gx, cfa_id & 3);
+    size_t idx = (size_t)ly * (size_t)cw + (size_t)lx;
+
+    if (ph == 1 || ph == 2) {
+        r_out[idx] = 0.0f;
+        b_out[idx] = 0.0f;
+        return;
+    }
+
+    float pq_d = (
+        rcd_clamped(pq_raw, cw, ch, ly - 1, lx - 1) +
+        2.0f * rcd_clamped(pq_raw, cw, ch, ly - 1, lx) +
+        rcd_clamped(pq_raw, cw, ch, ly - 1, lx + 1) +
+        2.0f * rcd_clamped(pq_raw, cw, ch, ly, lx - 1) +
+        4.0f * pq_raw[idx] +
+        2.0f * rcd_clamped(pq_raw, cw, ch, ly, lx + 1) +
+        rcd_clamped(pq_raw, cw, ch, ly + 1, lx - 1) +
+        2.0f * rcd_clamped(pq_raw, cw, ch, ly + 1, lx) +
+        rcd_clamped(pq_raw, cw, ch, ly + 1, lx + 1)) * 0.0625f;
+
+    float c_NW = rcd_wb_at(wb_buf, W, H, gy - 1, gx - 1);
+    float c_NE = rcd_wb_at(wb_buf, W, H, gy - 1, gx + 1);
+    float c_SW = rcd_wb_at(wb_buf, W, H, gy + 1, gx - 1);
+    float c_SE = rcd_wb_at(wb_buf, W, H, gy + 1, gx + 1);
+
+    float g_NW = rcd_clamped(g_buf, cw, ch, ly - 1, lx - 1);
+    float g_NE = rcd_clamped(g_buf, cw, ch, ly - 1, lx + 1);
+    float g_SW = rcd_clamped(g_buf, cw, ch, ly + 1, lx - 1);
+    float g_SE = rcd_clamped(g_buf, cw, ch, ly + 1, lx + 1);
+
+    float P_Est = 0.5f * ((c_NW - g_NW) + (c_SE - g_SE));
+    float Q_Est = 0.5f * ((c_NE - g_NE) + (c_SW - g_SW));
+    float opp = max(0.0f, g_buf[idx] + (1.0f - pq_d) * P_Est + pq_d * Q_Est);
+    float C = rcd_wb_at(wb_buf, W, H, gy, gx);
+
+    if (ph == 0) {
+        r_out[idx] = C;
+        b_out[idx] = opp;
+    } else {
+        r_out[idx] = opp;
+        b_out[idx] = C;
+    }
+}
+
+// Pass 5: Resolve R & B at G sites -> either direct half4 RGB (if !do_chroma) or sqrt-WB (Y, u, v)
+__kernel void s3_rcd_rb_g(
+    __global const float* r_buf,
+    __global const float* g_buf,
+    __global const float* b_buf,
+    __global const float* vh_disc,
+    int cx0, int cy0, int cw, int ch, int cfa_id,
+    int do_chroma,
+    __global float* y_out,
+    __global float* u_out,
+    __global float* v_out,
+    __global ushort* h4_out)
+{
+    int lx = get_global_id(0);
+    int ly = get_global_id(1);
+    if (lx >= cw || ly >= ch) return;
+
+    int gy = cy0 + ly;
+    int gx = cx0 + lx;
+    int ph = rcd_cfa_phase(gy, gx, cfa_id & 3);
+    size_t idx = (size_t)ly * (size_t)cw + (size_t)lx;
+
+    float G_C = g_buf[idx];
+    float R_val, B_val;
+    if (ph == 0 || ph == 3) {
+        R_val = r_buf[idx];
+        B_val = b_buf[idx];
+    } else {
+        float r_N = rcd_clamped(r_buf, cw, ch, ly - 1, lx);
+        float r_S = rcd_clamped(r_buf, cw, ch, ly + 1, lx);
+        float r_W = rcd_clamped(r_buf, cw, ch, ly, lx - 1);
+        float r_E = rcd_clamped(r_buf, cw, ch, ly, lx + 1);
+        float b_N = rcd_clamped(b_buf, cw, ch, ly - 1, lx);
+        float b_S = rcd_clamped(b_buf, cw, ch, ly + 1, lx);
+        float b_W = rcd_clamped(b_buf, cw, ch, ly, lx - 1);
+        float b_E = rcd_clamped(b_buf, cw, ch, ly, lx + 1);
+        float g_N = rcd_clamped(g_buf, cw, ch, ly - 1, lx);
+        float g_S = rcd_clamped(g_buf, cw, ch, ly + 1, lx);
+        float g_W = rcd_clamped(g_buf, cw, ch, ly, lx - 1);
+        float g_E = rcd_clamped(g_buf, cw, ch, ly, lx + 1);
+        float vhd = vh_disc[idx];
+        float cdR_V = 0.5f * ((r_N - g_N) + (r_S - g_S));
+        float cdR_H = 0.5f * ((r_W - g_W) + (r_E - g_E));
+        float cdB_V = 0.5f * ((b_N - g_N) + (b_S - g_S));
+        float cdB_H = 0.5f * ((b_W - g_W) + (b_E - g_E));
+        R_val = max(0.0f, G_C + (1.0f - vhd) * cdR_V + vhd * cdR_H);
+        B_val = max(0.0f, G_C + (1.0f - vhd) * cdB_V + vhd * cdB_H);
+    }
+
+    if (!do_chroma) {
+        vstore_half4((float4)(R_val, G_C, B_val, 0.0f), idx, (__global half*)h4_out);
+        return;
+    }
+
+    float rs = sqrt(max(0.0f, R_val));
+    float gs = sqrt(max(0.0f, G_C));
+    float bs = sqrt(max(0.0f, B_val));
+    float Y  =  0.299000f * rs + 0.587000f * gs + 0.114000f * bs;
+    float Cb = -0.168736f * rs - 0.331264f * gs + 0.500000f * bs;
+    float Cr =  0.500000f * rs - 0.418688f * gs - 0.081312f * bs;
+    float denom = max(Y, 0.02f);
+    y_out[idx] = Y;
+    u_out[idx] = Cb / denom;
+    v_out[idx] = Cr / denom;
+}
+
+// Pass 6a-H: Separable 5-tap horizontal Y_max / Y_min for defringe
+__kernel void s3_rcd_defringe_h(
+    __global const float* y_buf,
+    int cw, int ch,
+    __global float* ymax_h,
+    __global float* ymin_h)
+{
+    int lx = get_global_id(0);
+    int ly = get_global_id(1);
+    if (lx >= cw || ly >= ch) return;
+
+    size_t row = (size_t)ly * (size_t)cw;
+    float mx = y_buf[row + (size_t)lx];
+    float mn = mx;
+    for (int dx = -2; dx <= 2; ++dx) {
+        float v = y_buf[row + (size_t)clamp(lx + dx, 0, cw - 1)];
+        mx = fmax(mx, v);
+        mn = fmin(mn, v);
+    }
+    ymax_h[row + (size_t)lx] = mx;
+    ymin_h[row + (size_t)lx] = mn;
+}
+
+// Pass 6a-V: Vertical 5-tap Y_max / Y_min + in-place highlight-edge purple/CA defringe on (u, v)
+__kernel void s3_rcd_defringe_v(
+    __global const float* ymax_h,
+    __global const float* ymin_h,
+    int cw, int ch,
+    float defringe_strength,
+    __global float* u_buf,
+    __global float* v_buf)
+{
+    int lx = get_global_id(0);
+    int ly = get_global_id(1);
+    if (lx >= cw || ly >= ch) return;
+
+    size_t idx = (size_t)ly * (size_t)cw + (size_t)lx;
+    float mx = ymax_h[idx];
+    float mn = ymin_h[idx];
+    for (int dy = -2; dy <= 2; ++dy) {
+        size_t nidx = (size_t)clamp(ly + dy, 0, ch - 1) * (size_t)cw + (size_t)lx;
+        mx = fmax(mx, ymax_h[nidx]);
+        mn = fmin(mn, ymin_h[nidx]);
+    }
+    float contrast = mx - mn;
+    float w_edge = s3_smoothstep(0.18f, 0.42f, contrast) * s3_smoothstep(0.45f, 0.80f, mx);
+    if (w_edge > 1e-4f) {
+        float u = u_buf[idx];
+        float v = v_buf[idx];
+        float w_purple = s3_smoothstep(0.015f, 0.12f, fmin(u, v));
+        float w_green = 0.45f * s3_smoothstep(0.03f, 0.18f, fmin(-u, -v)) *
+                        s3_smoothstep(0.30f, 0.55f, contrast);
+        float atten = fmin(0.92f, defringe_strength * w_edge * fmax(w_purple, w_green));
+        if (atten > 0.0f) {
+            u_buf[idx] = u * (1.0f - atten);
+            v_buf[idx] = v * (1.0f - atten);
+        }
+    }
+}
+
+// Pass 6b: 3x3 exact median filter on (u, v) -> (u_med, v_med)
+__kernel void s3_rcd_fcs_med(
+    __global const float* u_buf,
+    __global const float* v_buf,
+    int cw, int ch,
+    __global float* u_med,
+    __global float* v_med)
+{
+    int lx = get_global_id(0);
+    int ly = get_global_id(1);
+    if (lx >= cw || ly >= ch) return;
+
+    size_t idx = (size_t)ly * (size_t)cw + (size_t)lx;
+    u_med[idx] = rcd_median9(
+        rcd_clamped(u_buf, cw, ch, ly - 1, lx - 1), rcd_clamped(u_buf, cw, ch, ly - 1, lx), rcd_clamped(u_buf, cw, ch, ly - 1, lx + 1),
+        rcd_clamped(u_buf, cw, ch, ly,     lx - 1), u_buf[idx],                              rcd_clamped(u_buf, cw, ch, ly,     lx + 1),
+        rcd_clamped(u_buf, cw, ch, ly + 1, lx - 1), rcd_clamped(u_buf, cw, ch, ly + 1, lx), rcd_clamped(u_buf, cw, ch, ly + 1, lx + 1));
+    v_med[idx] = rcd_median9(
+        rcd_clamped(v_buf, cw, ch, ly - 1, lx - 1), rcd_clamped(v_buf, cw, ch, ly - 1, lx), rcd_clamped(v_buf, cw, ch, ly - 1, lx + 1),
+        rcd_clamped(v_buf, cw, ch, ly,     lx - 1), v_buf[idx],                              rcd_clamped(v_buf, cw, ch, ly,     lx + 1),
+        rcd_clamped(v_buf, cw, ch, ly + 1, lx - 1), rcd_clamped(v_buf, cw, ch, ly + 1, lx), rcd_clamped(v_buf, cw, ch, ly + 1, lx + 1));
+}
+
+// Pass 6c-H: Horizontal 5-tap rational chroma bilateral on (u_med, v_med) -> (u_h, v_h)
+__kernel void s3_rcd_fcs_bilat_h(
+    __global const float* u_med,
+    __global const float* v_med,
+    int cw, int ch,
+    float half_inv_2s2,
+    __global float* u_h,
+    __global float* v_h)
+{
+    int lx = get_global_id(0);
+    int ly = get_global_id(1);
+    if (lx >= cw || ly >= ch) return;
+
+    size_t row = (size_t)ly * (size_t)cw;
+    float uc = u_med[row + (size_t)lx];
+    float vc = v_med[row + (size_t)lx];
+    float au = uc, av = vc, aw = 1.0f;
+    const float kWs[5] = {0.36f, 0.77f, 1.00f, 0.77f, 0.36f};
+    for (int dx = -2; dx <= 2; ++dx) {
+        if (dx == 0) continue;
+        int lx2 = clamp(lx + dx, 0, cw - 1);
+        float nu = u_med[row + (size_t)lx2];
+        float nv = v_med[row + (size_t)lx2];
+        float du = nu - uc;
+        float dv = nv - vc;
+        float t = 1.0f / (1.0f + (du * du + dv * dv) * half_inv_2s2);
+        float w = kWs[dx + 2] * t * t;
+        au += w * nu;
+        av += w * nv;
+        aw += w;
+    }
+    float iaw = 1.0f / aw;
+    u_h[row + (size_t)lx] = au * iaw;
+    v_h[row + (size_t)lx] = av * iaw;
+}
+
+// Pass 6c-V + Inverse YCbCr -> half4 RGB output (handles both do_fcs=1 and do_fcs=0)
+__kernel void s3_rcd_fcs_bilat_v_out(
+    __global const float* y_buf,
+    __global const float* u_orig,
+    __global const float* v_orig,
+    __global const float* u_h,
+    __global const float* v_h,
+    int cw, int ch,
+    int do_fcs,
+    float fcs_strength,
+    float half_inv_2s2,
+    __global ushort* h4_out)
+{
+    int lx = get_global_id(0);
+    int ly = get_global_id(1);
+    if (lx >= cw || ly >= ch) return;
+
+    size_t idx = (size_t)ly * (size_t)cw + (size_t)lx;
+    float u_out = u_orig[idx];
+    float v_out = v_orig[idx];
+    if (do_fcs) {
+        float uc = u_h[idx];
+        float vc = v_h[idx];
+        float au = uc, av = vc, aw = 1.0f;
+        const float kWs[5] = {0.36f, 0.77f, 1.00f, 0.77f, 0.36f};
+        for (int dy = -2; dy <= 2; ++dy) {
+            if (dy == 0) continue;
+            size_t nidx = (size_t)clamp(ly + dy, 0, ch - 1) * (size_t)cw + (size_t)lx;
+            float nu = u_h[nidx];
+            float nv = v_h[nidx];
+            float du = nu - uc;
+            float dv = nv - vc;
+            float t = 1.0f / (1.0f + (du * du + dv * dv) * half_inv_2s2);
+            float w = kWs[dy + 2] * t * t;
+            au += w * nu;
+            av += w * nv;
+            aw += w;
+        }
+        float iaw = 1.0f / aw;
+        u_out = u_out + fcs_strength * (au * iaw - u_out);
+        v_out = v_out + fcs_strength * (av * iaw - v_out);
+    }
+
+    float Y = y_buf[idx];
+    float denom = max(Y, 0.02f);
+    float Cb2 = u_out * denom;
+    float Cr2 = v_out * denom;
+    float Rs = max(0.0f, Y + 1.402000f * Cr2);
+    float Gs = max(0.0f, Y - 0.344136f * Cb2 - 0.714136f * Cr2);
+    float Bs = max(0.0f, Y + 1.772000f * Cb2);
+    vstore_half4((float4)(Rs * Rs, Gs * Gs, Bs * Bs, 0.0f), idx, (__global half*)h4_out);
+}
+
 )CL";
 
 }  // namespace sm8650

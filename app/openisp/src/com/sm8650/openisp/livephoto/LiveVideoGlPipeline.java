@@ -841,19 +841,15 @@ public final class LiveVideoGlPipeline {
         GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F,
                 rgbW, rgbH, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null);
 
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, hlgOutTex);
-        setTexLinearClamp();
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGB10_A2,
-                outW, outH, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_INT_2_10_10_10_REV, null);
-
-        int[] fbos = new int[3];
-        GLES30.glGenFramebuffers(3, fbos, 0);
-        fboBayer = fbos[0]; fboRgb = fbos[1]; fboHlg = fbos[2];
+        // Pass 2 renders directly into encoderEglSurface and previewEglSurface,
+        // eliminating redundant 20MB hlgOutTex FBO + Pass 3 blit (~39 MB/frame saved in Live Photo).
+        int[] fbos = new int[2];
+        GLES30.glGenFramebuffers(2, fbos, 0);
+        fboBayer = fbos[0]; fboRgb = fbos[1]; fboHlg = 0;
         if (!halfResDemosaic) {
             attachFbo(fboBayer, bayerLinTex, "fboBayer(R16F)");
         }
         attachFbo(fboRgb, rgbLinTex, "fboRgb(RGBA16F)");
-        attachFbo(fboHlg, hlgOutTex, "fboHlg(RGB10_A2)");
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
 
         Log.i(TAG, String.format(Locale.US,
@@ -976,39 +972,29 @@ public final class LiveVideoGlPipeline {
             drawQuad(texUnitBuf);
         }
 
-        // Pass 2 (2560x1920 10-bit HLG10 develop)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboHlg);
-        GLES30.glViewport(0, 0, outW, outH);
-        GLES30.glUseProgram(progPass2);
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rgbLinTex);
-        GLES30.glUniform1i(p2LinTex, 0);
-        GLES30.glUniformMatrix4fv(p2Mvp, 1, false, identityMvp, 0);
-        GLES30.glUniform2f(p2TexelSize, 1.0f / outW, 1.0f / outH);
-        GLES30.glUniform1f(p2ExpGain, exposureGain);
-        GLES30.glUniform1f(p2ChromaNr, chromaNr);
-        GLES30.glUniform1f(p2SatScale, satScale);
-        GLES30.glUniform1f(p2Vibrance, vibrance);
-        drawQuad(texUnitBuf);
-
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
 
-        // Pass 3A: Continuous 10-bit HEVC Main10 HLG10 encoder surface
+        // Pass 2A: Continuous 10-bit HEVC Main10 HLG10 directly to encoder surface (eliminates fboHlg + Pass 3A)
         if (encoderActive && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
             if (EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
                 GLES30.glViewport(0, 0, outW, outH);
-                GLES30.glUseProgram(progPass3);
+                GLES30.glUseProgram(progPass2);
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, hlgOutTex);
-                GLES30.glUniform1i(p3HlgTex, 0);
-                GLES30.glUniformMatrix4fv(p3Mvp, 1, false, identityMvp, 0);
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rgbLinTex);
+                GLES30.glUniform1i(p2LinTex, 0);
+                GLES30.glUniformMatrix4fv(p2Mvp, 1, false, identityMvp, 0);
+                GLES30.glUniform2f(p2TexelSize, 1.0f / outW, 1.0f / outH);
+                GLES30.glUniform1f(p2ExpGain, exposureGain);
+                GLES30.glUniform1f(p2ChromaNr, chromaNr);
+                GLES30.glUniform1f(p2SatScale, satScale);
+                GLES30.glUniform1f(p2Vibrance, vibrance);
                 drawQuad(texFlipBuf);
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, tsNs);
                 EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface);
             }
         }
 
-        // Pass 3B: 10-bit HLG 4:3 Live Preview SurfaceView
+        // Pass 2B: 10-bit HLG 4:3 directly to Live Preview SurfaceView
         if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
             if (EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
                 EGL14.eglQuerySurface(eglDisplay, previewEglSurface, EGL14.EGL_WIDTH, surfSize, 0);
@@ -1033,11 +1019,16 @@ public final class LiveVideoGlPipeline {
                     Matrix.rotateM(prevMvp, 0, -sensorOrientationDeg, 0f, 0f, 1f);
                 }
 
-                GLES30.glUseProgram(progPass3);
+                GLES30.glUseProgram(progPass2);
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, hlgOutTex);
-                GLES30.glUniform1i(p3HlgTex, 0);
-                GLES30.glUniformMatrix4fv(p3Mvp, 1, false, prevMvp, 0);
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rgbLinTex);
+                GLES30.glUniform1i(p2LinTex, 0);
+                GLES30.glUniformMatrix4fv(p2Mvp, 1, false, prevMvp, 0);
+                GLES30.glUniform2f(p2TexelSize, 1.0f / outW, 1.0f / outH);
+                GLES30.glUniform1f(p2ExpGain, exposureGain);
+                GLES30.glUniform1f(p2ChromaNr, 0.0f);
+                GLES30.glUniform1f(p2SatScale, satScale);
+                GLES30.glUniform1f(p2Vibrance, vibrance);
                 drawQuad(texFlipBuf);
                 EGL14.eglSwapBuffers(eglDisplay, previewEglSurface);
             }

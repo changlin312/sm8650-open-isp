@@ -27,8 +27,11 @@ struct AtmosphereWbResult {
 };
 
 struct Stage3PostRcdGpuArgs {
-    const uint16_t* rcd_rgb_h4 = nullptr; // [ch * cw * 4] IEEE-754 FP16 RGBA (A=0)
-    int W = 0, H = 0, cx0 = 0, cy0 = 0, cw = 0, ch = 0;
+    const float* bayer_01 = nullptr;      // optional [H * W] linear Bayer (if set, GPU runs full RCD+FCS+Defringe!)
+    const uint16_t* rcd_rgb_h4 = nullptr; // optional [ch * cw * 4] IEEE-754 FP16 RGBA (A=0) if CPU ran RCD
+    int W = 0, H = 0, cfa_id = 0, cx0 = 0, cy0 = 0, cw = 0, ch = 0;
+    float wb_r = 1.0f, wb_g = 1.0f, wb_b = 1.0f;
+    float fcs_strength = 0.0f, fcs_sigma_uv = 0.08f, defringe_strength = 0.0f;
     int dev_w = 0, dev_h = 0, out_w = 0, out_h = 0, rot = 0;
     bool use_mfsr_1_5x = false;
     int mfsr_cx0 = 0, mfsr_cy0 = 0, mfsr_w = 0, mfsr_h = 0;

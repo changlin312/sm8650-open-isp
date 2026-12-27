@@ -20,7 +20,13 @@ typedef cl_uint cl_platform_info;
 typedef cl_uint cl_device_info;
 typedef cl_uint cl_program_info;
 typedef cl_uint cl_program_build_info;
+typedef cl_uint cl_buffer_create_type;
 typedef intptr_t cl_context_properties;
+
+typedef struct _cl_buffer_region {
+    size_t origin;
+    size_t size;
+} cl_buffer_region;
 
 typedef struct _cl_platform_id* cl_platform_id;
 typedef struct _cl_device_id* cl_device_id;
@@ -48,6 +54,7 @@ static constexpr cl_mem_flags CL_MEM_COPY_HOST_PTR = (1ULL << 5);
 static constexpr cl_program_info CL_PROGRAM_BINARY_SIZES = 0x1165;
 static constexpr cl_program_info CL_PROGRAM_BINARIES = 0x1166;
 static constexpr cl_program_build_info CL_PROGRAM_BUILD_LOG = 0x1183;
+static constexpr cl_buffer_create_type CL_BUFFER_CREATE_TYPE_REGION = 0x1220;
 
 }  // extern "C"
 
@@ -66,6 +73,7 @@ struct OpenCLApi {
     cl_int (*clReleaseCommandQueue)(cl_command_queue) = nullptr;
     cl_int (*clFinish)(cl_command_queue) = nullptr;
     cl_mem (*clCreateBuffer)(cl_context, cl_mem_flags, size_t, void*, cl_int*) = nullptr;
+    cl_mem (*clCreateSubBuffer)(cl_mem, cl_mem_flags, cl_buffer_create_type, const void*, cl_int*) = nullptr;
     cl_int (*clReleaseMemObject)(cl_mem) = nullptr;
     cl_int (*clEnqueueWriteBuffer)(cl_command_queue, cl_mem, cl_bool, size_t, size_t, const void*,
                                    cl_uint, const cl_event*, cl_event*) = nullptr;

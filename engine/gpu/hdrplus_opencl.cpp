@@ -171,6 +171,7 @@ void HdrPlusMerger::release_buffers() {
         rel(d_mfsr_detail_i16_); rel(d_mfsr_gate_u8_);
         rel(d_s3_rcd_h4_); rel(d_s3_rgba_out_); rel(d_s3_gm_out_);
         rel(d_s3_lsc_); rel(d_s3_base_x_);
+        for (int i = 0; i < 4; ++i) { rel(d_s3_tmp_[i]); buf_s3_tmp_bytes_[i] = 0; }
         for (auto& m : ref_pyr_) rel(m);
         for (auto& m : alt_pyr_) rel(m);
     }
@@ -271,6 +272,18 @@ void HdrPlusMerger::shutdown_opencl() {
         if (k_mfsr_detail_) cl_.clReleaseKernel(k_mfsr_detail_);
         if (k_s3_catmull_) cl_.clReleaseKernel(k_s3_catmull_);
         if (k_s3_develop_) cl_.clReleaseKernel(k_s3_develop_);
+        if (k_s3_rcd_wb_lsc_) cl_.clReleaseKernel(k_s3_rcd_wb_lsc_);
+        if (k_s3_rcd_lpf_vh_) cl_.clReleaseKernel(k_s3_rcd_lpf_vh_);
+        if (k_s3_rcd_vh_disc_) cl_.clReleaseKernel(k_s3_rcd_vh_disc_);
+        if (k_s3_rcd_green_) cl_.clReleaseKernel(k_s3_rcd_green_);
+        if (k_s3_rcd_pq_raw_) cl_.clReleaseKernel(k_s3_rcd_pq_raw_);
+        if (k_s3_rcd_rb_diag_) cl_.clReleaseKernel(k_s3_rcd_rb_diag_);
+        if (k_s3_rcd_rb_g_) cl_.clReleaseKernel(k_s3_rcd_rb_g_);
+        if (k_s3_rcd_defringe_h_) cl_.clReleaseKernel(k_s3_rcd_defringe_h_);
+        if (k_s3_rcd_defringe_v_) cl_.clReleaseKernel(k_s3_rcd_defringe_v_);
+        if (k_s3_rcd_fcs_med_) cl_.clReleaseKernel(k_s3_rcd_fcs_med_);
+        if (k_s3_rcd_fcs_bilat_h_) cl_.clReleaseKernel(k_s3_rcd_fcs_bilat_h_);
+        if (k_s3_rcd_fcs_bilat_v_out_) cl_.clReleaseKernel(k_s3_rcd_fcs_bilat_v_out_);
         if (program_) cl_.clReleaseProgram(program_);
         if (queue_) cl_.clReleaseCommandQueue(queue_);
         if (ctx_) cl_.clReleaseContext(ctx_);
@@ -279,6 +292,10 @@ void HdrPlusMerger::shutdown_opencl() {
     k_zero_ = k_pack_ = k_pack_u16_ = k_down_ = k_align_ = k_npow_ = k_wiener_ = k_unpack_ = nullptr;
     k_mfsr_tensor_ = k_mfsr_splat_ = k_mfsr_detail_ = nullptr;
     k_s3_catmull_ = k_s3_develop_ = nullptr;
+    k_s3_rcd_wb_lsc_ = k_s3_rcd_lpf_vh_ = k_s3_rcd_vh_disc_ = k_s3_rcd_green_ = nullptr;
+    k_s3_rcd_pq_raw_ = k_s3_rcd_rb_diag_ = k_s3_rcd_rb_g_ = nullptr;
+    k_s3_rcd_defringe_h_ = k_s3_rcd_defringe_v_ = nullptr;
+    k_s3_rcd_fcs_med_ = k_s3_rcd_fcs_bilat_h_ = k_s3_rcd_fcs_bilat_v_out_ = nullptr;
     program_ = nullptr;
     queue_ = nullptr;
     ctx_ = nullptr;
@@ -456,9 +473,25 @@ bool HdrPlusMerger::init_opencl(std::string* device_name,
     k_mfsr_detail_ = cl_.clCreateKernel(program_, "mfsr_detail_gate_1_5x", &rc);
     k_s3_catmull_ = cl_.clCreateKernel(program_, "s3_catmull_1_5x", &rc);
     k_s3_develop_ = cl_.clCreateKernel(program_, "s3_develop_hncs_hdr", &rc);
+    k_s3_rcd_wb_lsc_ = cl_.clCreateKernel(program_, "s3_rcd_wb_lsc", &rc);
+    k_s3_rcd_lpf_vh_ = cl_.clCreateKernel(program_, "s3_rcd_lpf_vh", &rc);
+    k_s3_rcd_vh_disc_ = cl_.clCreateKernel(program_, "s3_rcd_vh_disc", &rc);
+    k_s3_rcd_green_ = cl_.clCreateKernel(program_, "s3_rcd_green", &rc);
+    k_s3_rcd_pq_raw_ = cl_.clCreateKernel(program_, "s3_rcd_pq_raw", &rc);
+    k_s3_rcd_rb_diag_ = cl_.clCreateKernel(program_, "s3_rcd_rb_diag", &rc);
+    k_s3_rcd_rb_g_ = cl_.clCreateKernel(program_, "s3_rcd_rb_g", &rc);
+    k_s3_rcd_defringe_h_ = cl_.clCreateKernel(program_, "s3_rcd_defringe_h", &rc);
+    k_s3_rcd_defringe_v_ = cl_.clCreateKernel(program_, "s3_rcd_defringe_v", &rc);
+    k_s3_rcd_fcs_med_ = cl_.clCreateKernel(program_, "s3_rcd_fcs_med", &rc);
+    k_s3_rcd_fcs_bilat_h_ = cl_.clCreateKernel(program_, "s3_rcd_fcs_bilat_h", &rc);
+    k_s3_rcd_fcs_bilat_v_out_ = cl_.clCreateKernel(program_, "s3_rcd_fcs_bilat_v_out", &rc);
     if (!k_zero_ || !k_pack_ || !k_pack_u16_ || !k_down_ || !k_align_ || !k_npow_ ||
         !k_wiener_ || !k_unpack_ || !k_mfsr_tensor_ || !k_mfsr_splat_ || !k_mfsr_detail_ ||
-        !k_s3_catmull_ || !k_s3_develop_) {
+        !k_s3_catmull_ || !k_s3_develop_ ||
+        !k_s3_rcd_wb_lsc_ || !k_s3_rcd_lpf_vh_ || !k_s3_rcd_vh_disc_ || !k_s3_rcd_green_ ||
+        !k_s3_rcd_pq_raw_ || !k_s3_rcd_rb_diag_ || !k_s3_rcd_rb_g_ ||
+        !k_s3_rcd_defringe_h_ || !k_s3_rcd_defringe_v_ ||
+        !k_s3_rcd_fcs_med_ || !k_s3_rcd_fcs_bilat_h_ || !k_s3_rcd_fcs_bilat_v_out_) {
         if (err) *err = "clCreateKernel failed for one or more HDR+/Stage-3 kernels";
         shutdown_opencl();
         return false;
@@ -1162,8 +1195,58 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
     return true;
 }
 
+bool HdrPlusMerger::preallocate_default_opencl(int n_frames, int img_h, int img_w, bool enable_mfsr, std::string* err) {
+    if (!cl_ready_) return false;
+    if (n_frames < 2 || img_h <= 0 || img_w <= 0 || (img_h & 1) || (img_w & 1)) return false;
+
+    const int w2 = img_w / 2;
+    const int h2 = img_h / 2;
+    const int T = 32;
+    const int S = 16;
+    const int rem_h = (S - (h2 - T) % S) % S;
+    const int rem_w = (S - (w2 - T) % S) % S;
+    const int hp = h2 + rem_h;
+    const int wp = w2 + rem_w;
+    const int ny = (hp - T) / S + 1;
+    const int nx = (wp - T) / S + 1;
+
+    float win_energy = 0.0f;
+    std::vector<float> win2d = build_raised_cosine_win2d(T, win_energy);
+    const size_t bayer_f32_bytes = static_cast<size_t>(img_h) * static_cast<size_t>(img_w) * sizeof(float);
+
+    if (!ensure_buffers(n_frames, img_h, img_w, hp, wp, ny, nx, 4, bayer_f32_bytes, win2d, err)) {
+        return false;
+    }
+
+    if (enable_mfsr) {
+        const int out_w = ((img_w * 3) / 2) & ~1;
+        const int out_h = ((img_h * 3) / 2) & ~1;
+        if (!d_mfsr_y_ || buf_mfsr_h_ != out_h || buf_mfsr_w_ != out_w) {
+            if (d_mfsr_y_) { cl_.clReleaseMemObject(d_mfsr_y_); d_mfsr_y_ = nullptr; }
+            if (d_mfsr_gw_) { cl_.clReleaseMemObject(d_mfsr_gw_); d_mfsr_gw_ = nullptr; }
+            if (d_mfsr_detail_i16_) { cl_.clReleaseMemObject(d_mfsr_detail_i16_); d_mfsr_detail_i16_ = nullptr; }
+            if (d_mfsr_gate_u8_) { cl_.clReleaseMemObject(d_mfsr_gate_u8_); d_mfsr_gate_u8_ = nullptr; }
+            const size_t n_out = static_cast<size_t>(out_h) * static_cast<size_t>(out_w);
+            cl_int rc1 = CL_SUCCESS, rc2 = CL_SUCCESS, rc3 = CL_SUCCESS, rc4 = CL_SUCCESS;
+            d_mfsr_y_ = cl_.clCreateBuffer(ctx_, CL_MEM_READ_WRITE, n_out * sizeof(float), nullptr, &rc1);
+            d_mfsr_gw_ = cl_.clCreateBuffer(ctx_, CL_MEM_READ_WRITE, n_out * 2 * sizeof(float), nullptr, &rc2);
+            d_mfsr_detail_i16_ = cl_.clCreateBuffer(ctx_, CL_MEM_READ_WRITE, n_out * sizeof(int16_t), nullptr, &rc3);
+            d_mfsr_gate_u8_ = cl_.clCreateBuffer(ctx_, CL_MEM_READ_WRITE, n_out * sizeof(uint8_t), nullptr, &rc4);
+            if (rc1 != CL_SUCCESS || rc2 != CL_SUCCESS || rc3 != CL_SUCCESS || rc4 != CL_SUCCESS ||
+                !d_mfsr_y_ || !d_mfsr_gw_ || !d_mfsr_detail_i16_ || !d_mfsr_gate_u8_) {
+                if (err) *err = "preallocate MFSR buffers failed";
+                return false;
+            }
+            buf_mfsr_h_ = out_h;
+            buf_mfsr_w_ = out_w;
+        }
+    }
+    return true;
+}
+
 bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, std::string* err) {
-    if (!cl_ready_ || !k_s3_catmull_ || !k_s3_develop_ || !a.rcd_rgb_h4 || !a.out_rgba8 || !a.ccm9) {
+    if (!cl_ready_ || !k_s3_catmull_ || !k_s3_develop_ ||
+        (!a.bayer_01 && !a.rcd_rgb_h4) || !a.out_rgba8 || !a.ccm9) {
         if (err) *err = "run_stage3_post_rcd_opencl: OpenCL not ready or null args";
         return false;
     }
@@ -1205,7 +1288,7 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
     if (alt_stack_bytes >= rcd_bytes) {
         d_rcd = d_alt_stack_;
     } else {
-        if (!ensure_buf(d_s3_rcd_h4_, buf_s3_rcd_bytes_, rcd_bytes, CL_MEM_READ_ONLY, "s3_rcd")) return false;
+        if (!ensure_buf(d_s3_rcd_h4_, buf_s3_rcd_bytes_, rcd_bytes, CL_MEM_READ_WRITE, "s3_rcd")) return false;
         d_rcd = d_s3_rcd_h4_;
     }
 
@@ -1214,13 +1297,309 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
     if (!ensure_buf(d_s3_lsc_, buf_s3_lsc_bytes_, lsc_bytes, CL_MEM_READ_ONLY, "s3_lsc")) return false;
     if (!ensure_buf(d_s3_base_x_, buf_s3_bx_bytes_, bx_bytes, CL_MEM_READ_ONLY, "s3_bx")) return false;
 
-    cl_int rc = cl_.clEnqueueWriteBuffer(queue_, d_rcd, CL_FALSE, 0, rcd_bytes, a.rcd_rgb_h4, 0, nullptr, nullptr);
-    if (rc != CL_SUCCESS) { if (err) *err = "s3 upload rcd failed"; return false; }
+    cl_int rc = CL_SUCCESS;
     if (a.lsc_map && a.lsc_w >= 2 && a.lsc_h >= 2) {
         cl_.clEnqueueWriteBuffer(queue_, d_s3_lsc_, CL_FALSE, 0, lsc_bytes, a.lsc_map, 0, nullptr, nullptr);
     }
     if (a.base_x_grid && a.grid_w >= 4 && a.grid_h >= 4) {
         cl_.clEnqueueWriteBuffer(queue_, d_s3_base_x_, CL_FALSE, 0, bx_bytes, a.base_x_grid, 0, nullptr, nullptr);
+    }
+
+    if (a.bayer_01 != nullptr) {
+        // Full-GPU 12MP RCD Demosaic + Defringe + FCS directly from linear Bayer (zero CPU RCD, zero 96MB FP16 upload!)
+        const size_t full_bytes = static_cast<size_t>(a.W) * static_cast<size_t>(a.H) * sizeof(float);
+        const size_t crop_bytes = static_cast<size_t>(a.cw) * static_cast<size_t>(a.ch) * sizeof(float);
+        const size_t aligned_rcd = (rcd_bytes + 4095u) & ~size_t(4095u);
+        const size_t aligned_crop = (crop_bytes + 4095u) & ~size_t(4095u);
+
+        const size_t frame4_bytes = (d_ref_4ch_ && buf_hp_ > 0 && buf_wp_ > 0)
+            ? (4 * static_cast<size_t>(buf_hp_) * static_cast<size_t>(buf_wp_) * sizeof(float)) : 0;
+        const size_t mfsr_y_bytes = (d_mfsr_y_ && buf_mfsr_h_ > 0 && buf_mfsr_w_ > 0)
+            ? (static_cast<size_t>(buf_mfsr_h_) * static_cast<size_t>(buf_mfsr_w_) * sizeof(float)) : 0;
+        const size_t mfsr_gw_bytes = mfsr_y_bytes * 2;
+
+        // Assign 7 plane handles (P0..P6) reusing dead Stage-1 buffers first, with automatic fallback allocation
+        cl_mem sub_p5 = nullptr, sub_p6 = nullptr;
+        auto cleanup_subs = [&]() {
+            if (sub_p5) { cl_.clReleaseMemObject(sub_p5); sub_p5 = nullptr; }
+            if (sub_p6) { cl_.clReleaseMemObject(sub_p6); sub_p6 = nullptr; }
+        };
+
+        cl_mem p_bayer = (d_bayer_in_ && buf_bayer_in_bytes_ >= full_bytes) ? d_bayer_in_ : nullptr;
+        if (!p_bayer) {
+            if (!ensure_buf(d_s3_tmp_[0], buf_s3_tmp_bytes_[0], full_bytes, CL_MEM_READ_WRITE, "s3_bayer")) return false;
+            p_bayer = d_s3_tmp_[0];
+        }
+        cl_mem p0 = (d_ref_4ch_ && frame4_bytes >= full_bytes) ? d_ref_4ch_ : nullptr;
+        if (!p0) {
+            if (!ensure_buf(d_s3_tmp_[1], buf_s3_tmp_bytes_[1], full_bytes, CL_MEM_READ_WRITE, "s3_p0")) return false;
+            p0 = d_s3_tmp_[1];
+        }
+        cl_mem p1 = (d_acc_ && frame4_bytes >= crop_bytes) ? d_acc_ : nullptr;
+        if (!p1) {
+            if (!ensure_buf(d_s3_tmp_[2], buf_s3_tmp_bytes_[2], crop_bytes, CL_MEM_READ_WRITE, "s3_p1")) return false;
+            p1 = d_s3_tmp_[2];
+        }
+        cl_mem p2 = p_bayer; // dead immediately after Pass 0 (wb_lsc)
+        cl_mem p3 = (d_mfsr_y_ && mfsr_y_bytes >= crop_bytes) ? d_mfsr_y_ : nullptr;
+        if (!p3) {
+            if (!ensure_buf(d_s3_tmp_[3], buf_s3_tmp_bytes_[3], crop_bytes, CL_MEM_READ_WRITE, "s3_p3")) return false;
+            p3 = d_s3_tmp_[3];
+        }
+        cl_mem p4 = (d_mfsr_gw_ && mfsr_gw_bytes >= crop_bytes) ? d_mfsr_gw_ : nullptr;
+        if (!p4 && cl_.clCreateSubBuffer && d_rcd == d_alt_stack_ &&
+            alt_stack_bytes >= aligned_rcd + 3 * aligned_crop) {
+            cl_buffer_region reg = {aligned_rcd + 2 * aligned_crop, crop_bytes};
+            cl_int src_rc = CL_SUCCESS;
+            p4 = cl_.clCreateSubBuffer(d_alt_stack_, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &reg, &src_rc);
+            if (src_rc != CL_SUCCESS) p4 = nullptr;
+        }
+        cl_mem p4_owned = (p4 && p4 != d_mfsr_gw_) ? p4 : nullptr;
+        if (!p4) {
+            if (!ensure_buf(d_s3_tmp_[0], buf_s3_tmp_bytes_[0], crop_bytes, CL_MEM_READ_WRITE, "s3_p4")) {
+                return false;
+            }
+            // Note: only reaches here if p_bayer == d_bayer_in_ (so d_s3_tmp_[0] is unused)
+            if (d_s3_tmp_[0] == p_bayer) {
+                if (err) *err = "s3_rcd insufficient scratch buffers";
+                return false;
+            }
+            p4 = d_s3_tmp_[0];
+        }
+
+        // P5 & P6: zero-copy sub-buffers of dead d_alt_stack_ past d_rcd [aligned_rcd .. aligned_rcd + 2*aligned_crop)
+        cl_mem p5 = nullptr, p6 = nullptr;
+        if (cl_.clCreateSubBuffer && d_rcd == d_alt_stack_ &&
+            alt_stack_bytes >= aligned_rcd + 2 * aligned_crop) {
+            cl_buffer_region r5 = {aligned_rcd, crop_bytes};
+            cl_buffer_region r6 = {aligned_rcd + aligned_crop, crop_bytes};
+            cl_int rc5 = CL_SUCCESS, rc6 = CL_SUCCESS;
+            sub_p5 = cl_.clCreateSubBuffer(d_alt_stack_, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &r5, &rc5);
+            sub_p6 = cl_.clCreateSubBuffer(d_alt_stack_, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &r6, &rc6);
+            if (rc5 == CL_SUCCESS && rc6 == CL_SUCCESS && sub_p5 && sub_p6) {
+                p5 = sub_p5;
+                p6 = sub_p6;
+            } else {
+                cleanup_subs();
+            }
+        }
+        if (!p5 || !p6) {
+            if (!ensure_buf(d_s3_tmp_[1], buf_s3_tmp_bytes_[1], crop_bytes, CL_MEM_READ_WRITE, "s3_p5") ||
+                !ensure_buf(d_s3_tmp_[2], buf_s3_tmp_bytes_[2], crop_bytes, CL_MEM_READ_WRITE, "s3_p6")) {
+                if (p4_owned) cl_.clReleaseMemObject(p4_owned);
+                cleanup_subs();
+                return false;
+            }
+            p5 = d_s3_tmp_[1];
+            p6 = d_s3_tmp_[2];
+        }
+
+        auto fail_rcd = [&](const char* msg) -> bool {
+            if (p4_owned) cl_.clReleaseMemObject(p4_owned);
+            cleanup_subs();
+            if (err) *err = msg;
+            return false;
+        };
+
+        rc = cl_.clEnqueueWriteBuffer(queue_, p_bayer, CL_FALSE, 0, full_bytes, a.bayer_01, 0, nullptr, nullptr);
+        if (rc != CL_SUCCESS) return fail_rcd("s3 upload bayer_01 failed");
+
+        const size_t gs_full[2] = {static_cast<size_t>(a.W), static_cast<size_t>(a.H)};
+        const size_t gs_crop[2] = {static_cast<size_t>(a.cw), static_cast<size_t>(a.ch)};
+        const int zero_i = 0;
+
+        // Pass 0: WB pre-scale (bayer_01 already has unclamped LSC applied for exact Pass-1 parity)
+        {
+            cl_uint k = 0;
+            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(cl_mem), &p_bayer);
+            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(cl_mem), &d_s3_lsc_);
+            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(int), &a.W);
+            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(int), &a.H);
+            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(int), &a.cfa_id);
+            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(int), &zero_i);
+            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(int), &zero_i);
+            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(float), &a.wb_r);
+            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(float), &a.wb_g);
+            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(float), &a.wb_b);
+            cl_.clSetKernelArg(k_s3_rcd_wb_lsc_, k++, sizeof(cl_mem), &p0);
+            rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_rcd_wb_lsc_, 2, nullptr, gs_full, nullptr, 0, nullptr, nullptr);
+            if (rc != CL_SUCCESS) return fail_rcd("s3_rcd_wb_lsc failed");
+        }
+        // Pass 1: Fused LPF + V/H stat -> p1 (lpf), p2 (vh_raw)
+        {
+            cl_uint k = 0;
+            cl_.clSetKernelArg(k_s3_rcd_lpf_vh_, k++, sizeof(cl_mem), &p0);
+            cl_.clSetKernelArg(k_s3_rcd_lpf_vh_, k++, sizeof(int), &a.W);
+            cl_.clSetKernelArg(k_s3_rcd_lpf_vh_, k++, sizeof(int), &a.H);
+            cl_.clSetKernelArg(k_s3_rcd_lpf_vh_, k++, sizeof(int), &a.cx0);
+            cl_.clSetKernelArg(k_s3_rcd_lpf_vh_, k++, sizeof(int), &a.cy0);
+            cl_.clSetKernelArg(k_s3_rcd_lpf_vh_, k++, sizeof(int), &a.cw);
+            cl_.clSetKernelArg(k_s3_rcd_lpf_vh_, k++, sizeof(int), &a.ch);
+            cl_.clSetKernelArg(k_s3_rcd_lpf_vh_, k++, sizeof(int), &a.cfa_id);
+            cl_.clSetKernelArg(k_s3_rcd_lpf_vh_, k++, sizeof(cl_mem), &p1);
+            cl_.clSetKernelArg(k_s3_rcd_lpf_vh_, k++, sizeof(cl_mem), &p2);
+            rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_rcd_lpf_vh_, 2, nullptr, gs_crop, nullptr, 0, nullptr, nullptr);
+            if (rc != CL_SUCCESS) return fail_rcd("s3_rcd_lpf_vh failed");
+        }
+        // Pass 2: 3x3 Gaussian smooth vh_raw (p2) -> vh_disc (p3)
+        {
+            cl_uint k = 0;
+            cl_.clSetKernelArg(k_s3_rcd_vh_disc_, k++, sizeof(cl_mem), &p2);
+            cl_.clSetKernelArg(k_s3_rcd_vh_disc_, k++, sizeof(int), &a.cw);
+            cl_.clSetKernelArg(k_s3_rcd_vh_disc_, k++, sizeof(int), &a.ch);
+            cl_.clSetKernelArg(k_s3_rcd_vh_disc_, k++, sizeof(cl_mem), &p3);
+            rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_rcd_vh_disc_, 2, nullptr, gs_crop, nullptr, 0, nullptr, nullptr);
+            if (rc != CL_SUCCESS) return fail_rcd("s3_rcd_vh_disc failed");
+        }
+        // Pass 3: Directional Green -> g_buf (p4)
+        {
+            cl_uint k = 0;
+            cl_.clSetKernelArg(k_s3_rcd_green_, k++, sizeof(cl_mem), &p0);
+            cl_.clSetKernelArg(k_s3_rcd_green_, k++, sizeof(cl_mem), &p1);
+            cl_.clSetKernelArg(k_s3_rcd_green_, k++, sizeof(cl_mem), &p3);
+            cl_.clSetKernelArg(k_s3_rcd_green_, k++, sizeof(int), &a.W);
+            cl_.clSetKernelArg(k_s3_rcd_green_, k++, sizeof(int), &a.H);
+            cl_.clSetKernelArg(k_s3_rcd_green_, k++, sizeof(int), &a.cx0);
+            cl_.clSetKernelArg(k_s3_rcd_green_, k++, sizeof(int), &a.cy0);
+            cl_.clSetKernelArg(k_s3_rcd_green_, k++, sizeof(int), &a.cw);
+            cl_.clSetKernelArg(k_s3_rcd_green_, k++, sizeof(int), &a.ch);
+            cl_.clSetKernelArg(k_s3_rcd_green_, k++, sizeof(int), &a.cfa_id);
+            cl_.clSetKernelArg(k_s3_rcd_green_, k++, sizeof(cl_mem), &p4);
+            rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_rcd_green_, 2, nullptr, gs_crop, nullptr, 0, nullptr, nullptr);
+            if (rc != CL_SUCCESS) return fail_rcd("s3_rcd_green failed");
+        }
+        // Pass 4a: Diagonal P/Q stat -> pq_raw (p2, reusing dead vh_raw)
+        {
+            cl_uint k = 0;
+            cl_.clSetKernelArg(k_s3_rcd_pq_raw_, k++, sizeof(cl_mem), &p0);
+            cl_.clSetKernelArg(k_s3_rcd_pq_raw_, k++, sizeof(cl_mem), &p4);
+            cl_.clSetKernelArg(k_s3_rcd_pq_raw_, k++, sizeof(int), &a.W);
+            cl_.clSetKernelArg(k_s3_rcd_pq_raw_, k++, sizeof(int), &a.H);
+            cl_.clSetKernelArg(k_s3_rcd_pq_raw_, k++, sizeof(int), &a.cx0);
+            cl_.clSetKernelArg(k_s3_rcd_pq_raw_, k++, sizeof(int), &a.cy0);
+            cl_.clSetKernelArg(k_s3_rcd_pq_raw_, k++, sizeof(int), &a.cw);
+            cl_.clSetKernelArg(k_s3_rcd_pq_raw_, k++, sizeof(int), &a.ch);
+            cl_.clSetKernelArg(k_s3_rcd_pq_raw_, k++, sizeof(cl_mem), &p2);
+            rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_rcd_pq_raw_, 2, nullptr, gs_crop, nullptr, 0, nullptr, nullptr);
+            if (rc != CL_SUCCESS) return fail_rcd("s3_rcd_pq_raw failed");
+        }
+        // Pass 4b+4c: Inline 3x3 pq_disc + diagonal R/B at R/B sites -> r_buf (p1), b_buf (p5)
+        {
+            cl_uint k = 0;
+            cl_.clSetKernelArg(k_s3_rcd_rb_diag_, k++, sizeof(cl_mem), &p0);
+            cl_.clSetKernelArg(k_s3_rcd_rb_diag_, k++, sizeof(cl_mem), &p4);
+            cl_.clSetKernelArg(k_s3_rcd_rb_diag_, k++, sizeof(cl_mem), &p2);
+            cl_.clSetKernelArg(k_s3_rcd_rb_diag_, k++, sizeof(int), &a.W);
+            cl_.clSetKernelArg(k_s3_rcd_rb_diag_, k++, sizeof(int), &a.H);
+            cl_.clSetKernelArg(k_s3_rcd_rb_diag_, k++, sizeof(int), &a.cx0);
+            cl_.clSetKernelArg(k_s3_rcd_rb_diag_, k++, sizeof(int), &a.cy0);
+            cl_.clSetKernelArg(k_s3_rcd_rb_diag_, k++, sizeof(int), &a.cw);
+            cl_.clSetKernelArg(k_s3_rcd_rb_diag_, k++, sizeof(int), &a.ch);
+            cl_.clSetKernelArg(k_s3_rcd_rb_diag_, k++, sizeof(int), &a.cfa_id);
+            cl_.clSetKernelArg(k_s3_rcd_rb_diag_, k++, sizeof(cl_mem), &p1);
+            cl_.clSetKernelArg(k_s3_rcd_rb_diag_, k++, sizeof(cl_mem), &p5);
+            rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_rcd_rb_diag_, 2, nullptr, gs_crop, nullptr, 0, nullptr, nullptr);
+            if (rc != CL_SUCCESS) return fail_rcd("s3_rcd_rb_diag failed");
+        }
+
+        const bool do_fcs = (a.fcs_strength > 1e-4f);
+        const bool do_defringe = (a.defringe_strength > 1e-4f);
+        const int do_chroma_i = (do_fcs || do_defringe) ? 1 : 0;
+
+        // Pass 5: Resolve R/B at G sites -> either direct half4 (d_rcd) or sqrt-WB (p0=Y, p2=u, p6=v)
+        {
+            cl_uint k = 0;
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(cl_mem), &p1);
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(cl_mem), &p4);
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(cl_mem), &p5);
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(cl_mem), &p3);
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(int), &a.cx0);
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(int), &a.cy0);
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(int), &a.cw);
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(int), &a.ch);
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(int), &a.cfa_id);
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(int), &do_chroma_i);
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(cl_mem), &p0);
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(cl_mem), &p2);
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(cl_mem), &p6);
+            cl_.clSetKernelArg(k_s3_rcd_rb_g_, k++, sizeof(cl_mem), &d_rcd);
+            rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_rcd_rb_g_, 2, nullptr, gs_crop, nullptr, 0, nullptr, nullptr);
+            if (rc != CL_SUCCESS) return fail_rcd("s3_rcd_rb_g failed");
+        }
+
+        if (do_chroma_i) {
+            if (do_defringe) {
+                cl_uint k = 0;
+                cl_.clSetKernelArg(k_s3_rcd_defringe_h_, k++, sizeof(cl_mem), &p0);
+                cl_.clSetKernelArg(k_s3_rcd_defringe_h_, k++, sizeof(int), &a.cw);
+                cl_.clSetKernelArg(k_s3_rcd_defringe_h_, k++, sizeof(int), &a.ch);
+                cl_.clSetKernelArg(k_s3_rcd_defringe_h_, k++, sizeof(cl_mem), &p1);
+                cl_.clSetKernelArg(k_s3_rcd_defringe_h_, k++, sizeof(cl_mem), &p3);
+                rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_rcd_defringe_h_, 2, nullptr, gs_crop, nullptr, 0, nullptr, nullptr);
+                if (rc != CL_SUCCESS) return fail_rcd("s3_rcd_defringe_h failed");
+
+                k = 0;
+                cl_.clSetKernelArg(k_s3_rcd_defringe_v_, k++, sizeof(cl_mem), &p1);
+                cl_.clSetKernelArg(k_s3_rcd_defringe_v_, k++, sizeof(cl_mem), &p3);
+                cl_.clSetKernelArg(k_s3_rcd_defringe_v_, k++, sizeof(int), &a.cw);
+                cl_.clSetKernelArg(k_s3_rcd_defringe_v_, k++, sizeof(int), &a.ch);
+                cl_.clSetKernelArg(k_s3_rcd_defringe_v_, k++, sizeof(float), &a.defringe_strength);
+                cl_.clSetKernelArg(k_s3_rcd_defringe_v_, k++, sizeof(cl_mem), &p2);
+                cl_.clSetKernelArg(k_s3_rcd_defringe_v_, k++, sizeof(cl_mem), &p6);
+                rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_rcd_defringe_v_, 2, nullptr, gs_crop, nullptr, 0, nullptr, nullptr);
+                if (rc != CL_SUCCESS) return fail_rcd("s3_rcd_defringe_v failed");
+            }
+
+            const float sigma_uv = std::max(0.01f, a.fcs_sigma_uv);
+            const float half_inv_2s2 = 0.25f / (sigma_uv * sigma_uv);
+            const int do_fcs_i = do_fcs ? 1 : 0;
+
+            if (do_fcs) {
+                cl_uint k = 0;
+                cl_.clSetKernelArg(k_s3_rcd_fcs_med_, k++, sizeof(cl_mem), &p2);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_med_, k++, sizeof(cl_mem), &p6);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_med_, k++, sizeof(int), &a.cw);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_med_, k++, sizeof(int), &a.ch);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_med_, k++, sizeof(cl_mem), &p1);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_med_, k++, sizeof(cl_mem), &p3);
+                rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_rcd_fcs_med_, 2, nullptr, gs_crop, nullptr, 0, nullptr, nullptr);
+                if (rc != CL_SUCCESS) return fail_rcd("s3_rcd_fcs_med failed");
+
+                k = 0;
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_h_, k++, sizeof(cl_mem), &p1);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_h_, k++, sizeof(cl_mem), &p3);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_h_, k++, sizeof(int), &a.cw);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_h_, k++, sizeof(int), &a.ch);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_h_, k++, sizeof(float), &half_inv_2s2);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_h_, k++, sizeof(cl_mem), &p4);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_h_, k++, sizeof(cl_mem), &p5);
+                rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_rcd_fcs_bilat_h_, 2, nullptr, gs_crop, nullptr, 0, nullptr, nullptr);
+                if (rc != CL_SUCCESS) return fail_rcd("s3_rcd_fcs_bilat_h failed");
+            }
+
+            {
+                cl_uint k = 0;
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_v_out_, k++, sizeof(cl_mem), &p0);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_v_out_, k++, sizeof(cl_mem), &p2);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_v_out_, k++, sizeof(cl_mem), &p6);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_v_out_, k++, sizeof(cl_mem), &p4);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_v_out_, k++, sizeof(cl_mem), &p5);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_v_out_, k++, sizeof(int), &a.cw);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_v_out_, k++, sizeof(int), &a.ch);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_v_out_, k++, sizeof(int), &do_fcs_i);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_v_out_, k++, sizeof(float), &a.fcs_strength);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_v_out_, k++, sizeof(float), &half_inv_2s2);
+                cl_.clSetKernelArg(k_s3_rcd_fcs_bilat_v_out_, k++, sizeof(cl_mem), &d_rcd);
+                rc = cl_.clEnqueueNDRangeKernel(queue_, k_s3_rcd_fcs_bilat_v_out_, 2, nullptr, gs_crop, nullptr, 0, nullptr, nullptr);
+                if (rc != CL_SUCCESS) return fail_rcd("s3_rcd_fcs_bilat_v_out failed");
+            }
+        }
+
+        if (p4_owned) cl_.clReleaseMemObject(p4_owned);
+        cleanup_subs();
+    } else {
+        rc = cl_.clEnqueueWriteBuffer(queue_, d_rcd, CL_FALSE, 0, rcd_bytes, a.rcd_rgb_h4, 0, nullptr, nullptr);
+        if (rc != CL_SUCCESS) { if (err) *err = "s3 upload rcd failed"; return false; }
     }
 
     cl_mem dev_in_rgb = d_rcd;

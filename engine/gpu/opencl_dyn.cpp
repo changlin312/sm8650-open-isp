@@ -36,6 +36,7 @@ bool OpenCLApi::load(std::string* err) {
     clReleaseCommandQueue = reinterpret_cast<decltype(clReleaseCommandQueue)>(sym("clReleaseCommandQueue"));
     clFinish = reinterpret_cast<decltype(clFinish)>(sym("clFinish"));
     clCreateBuffer = reinterpret_cast<decltype(clCreateBuffer)>(sym("clCreateBuffer"));
+    clCreateSubBuffer = reinterpret_cast<decltype(clCreateSubBuffer)>(sym("clCreateSubBuffer"));
     clReleaseMemObject = reinterpret_cast<decltype(clReleaseMemObject)>(sym("clReleaseMemObject"));
     clEnqueueWriteBuffer = reinterpret_cast<decltype(clEnqueueWriteBuffer)>(sym("clEnqueueWriteBuffer"));
     clEnqueueReadBuffer = reinterpret_cast<decltype(clEnqueueReadBuffer)>(sym("clEnqueueReadBuffer"));

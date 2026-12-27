@@ -100,6 +100,7 @@ struct RawPipeHandle {
     std::vector<float> scratch_final_bayer;
     std::vector<float> scratch_acc;
     std::vector<float> scratch_wsum;
+    std::thread prealloc_thread;
 };
 
 extern "C" {
@@ -226,6 +227,24 @@ RawPipeHandle* raw_pipe_create(const RawPipeInitConfig* cfg, char* err_buf, int 
         write_str_buf(err_buf, err_len, "raw_pipe_create: model_bin_path is empty");
         delete h;
         return nullptr;
+    }
+
+    // Async background pre-allocation of default 8-frame 4000x3000 + 27MP MFSR OpenCL buffers
+    // so the very first shot after cold launch pays ~0ms cl_alloc instead of ~145ms.
+    if (h->opencl_ok) {
+        h->prealloc_thread = std::thread([h]() {
+#ifdef __ANDROID__
+            setpriority(PRIO_PROCESS, 0, 10);
+#endif
+            std::lock_guard<std::mutex> lk(h->exec_mutex);
+            auto t0 = Clock::now();
+            std::string perr;
+            if (h->merger.preallocate_default_opencl(8, 3000, 4000, true, &perr)) {
+                OPENISP_LOGI("OpenCL async prealloc(8f 4000x3000+MFSR) ok in %.1f ms", ms_since(t0));
+            } else {
+                OPENISP_LOGW("OpenCL async prealloc skipped: %s", perr.c_str());
+            }
+        });
     }
 
     return h;
@@ -459,8 +478,23 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
             std::vector<float>& wsum = handle->scratch_wsum;
             acc.resize(pad_px);
             wsum.resize(pad_px);
-            std::memset(acc.data(), 0, pad_px * sizeof(float));
-            std::memset(wsum.data(), 0, pad_px * sizeof(float));
+            {
+                // Parallel 4-thread zero-init of ~118 MB acc+wsum buffers
+                constexpr int kZThreads = 4;
+                std::thread zt[kZThreads];
+                for (int t = 0; t < kZThreads; ++t) {
+                    const size_t s0 = (pad_px * static_cast<size_t>(t)) / kZThreads;
+                    const size_t s1 = (pad_px * static_cast<size_t>(t + 1)) / kZThreads;
+                    zt[t] = std::thread([&, s0, s1]() {
+#ifdef __ANDROID__
+                        setpriority(PRIO_PROCESS, 0, 2);
+#endif
+                        std::memset(acc.data() + s0, 0, (s1 - s0) * sizeof(float));
+                        std::memset(wsum.data() + s0, 0, (s1 - s0) * sizeof(float));
+                    });
+                }
+                for (int t = 0; t < kZThreads; ++t) zt[t].join();
+            }
 
             {
                 HtpPowerBurstGuard pwr_guard(handle->npu);
@@ -855,6 +889,10 @@ void raw_pipe_free_buffer(void* ptr) {
 }
 
 void raw_pipe_destroy(RawPipeHandle* handle) {
+    if (!handle) return;
+    if (handle->prealloc_thread.joinable()) {
+        handle->prealloc_thread.join();
+    }
     delete handle;
 }
 

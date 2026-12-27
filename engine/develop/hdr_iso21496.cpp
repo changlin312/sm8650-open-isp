@@ -1338,61 +1338,19 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         out_gm.headroom_stops = std::log2(ratio_max);
     }
 
-    // Fast GPU Post-RCD path (Adreno 750 OpenCL):
-    // 5-thread CPU runs exact 12MP RCD+FCS+Defringe -> packs FP16 RGBA (96MB) ->
-    // OpenCL executes 1.5x Catmull-Rom + 5x5 MFSR Detail + HNCS Display P3 + GainMap + Rotate.
-#if STAGE3_USE_NEON && defined(__aarch64__)
+    // Fast Full-GPU Stage-3 path (Adreno 750 OpenCL):
+    // Uploads 48MB LSC-applied linear Bayer -> OpenCL executes 12MP RCD + Defringe + FCS +
+    // 1.5x Catmull-Rom + 5x5 MFSR Detail + HNCS Display P3 + GainMap + Rotate with zero CPU RCD!
     if (p.gpu_post_rcd_fn != nullptr) {
-        std::vector<uint16_t> rcd_h4(static_cast<size_t>(ch) * cw * 4);
-        const int rcd_threads = std::min<int>(5, std::max<int>(1, ch / 128));
-        auto rcd_worker = [&](int t) {
-            set_bg_thread_priority();
-            const int y0_b = (ch * t) / rcd_threads;
-            const int y1_b = (ch * (t + 1)) / rcd_threads;
-            constexpr int kRcdChunk = 64;
-            std::vector<float> tmp_rgb(static_cast<size_t>(kRcdChunk) * cw * 3);
-            const float32x4_t v_zero = vdupq_n_f32(0.0f);
-            for (int y = y0_b; y < y1_b; y += kRcdChunk) {
-                const int ye = std::min(y1_b, y + kRcdChunk);
-                const int kh = ye - y;
-                rcd_demosaic_wb_band(src, W, H, cfa_id, wb_r, wb_g, wb_b,
-                                     cy0 + y, cy0 + ye, cx0, cx0 + cw,
-                                     tmp_rgb.data(),
-                                     p.fcs_strength, p.fcs_sigma_uv, p.defringe_strength);
-                for (int r = 0; r < kh; ++r) {
-                    const float* srow = tmp_rgb.data() + static_cast<size_t>(r) * cw * 3;
-                    uint16_t* drow = rcd_h4.data() + static_cast<size_t>(y + r) * cw * 4;
-                    int x = 0;
-                    for (; x + 4 <= cw; x += 4) {
-                        float32x4x3_t rgb = vld3q_f32(srow + static_cast<size_t>(x) * 3);
-                        uint16x4x4_t u4;
-                        u4.val[0] = vreinterpret_u16_f16(vcvt_f16_f32(rgb.val[0]));
-                        u4.val[1] = vreinterpret_u16_f16(vcvt_f16_f32(rgb.val[1]));
-                        u4.val[2] = vreinterpret_u16_f16(vcvt_f16_f32(rgb.val[2]));
-                        u4.val[3] = vreinterpret_u16_f16(vcvt_f16_f32(v_zero));
-                        vst4_u16(drow + static_cast<size_t>(x) * 4, u4);
-                    }
-                    for (; x < cw; ++x) {
-                        float tmp4[4] = {srow[x * 3], srow[x * 3 + 1], srow[x * 3 + 2], 0.0f};
-                        uint16x4_t hv = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(tmp4)));
-                        vst1_u16(drow + static_cast<size_t>(x) * 4, hv);
-                    }
-                }
-            }
-        };
-        if (rcd_threads <= 1) {
-            rcd_worker(0);
-        } else {
-            std::vector<std::thread> ths;
-            ths.reserve(rcd_threads);
-            for (int t = 0; t < rcd_threads; ++t) ths.emplace_back(rcd_worker, t);
-            for (auto& th : ths) th.join();
-        }
-
         Stage3PostRcdGpuArgs gargs;
-        gargs.rcd_rgb_h4 = rcd_h4.data();
-        gargs.W = W; gargs.H = H;
+        gargs.bayer_01 = src;
+        gargs.rcd_rgb_h4 = nullptr;
+        gargs.W = W; gargs.H = H; gargs.cfa_id = cfa_id;
         gargs.cx0 = cx0; gargs.cy0 = cy0; gargs.cw = cw; gargs.ch = ch;
+        gargs.wb_r = wb_r; gargs.wb_g = wb_g; gargs.wb_b = wb_b;
+        gargs.fcs_strength = p.fcs_strength;
+        gargs.fcs_sigma_uv = p.fcs_sigma_uv;
+        gargs.defringe_strength = p.defringe_strength;
         gargs.dev_w = dev_w; gargs.dev_h = dev_h;
         gargs.out_w = out_w; gargs.out_h = out_h; gargs.rot = rot;
         gargs.use_mfsr_1_5x = use_mfsr_1_5x;
@@ -1423,7 +1381,6 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
             return false;
         }
     }
-#endif
 
     auto eval_wb_pixel = [&](int ly_crop, int lx_crop,
                              float rw, float gw, float bw,

@@ -74,7 +74,8 @@ public final class CaptureQueue {
         this.workerThread.start();
         this.workerHandler = new Handler(this.workerThread.getLooper());
 
-        this.ioThread = new HandlerThread("OpenISP-IO", Process.THREAD_PRIORITY_BACKGROUND);
+        // LESS_FAVORABLE (+1) keeps JPEG/UltraHDR encode on A720 perf cores instead of LITTLE A520 background cgroup
+        this.ioThread = new HandlerThread("OpenISP-IO", Process.THREAD_PRIORITY_LESS_FAVORABLE);
         this.ioThread.start();
         this.ioHandler = new Handler(this.ioThread.getLooper());
     }
@@ -435,10 +436,13 @@ public final class CaptureQueue {
         Uri uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
         if (uri == null) throw new IOException("MediaStore insert failed for " + displayName);
         try {
-            try (OutputStream os = cr.openOutputStream(uri)) {
-                if (os == null) throw new IOException("Null output stream for " + uri);
-                if (!bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, os)) {
-                    throw new IOException("Bitmap.compress JPEG failed");
+            try (OutputStream rawOs = cr.openOutputStream(uri)) {
+                if (rawOs == null) throw new IOException("Null output stream for " + uri);
+                try (java.io.BufferedOutputStream bos = new java.io.BufferedOutputStream(rawOs, 256 * 1024)) {
+                    if (!bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, bos)) {
+                        throw new IOException("Bitmap.compress JPEG failed");
+                    }
+                    bos.flush();
                 }
             }
             // CRITICAL: Do NOT call ExifInterface.saveAttributes() on Ultra HDR JPEGs!
@@ -476,7 +480,7 @@ public final class CaptureQueue {
                     try (InputStream is = cr.openInputStream(uri)) {
                         if (is != null) {
                             BitmapFactory.Options opts = new BitmapFactory.Options();
-                            opts.inSampleSize = 4;
+                            opts.inSampleSize = 8;
                             Bitmap check = BitmapFactory.decodeStream(is, null, opts);
                             if (check != null) {
                                 outVerifiedGm[0] = check.hasGainmap();

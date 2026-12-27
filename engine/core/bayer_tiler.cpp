@@ -421,7 +421,18 @@ inline void fill_quad_luma_row(const float* merged_01, int W, int H, int y2, flo
     const float* r0 = merged_01 + static_cast<size_t>(y) * W;
     const float* r1 = merged_01 + static_cast<size_t>(y + 1) * W;
     const int w2 = W / 2;
-    for (int x2 = 0; x2 < w2; ++x2) {
+    int x2 = 0;
+#if TILER_USE_NEON
+    const float32x4_t v_qtr = vdupq_n_f32(0.25f);
+    for (; x2 + 4 <= w2; x2 += 4) {
+        const int x = x2 * 2;
+        float32x4x2_t a = vld2q_f32(r0 + x);
+        float32x4x2_t b = vld2q_f32(r1 + x);
+        float32x4_t s = vaddq_f32(vaddq_f32(a.val[0], a.val[1]), vaddq_f32(b.val[0], b.val[1]));
+        vst1q_f32(dst_row + x2, vmulq_f32(s, v_qtr));
+    }
+#endif
+    for (; x2 < w2; ++x2) {
         const int x = x2 * 2;
         dst_row[x2] = 0.25f * (r0[x] + r0[x + 1] + r1[x] + r1[x + 1]);
     }
@@ -598,7 +609,7 @@ void finalize_and_blend_bayer(const TileGrid& grid,
     const float inv_range = 1.0f / std::max(1e-5f, luma_high - luma_low);
     const int h2 = H / 2;
     const int w2 = W / 2;
-    const int n_threads = 4;
+    const int n_threads = 5;
 
     auto worker = [&](int t_id) {
 #ifdef __ANDROID__
