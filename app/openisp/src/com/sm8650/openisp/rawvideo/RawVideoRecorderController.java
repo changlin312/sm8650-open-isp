@@ -170,6 +170,8 @@ public final class RawVideoRecorderController {
     private Handler camHandler;
     private HandlerThread rawImgThread;
     private Handler rawImgHandler;
+    private HandlerThread recThread;
+    private Handler recHandler;
     private Executor camExecutor;
 
     private CameraDevice cameraDevice;
@@ -183,7 +185,7 @@ public final class RawVideoRecorderController {
     private final Object dispatchLock = new Object();
     private final Map<Long, Image> pendingImages = new ConcurrentHashMap<>();
     private final Map<Long, TotalCaptureResult> pendingResults = new ConcurrentHashMap<>();
-    private final FloatBuffer[] lscPingPong = new FloatBuffer[2];
+    private final FloatBuffer[] lscPingPong = new FloatBuffer[4];
     private int lscPingPongIdx = 0;
     private int reusableLscCap = 0;
     private float[] frameLscTmp = null;
@@ -222,7 +224,9 @@ public final class RawVideoRecorderController {
     private volatile long encodedBytes = 0;
     private volatile long firstVideoPtsUs = -1;
     private volatile long lastVideoPtsUs = -1;
+    private volatile long firstAudioPtsUs = -1;
     private volatile long recordStartWallMs = 0;
+    private volatile boolean isStartingRecording = false;
 
     // Telemetry
     private int liveFrameCount = 0;
@@ -445,6 +449,10 @@ public final class RawVideoRecorderController {
         rawImgThread.start();
         rawImgHandler = new Handler(rawImgThread.getLooper());
 
+        recThread = new HandlerThread("OpenISP-RawVideoRec", Process.THREAD_PRIORITY_DEFAULT);
+        recThread.start();
+        recHandler = new Handler(recThread.getLooper());
+
         surfaceView.getHolder().addCallback(holderCallback);
         surfaceView.post(() -> {
             View p = (View) surfaceView.getParent();
@@ -466,8 +474,16 @@ public final class RawVideoRecorderController {
     public void stop() {
         if (!started) return;
         started = false;
-        if (isRecording) {
-            stopRecordingInternal();
+        if (isRecording || isStartingRecording) {
+            if (recHandler != null) {
+                CountDownLatch recLatch = new CountDownLatch(1);
+                recHandler.post(() -> {
+                    try { stopRecordingInternal(); } finally { recLatch.countDown(); }
+                });
+                try { recLatch.await(3000, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+            } else {
+                stopRecordingInternal();
+            }
         }
         surfaceView.getHolder().removeCallback(holderCallback);
         surfaceView.post(() -> {
@@ -486,6 +502,12 @@ public final class RawVideoRecorderController {
             });
             try { latch.await(2000, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
         }
+        if (recThread != null) {
+            recThread.quitSafely();
+            try { recThread.join(1500); } catch (InterruptedException ignored) {}
+            recThread = null;
+            recHandler = null;
+        }
         if (rawImgThread != null) {
             rawImgThread.quitSafely();
             try { rawImgThread.join(1000); } catch (InterruptedException ignored) {}
@@ -502,14 +524,14 @@ public final class RawVideoRecorderController {
     }
 
     public void toggleRecording() {
-        if (camHandler == null) return;
-        if (isRecording) camHandler.post(this::stopRecordingInternal);
-        else camHandler.post(this::startRecordingInternal);
+        if (recHandler == null) return;
+        if (isRecording) recHandler.post(this::stopRecordingInternal);
+        else if (!isStartingRecording) recHandler.post(this::startRecordingInternal);
     }
 
     public void stopRecording() {
-        if (camHandler == null || !isRecording) return;
-        camHandler.post(this::stopRecordingInternal);
+        if (recHandler == null || (!isRecording && !isStartingRecording)) return;
+        recHandler.post(this::stopRecordingInternal);
     }
 
     private void applySurfaceLayout() {
@@ -766,7 +788,7 @@ public final class RawVideoRecorderController {
             }
             glPipeline.setVibrance(vibrance);
 
-            rawReader = ImageReader.newInstance(rawW, rawH, rawFormat, 6);
+            rawReader = ImageReader.newInstance(rawW, rawH, rawFormat, 10);
             rawReader.setOnImageAvailableListener(this::onRawImageAvailable, rawImgHandler);
 
             // Lightweight 640x480 YUV stream keeps Qualcomm CamX 3A/AWB/LSC running smoothly at 30/24fps
@@ -810,18 +832,21 @@ public final class RawVideoRecorderController {
                             if (pendingAutoRecordSec > 0) {
                                 int sec = pendingAutoRecordSec;
                                 pendingAutoRecordSec = 0;
-                                camHandler.postDelayed(() -> {
-                                    if (started && !isRecording) {
-                                        Log.i(TAG, "AUTO_RAW_RECORD starting for " + sec + "s");
-                                        startRecordingInternal();
-                                        camHandler.postDelayed(() -> {
-                                            if (isRecording) {
-                                                Log.i(TAG, "AUTO_RAW_RECORD stopping after " + sec + "s");
-                                                stopRecordingInternal();
-                                            }
-                                        }, sec * 1000L);
-                                    }
-                                }, 1800L);
+                                Handler rh = recHandler;
+                                if (rh != null) {
+                                    rh.postDelayed(() -> {
+                                        if (started && !isRecording && !isStartingRecording) {
+                                            Log.i(TAG, "AUTO_RAW_RECORD starting for " + sec + "s");
+                                            startRecordingInternal();
+                                            rh.postDelayed(() -> {
+                                                if (isRecording) {
+                                                    Log.i(TAG, "AUTO_RAW_RECORD stopping after " + sec + "s");
+                                                    stopRecordingInternal();
+                                                }
+                                            }, sec * 1000L);
+                                        }
+                                    }, 1800L);
+                                }
                             }
                         }
 
@@ -1062,15 +1087,17 @@ public final class RawVideoRecorderController {
                 lscH = lscMap.getRowCount();
                 int count = lscW * lscH * 4;
                 if (reusableLscCap < count) {
-                    lscPingPong[0] = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
-                    lscPingPong[1] = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+                    for (int i = 0; i < lscPingPong.length; i++) {
+                        lscPingPong[i] = ByteBuffer.allocateDirect(count * 4)
+                                .order(ByteOrder.nativeOrder()).asFloatBuffer();
+                    }
                     reusableLscCap = count;
                 }
                 if (frameLscTmp == null || frameLscTmp.length < count) {
                     frameLscTmp = new float[count];
                 }
                 FloatBuffer dst = lscPingPong[lscPingPongIdx];
-                lscPingPongIdx = (lscPingPongIdx + 1) & 1;
+                lscPingPongIdx = (lscPingPongIdx + 1) & (lscPingPong.length - 1);
                 lscMap.copyGainFactors(frameLscTmp, 0);
                 dst.position(0);
                 dst.put(frameLscTmp, 0, count);
@@ -1103,7 +1130,7 @@ public final class RawVideoRecorderController {
     }
 
     private void evictStalePending() {
-        if (pendingImages.size() > 4) {
+        if (pendingImages.size() > 6) {
             long oldest = Long.MAX_VALUE;
             for (Long k : pendingImages.keySet()) if (k < oldest) oldest = k;
             Image old = pendingImages.remove(oldest);
@@ -1112,7 +1139,7 @@ public final class RawVideoRecorderController {
                 old.close();
             }
         }
-        if (pendingResults.size() > 8) {
+        if (pendingResults.size() > 10) {
             long oldest = Long.MAX_VALUE;
             for (Long k : pendingResults.keySet()) if (k < oldest) oldest = k;
             pendingResults.remove(oldest);
@@ -1163,7 +1190,8 @@ public final class RawVideoRecorderController {
     // ==================== HEVC Main10 + 48kHz Stereo AAC Recording ====================
 
     private void startRecordingInternal() {
-        if (isRecording || glPipeline == null || captureSession == null) return;
+        if (isRecording || isStartingRecording || glPipeline == null || captureSession == null) return;
+        isStartingRecording = true;
         stopRequested = false;
         recCaptureCount = 0;
         recFirstSensorTsNs = -1;
@@ -1172,6 +1200,7 @@ public final class RawVideoRecorderController {
         encodedBytes = 0;
         firstVideoPtsUs = -1;
         lastVideoPtsUs = -1;
+        firstAudioPtsUs = -1;
         synchronized (muxerLock) {
             videoTrackIndex = -1;
             audioTrackIndex = -1;
@@ -1191,6 +1220,9 @@ public final class RawVideoRecorderController {
             vFmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020);
             vFmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG);
             vFmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+            // Realtime priority + 2x operating rate hint so Qualcomm Venus VPU & DDR clocks boost from frame 1
+            vFmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+            vFmt.setInteger(MediaFormat.KEY_OPERATING_RATE, activeFps * 2);
 
             videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC);
             videoEncoder.configure(vFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -1244,9 +1276,6 @@ public final class RawVideoRecorderController {
             muxer = new MediaMuxer(outputPfd.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
             muxer.setOrientationHint((sensorOrientationDeg + deviceOrientationDeg) % 360);
 
-            isRecording = true;
-            recordStartWallMs = System.currentTimeMillis();
-
             if (audioEnabled && audioEncoder != null && audioRecord != null) {
                 audioEncoder.start();
                 audioRecord.startRecording();
@@ -1254,11 +1283,23 @@ public final class RawVideoRecorderController {
                 audioDrainThread = new Thread(this::audioDrainLoop, "OpenISP-RawAudioDrain");
                 audioCaptureThread.start();
                 audioDrainThread.start();
+                // Wait briefly (off camHandler) for AAC track format so MediaMuxer starts immediately
+                // on the very first video keyframe without stalling videoDrainLoop / VPU backpressure.
+                synchronized (muxerLock) {
+                    long deadline = System.currentTimeMillis() + 250L;
+                    while (audioTrackIndex < 0 && !stopRequested && System.currentTimeMillis() < deadline) {
+                        try { muxerLock.wait(20); } catch (InterruptedException ignored) { break; }
+                    }
+                }
             }
 
             videoEncoder.start();
             videoDrainThread = new Thread(this::videoDrainLoop, "OpenISP-RawVideoDrain");
             videoDrainThread.start();
+
+            isRecording = true;
+            isStartingRecording = false;
+            recordStartWallMs = System.currentTimeMillis();
 
             glPipeline.setEncoderSurface(encoderSurface);
 
@@ -1268,6 +1309,7 @@ public final class RawVideoRecorderController {
         } catch (Exception e) {
             Log.e(TAG, "startRecordingInternal failed", e);
             isRecording = false;
+            isStartingRecording = false;
             cleanupFailedOutput();
             releaseEncoderResources();
             listener.onRawVideoStatus("RAW record start failed: " + e.getMessage());
@@ -1331,18 +1373,22 @@ public final class RawVideoRecorderController {
             if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 synchronized (muxerLock) {
                     audioTrackIndex = muxer.addTrack(audioEncoder.getOutputFormat());
+                    muxerLock.notifyAll();
                     tryStartMuxerLocked();
                 }
             } else if (idx >= 0) {
                 ByteBuffer buf = audioEncoder.getOutputBuffer(idx);
                 if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) info.size = 0;
                 if (info.size > 0 && buf != null) {
-                    waitForMuxerStarted();
                     synchronized (muxerLock) {
                         if (muxerStarted && audioTrackIndex >= 0) {
-                            buf.position(info.offset);
-                            buf.limit(info.offset + info.size);
-                            muxer.writeSampleData(audioTrackIndex, buf, info);
+                            if (firstAudioPtsUs < 0) firstAudioPtsUs = info.presentationTimeUs;
+                            long relPtsUs = Math.max(0L, info.presentationTimeUs - firstAudioPtsUs);
+                            MediaCodec.BufferInfo adj = new MediaCodec.BufferInfo();
+                            adj.set(info.offset, info.size, relPtsUs, info.flags);
+                            buf.position(adj.offset);
+                            buf.limit(adj.offset + adj.size);
+                            muxer.writeSampleData(audioTrackIndex, buf, adj);
                         }
                     }
                 }
