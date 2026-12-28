@@ -11,7 +11,7 @@ import java.io.InputStream;
 
 public final class AssetExtractor {
     private static final String TAG = "OpenISP";
-    public static final String MODEL_NAME = "pmrid_hp3_eld_v1_w8a16_v75.bin";
+    public static final String MODEL_NAME = "pmrid_hp3_v2_w8a16_v75.bin";
     public static final String MODEL_ISZ_NAME = "pmrid_hp3_isz_v1_w8a16_v75.bin";
     public static final String NOISE_PROFILE_NAME = "hp3_eld_noise_profile_1.0x.json";
     public static final String NOISE_PROFILE_ISZ_NAME = "hp3_eld_noise_profile_2.0x.json";
