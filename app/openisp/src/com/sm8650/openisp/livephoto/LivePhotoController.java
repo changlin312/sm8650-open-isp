@@ -1478,10 +1478,10 @@ public final class LivePhotoController {
                             frameBlRggb, whiteLevel, colorParams.wbGains, colorParams.camToBt2020,
                             postRawBoost, sceneBv, hdrHeadroomStops > 0.01f, 0.14f)
                     : Math.max(0.5f, postRawBoost);
-            // Align Live Photo HLG10 midtone brightness to static Ultra HDR cover:
-            // Measured on OPENISP_LIVE_20261228_202538 (Cover SDR lin p50=0.1434 vs Video HLG lin p50=0.1015,
-            // gap = 1.413x / +0.50 EV). Under hncsRawToHlgLinear(gammaS=1.12), 0.76/0.56 = 1.357x -> 1.408x (+0.49 EV).
-            float exposureGain = 0.76f * globalScale;
+            // Align Live Photo HLG10 midtone brightness to static Ultra HDR cover on ColorOS Gallery:
+            // Empirically bracketed: 0.56f was slightly darker than cover; 0.76f was brighter than cover.
+            // 0.65f is the geometric midpoint sqrt(0.56 * 0.76) = 0.652.
+            float exposureGain = 0.65f * globalScale;
             float satScale = 1.00f;
 
             boolean accepted = glPipeline.submitRawFrame(
