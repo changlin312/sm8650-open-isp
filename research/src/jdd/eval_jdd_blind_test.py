@@ -132,6 +132,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, default=REPO_ROOT / "research" / "configs" / "phase1_default.yaml")
     parser.add_argument("--v2-ckpt", type=Path, default=REPO_ROOT / "local_data" / "checkpoints" / "pmrid_hp3_v2" / "pmrid_hp3_v2_best.pth")
+    parser.add_argument("--jdd-v1-ckpt", type=Path, default=None, help="Optional JDD-v1 checkpoint for 3-way comparison")
     parser.add_argument("--jdd-ckpt", type=Path, default=REPO_ROOT / "local_data" / "checkpoints" / "jdd_hp3_v1" / "jdd_hp3_v1_best.pth")
     parser.add_argument("--profile", type=Path, default=REPO_ROOT / "manifests" / "hp3_eld_noise_profile_1.0x.json")
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "local_data" / "outputs" / "jdd_v1_blind_test")
@@ -153,9 +154,14 @@ def main() -> int:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     v2_model = PMRIDv2Denoiser(ckpt_path=args.v2_ckpt, eld_profile_path=args.profile, device=device)
+    jdd_v1_model = (
+        JDDv1Denoiser(ckpt_path=args.jdd_v1_ckpt, eld_profile_path=args.profile, device=device)
+        if (args.jdd_v1_ckpt is not None and args.jdd_v1_ckpt.exists())
+        else None
+    )
     jdd_model = JDDv1Denoiser(ckpt_path=args.jdd_ckpt, eld_profile_path=args.profile, device=device)
     scale_dn = float(jdd_model.eld_synth.scale_dn)
-    print(f"[INFO] Device={device} | v2={args.v2_ckpt.name} | jdd={args.jdd_ckpt.name}", flush=True)
+    print(f"[INFO] Device={device} | v2={args.v2_ckpt.name} | jdd_v1={args.jdd_v1_ckpt.name if jdd_v1_model else 'None'} | jdd={args.jdd_ckpt.name}", flush=True)
 
     tile_sz = int(cfg["tiling"]["full_tile_size"])
     overlap = int(cfg["tiling"]["full_overlap"])
@@ -221,7 +227,16 @@ def main() -> int:
         lin_v2_f = rcd_demosaic_bayer_np(v2_bayer, cfa=cfa, wb_gains=wb_gains)
         lin_v2_a = rcd_demosaic_bayer_np(v2_adapt_bayer, cfa=cfa, wb_gains=wb_gains)
 
-        # 5-6. JDD-HP3-v1 (full & adapt)
+        # 5-6. JDD (primary, e.g. v2) + optional JDD-v1
+        lin_jdd_v1_f = None
+        if jdd_v1_model is not None:
+            lin_jdd_v1_f = run_overlap_tiles(
+                merged_bayer,
+                lambda tile: jdd_v1_model.denoise_demosaic_bayer_tile(tile, iso_eff=iso_eff, cfa=cfa, raw_iso=float(m0.iso), n_eff=float(n_eff)),
+                tile_size=tile_sz,
+                overlap=overlap,
+                out_channels=3,
+            )
         t0 = time.perf_counter()
         lin_jdd_f = run_overlap_tiles(
             merged_bayer,
@@ -241,6 +256,7 @@ def main() -> int:
         srgb_merged = cam_rgb_to_srgb_u8(lin_merged, m0.as_shot_neutral, m0.color_matrix1, exp_gain)
         srgb_v2_f = cam_rgb_to_srgb_u8(lin_v2_f, m0.as_shot_neutral, m0.color_matrix1, exp_gain)
         srgb_v2_a = cam_rgb_to_srgb_u8(lin_v2_a, m0.as_shot_neutral, m0.color_matrix1, exp_gain)
+        srgb_jdd_v1_f = cam_rgb_to_srgb_u8(lin_jdd_v1_f, m0.as_shot_neutral, m0.color_matrix1, exp_gain) if lin_jdd_v1_f is not None else None
         srgb_jdd_f = cam_rgb_to_srgb_u8(lin_jdd_f, m0.as_shot_neutral, m0.color_matrix1, exp_gain)
         srgb_jdd_a = cam_rgb_to_srgb_u8(lin_jdd_a, m0.as_shot_neutral, m0.color_matrix1, exp_gain)
 
@@ -270,14 +286,24 @@ def main() -> int:
         fc_v2_rg, fc_v2_bg = measure_hf_false_color(lin_v2_f, m0.as_shot_neutral, dx, dy, patch_sz)
         fc_jdd_rg, fc_jdd_bg = measure_hf_false_color(lin_jdd_f, m0.as_shot_neutral, dx, dy, patch_sz)
 
-        panels = [
-            ("1. Single RAW + RCD", srgb_single),
-            (f"2. HDR+ Phys + RCD (N={n_eff:.1f})", srgb_merged),
-            ("3. PMRID-v2 + RCD (a=1.0)", srgb_v2_f),
-            ("4. PMRID-v2 + RCD (adapt)", srgb_v2_a),
-            ("5. JDD-v1 (a=1.0)", srgb_jdd_f),
-            ("6. JDD-v1 (adapt)", srgb_jdd_a),
-        ]
+        if srgb_jdd_v1_f is not None:
+            panels = [
+                (f"1. HDR+ Phys + RCD (N={n_eff:.1f})", srgb_merged),
+                ("2. PMRID-v2 + RCD (a=1.0)", srgb_v2_f),
+                ("3. JDD-v1 (a=1.0)", srgb_jdd_v1_f),
+                ("4. JDD-v2 (a=1.0)", srgb_jdd_f),
+                ("5. JDD-v2 (adapt)", srgb_jdd_a),
+                ("6. PMRID-v2 + RCD (adapt)", srgb_v2_a),
+            ]
+        else:
+            panels = [
+                ("1. Single RAW + RCD", srgb_single),
+                (f"2. HDR+ Phys + RCD (N={n_eff:.1f})", srgb_merged),
+                ("3. PMRID-v2 + RCD (a=1.0)", srgb_v2_f),
+                ("4. PMRID-v2 + RCD (adapt)", srgb_v2_a),
+                ("5. JDD-v1 (a=1.0)", srgb_jdd_f),
+                ("6. JDD-v1 (adapt)", srgb_jdd_a),
+            ]
         for roi_kind, rx, ry in rois:
             out_grid = args.crops_dir / f"{name}_{roi_kind}_200pct.jpg"
             save_comparison_grid(

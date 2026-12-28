@@ -12,7 +12,11 @@ param(
   [string]$CalibList = "",
   [string]$OutDir = "",
   [string]$ActCalib = "min-max",
-  [string]$ParamCalib = "min-max"
+  [string]$ParamCalib = "min-max",
+  [string]$ActSchema = "",
+  [string]$PercentileValue = "",
+  [string]$InputFp32Dlc = "",
+  [switch]$SkipConverter
 )
 
 $ErrorActionPreference = "Stop"
@@ -35,7 +39,7 @@ $InfoOutDir = Join-Path $RepoRoot "local_data\outputs"
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 New-Item -ItemType Directory -Path $InfoOutDir -Force | Out-Null
 
-$Fp32Dlc = Join-Path $OutDir "${ModelName}_fp32.dlc"
+$Fp32Dlc = if ($InputFp32Dlc) { $InputFp32Dlc } else { Join-Path $OutDir "${ModelName}_fp32.dlc" }
 $W8a16Dlc = Join-Path $OutDir "${ModelName}_w8a16.dlc"
 $BinName = "${ModelName}_w8a16_v75"
 $BinPath = Join-Path $OutDir "$BinName.bin"
@@ -50,33 +54,46 @@ $QairtConverter = "$SdkRoot\bin\x86_64-windows-msvc\qairt-converter"
 $QairtQuantizer = "$SdkRoot\bin\x86_64-windows-msvc\qairt-quantizer"
 $QairtDlcInfo = "$SdkRoot\bin\x86_64-windows-msvc\qairt-dlc-info"
 
-Write-Host "=== 1. qairt-converter: ONNX -> FP32 DLC ==="
-& $PythonExe $QairtConverter `
-  --input_network $OnnxPath `
-  --source_model_input_shape input_rggb 1,4,256,256 `
-  --source_model_input_layout input_rggb NCHW `
-  --output_path $Fp32Dlc
-if ($LASTEXITCODE -ne 0) { throw "qairt-converter failed ($LASTEXITCODE)" }
+if (-not $SkipConverter) {
+  Write-Host "=== 1. qairt-converter: ONNX -> FP32 DLC ==="
+  & $PythonExe $QairtConverter `
+    --input_network $OnnxPath `
+    --source_model_input_shape input_rggb 1,4,256,256 `
+    --source_model_input_layout input_rggb NCHW `
+    --output_path $Fp32Dlc
+  if ($LASTEXITCODE -ne 0) { throw "qairt-converter failed ($LASTEXITCODE)" }
+
+  Write-Host ""
+  Write-Host "=== 1b. Inspect FP32 DLC ==="
+  $fp32InfoTxt = Join-Path $InfoOutDir "${ModelName}_fp32_dlc_info.txt"
+  & $PythonExe $QairtDlcInfo -i $Fp32Dlc > $fp32InfoTxt
+  if ($LASTEXITCODE -ne 0) { throw "qairt-dlc-info (fp32) failed ($LASTEXITCODE)" }
+  Get-Content $fp32InfoTxt -TotalCount 20
+  Get-Content $fp32InfoTxt | Select-Object -Last 15
+} else {
+  Write-Host "=== 1. Skipping qairt-converter, reusing $Fp32Dlc ==="
+}
 
 Write-Host ""
-Write-Host "=== 1b. Inspect FP32 DLC ==="
-$fp32InfoTxt = Join-Path $InfoOutDir "${ModelName}_fp32_dlc_info.txt"
-& $PythonExe $QairtDlcInfo -i $Fp32Dlc > $fp32InfoTxt
-if ($LASTEXITCODE -ne 0) { throw "qairt-dlc-info (fp32) failed ($LASTEXITCODE)" }
-Get-Content $fp32InfoTxt -TotalCount 30
-Get-Content $fp32InfoTxt | Select-Object -Last 20
-
-Write-Host ""
-Write-Host "=== 2. qairt-quantizer: FP32 DLC -> W8A16 DLC (per-channel weights, 16-bit act, 32-bit bias) ==="
-& $PythonExe $QairtQuantizer `
-  --input_dlc $Fp32Dlc `
-  --output_dlc $W8a16Dlc `
-  --input_list $CalibList `
-  --act_bitwidth 16 `
-  --bias_bitwidth 32 `
-  --use_per_channel_quantization `
-  --act_quantizer_calibration $ActCalib `
-  --param_quantizer_calibration $ParamCalib
+Write-Host "=== 2. qairt-quantizer: FP32 DLC -> W8A16 DLC (act=$ActCalib, param=$ParamCalib, pct=$PercentileValue) ==="
+$qArgs = @(
+  $QairtQuantizer,
+  "--input_dlc", $Fp32Dlc,
+  "--output_dlc", $W8a16Dlc,
+  "--input_list", $CalibList,
+  "--act_bitwidth", "16",
+  "--bias_bitwidth", "32",
+  "--use_per_channel_quantization",
+  "--act_quantizer_calibration", $ActCalib,
+  "--param_quantizer_calibration", $ParamCalib
+)
+if ($ActSchema) {
+  $qArgs += @("--act_quantizer_schema", $ActSchema)
+}
+if ($PercentileValue) {
+  $qArgs += @("--percentile_calibration_value", $PercentileValue)
+}
+& $PythonExe @qArgs
 if ($LASTEXITCODE -ne 0) { throw "qairt-quantizer failed ($LASTEXITCODE)" }
 
 Write-Host ""
@@ -148,7 +165,9 @@ Write-Host "=== 4. qnn-context-binary-utility: Dump HTP v75 Metadata ==="
 if ($LASTEXITCODE -ne 0) { throw "qnn-context-binary-utility failed ($LASTEXITCODE)" }
 
 Write-Host ""
-Write-Host ("ONNX size      : {0:N0} bytes" -f (Get-Item $OnnxPath).Length)
+if (-not $SkipConverter) {
+  Write-Host ("ONNX size      : {0:N0} bytes" -f (Get-Item $OnnxPath).Length)
+}
 Write-Host ("FP32 DLC size  : {0:N0} bytes" -f (Get-Item $Fp32Dlc).Length)
 Write-Host ("W8A16 DLC size : {0:N0} bytes" -f (Get-Item $W8a16Dlc).Length)
 Write-Host ("HTP v75 BIN    : {0:N0} bytes" -f (Get-Item $BinPath).Length)

@@ -44,4 +44,5 @@
 - **本地路径**：`local_data/raw_datasets/jdd_gt_v1/`（`metadata.json` 同目录）
 - **构成（75% Unprocessed DIV2K + 25% 真实 HP3 2×2 超像素真 RGB）**：
   1. **`hp3_superpixel/{train,val}/`**：从 `hp3_clean_gt_v1` 无插值提取 `[R, 0.5*(Gr+Gb), B]`（`(3, 1500, 2000)` float32 `.npy`），共 6 组 train + 1 组 val。
-  2. **`local_data/raw_datasets/div2k/DIV2K_valid_HR/`**：100 张无损 2K PNG（`80 train / 20 val`），来自 `https://data.vision.ee.ethz.ch/cvl/DIV2K/DIV2K_valid_HR.zip`（`449.0 MB`），经逆 sRGB EOTF → `0.5×` 抗去马赛克下采样（50% 概率）→ 实测 HP3 `ColorMatrix1` → 随机 WB（`R: 1.5–2.6, B: 1.3–2.2`）与曝光缩放 → `RGGB` 马赛克 + `HP3ELDNoiseSynthesizer` 物理噪声合成。
+  2. **`local_data/raw_datasets/div2k/DIV2K_valid_HR/`**：100 张无损 2K PNG（`JDD-v1`: `80 train / 20 val`；`JDD-v2`: 固定 `80..99` 共 20 张作为验证集），来自 `https://data.vision.ee.ethz.ch/cvl/DIV2K/DIV2K_valid_HR.zip`（`449.0 MB`）。
+  3. **`local_data/raw_datasets/div2k/DIV2K_train_HR/`**（`JDD-v2` 新增）：**800 张**无损 2K PNG，来自 `https://data.vision.ee.ethz.ch/cvl/DIV2K/DIV2K_train_HR.zip`（`3,530.6 MB`, SHA-256 `9d0b9c463f6e35b6c62cc6a930ee2224f670b34c1df841a57670f9acf0f6c335`），经逆 sRGB EOTF → `0.5×` 抗去马赛克下采样（50% 概率）→ 实测 HP3 `ColorMatrix1` → 随机 WB（`R: 1.5–2.6, B: 1.3–2.2`）与曝光缩放 → `RGGB` 马赛克 + `HP3ELDNoiseSynthesizer` 物理噪声合成。

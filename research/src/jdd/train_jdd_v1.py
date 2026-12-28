@@ -146,6 +146,30 @@ def charbonnier_l1(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-4) 
     return torch.sqrt(diff * diff + eps * eps).mean()
 
 
+def flat_shadow_smooth_l1(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """GT-supervised flat-shadow smoothness loss (strictly non-generative).
+
+    Strongly weights spatial gradient error in low-gradient, low-luminance regions
+    to suppress residual noise grain in shadows without blurring real edges.
+    """
+    gx_t = target[:, :, :, 1:] - target[:, :, :, :-1]
+    gy_t = target[:, :, 1:, :] - target[:, :, :-1, :]
+    gx_p = pred[:, :, :, 1:] - pred[:, :, :, :-1]
+    gy_p = pred[:, :, 1:, :] - pred[:, :, :-1, :]
+
+    with torch.no_grad():
+        g_mag_x = gx_t.abs().mean(dim=1, keepdim=True)
+        g_mag_y = gy_t.abs().mean(dim=1, keepdim=True)
+        luma_x = 0.5 * (target[:, :, :, 1:].mean(dim=1, keepdim=True) + target[:, :, :, :-1].mean(dim=1, keepdim=True))
+        luma_y = 0.5 * (target[:, :, 1:, :].mean(dim=1, keepdim=True) + target[:, :, :-1, :].mean(dim=1, keepdim=True))
+        w_x = torch.exp(-g_mag_x / 0.008) * torch.exp(-luma_x / 0.08)
+        w_y = torch.exp(-g_mag_y / 0.008) * torch.exp(-luma_y / 0.08)
+
+    lx = ((gx_p - gx_t).abs() * w_x).mean() / (w_x.mean() + 1e-4)
+    ly = ((gy_p - gy_t).abs() * w_y).mean() / (w_y.mean() + 1e-4)
+    return 0.5 * (lx + ly)
+
+
 def wb_weighted_chroma_losses(
     pred: torch.Tensor,
     target: torch.Tensor,
@@ -329,6 +353,10 @@ def main() -> int:
     parser.add_argument("--jdd-gt-dir", type=Path, default=REPO_ROOT / "local_data" / "raw_datasets" / "jdd_gt_v1")
     parser.add_argument("--div2k-dir", type=Path, default=REPO_ROOT / "local_data" / "raw_datasets" / "div2k")
     parser.add_argument("--init-v2-ckpt", type=Path, default=REPO_ROOT / "local_data" / "checkpoints" / "pmrid_hp3_v2" / "pmrid_hp3_v2_best.pth")
+    parser.add_argument("--init-jdd-ckpt", type=Path, default=None, help="Optional full 192/192 warm-start JDDNetV1 checkpoint")
+    parser.add_argument("--grad-weight", type=float, default=0.30)
+    parser.add_argument("--flat-smooth-weight", type=float, default=0.0)
+    parser.add_argument("--save-last", action="store_true")
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "local_data" / "checkpoints" / "jdd_hp3_v1")
     parser.add_argument("--model-name", type=str, default="jdd_hp3_v1")
     parser.add_argument("--head-ch", type=int, default=48)
@@ -363,7 +391,13 @@ def main() -> int:
     div2k_valid_dir = args.div2k_dir / "DIV2K_valid_HR"
     if div2k_train_dir.exists() and len(list(div2k_train_dir.glob("*.png"))) >= 100:
         div2k_train_pngs = sorted(div2k_train_dir.glob("*.png"))
-        div2k_val_pngs = sorted(div2k_valid_dir.glob("*.png"))[:20] if div2k_valid_dir.exists() else div2k_train_pngs[-20:]
+        # Always keep DIV2K_valid_HR[80:] (20 images) so the 32-crop val set is bit-exact vs JDD-v1
+        if div2k_valid_dir.exists() and len(list(div2k_valid_dir.glob("*.png"))) >= 100:
+            div2k_val_pngs = sorted(div2k_valid_dir.glob("*.png"))[80:]
+        elif div2k_valid_dir.exists():
+            div2k_val_pngs = sorted(div2k_valid_dir.glob("*.png"))[:20]
+        else:
+            div2k_val_pngs = div2k_train_pngs[-20:]
     elif div2k_valid_dir.exists() and len(list(div2k_valid_dir.glob("*.png"))) >= 20:
         all_v = sorted(div2k_valid_dir.glob("*.png"))
         div2k_train_pngs = all_v[:80]
@@ -419,7 +453,12 @@ def main() -> int:
         torch.cuda.empty_cache() if device.type == "cuda" else None
 
     net = JDDNetV1(head_ch=args.head_ch, num_head_blocks=args.num_head_blocks).to(device)
-    if args.init_v2_ckpt.exists():
+    if args.init_jdd_ckpt is not None and args.init_jdd_ckpt.exists():
+        j_obj = torch.load(str(args.init_jdd_ckpt), map_location="cpu", weights_only=True)
+        j_sd = j_obj["state_dict"] if (isinstance(j_obj, dict) and "state_dict" in j_obj) else j_obj
+        net.load_state_dict(j_sd, strict=True)
+        print(f"[INIT] Full warm-start ({len(j_sd)} tensors) from {args.init_jdd_ckpt.name}", flush=True)
+    elif args.init_v2_ckpt.exists():
         n_loaded, n_own = net.load_pmrid_v2_backbone(args.init_v2_ckpt)
         print(f"[INIT] Warm-started {n_loaded}/{n_own} tensors from {args.init_v2_ckpt.name}", flush=True)
 
@@ -440,6 +479,7 @@ def main() -> int:
     best_psnr = -1.0
     best_meta: dict[str, object] = {}
     best_path = args.out_dir / f"{args.model_name}_best.pth"
+    last_path = args.out_dir / f"{args.model_name}_last.pth"
     history_records: list[dict[str, object]] = []
     global_step = 0
     t0 = time.perf_counter()
@@ -477,7 +517,8 @@ def main() -> int:
             l_charb = charbonnier_l1(pred_lin, clean_rgb)
             l_grad = multiscale_gradient_l1(pred_lin, clean_rgb, scales=3)
             l_chroma, l_cgrad = wb_weighted_chroma_losses(pred_lin, clean_rgb, wb_gains)
-            loss = l_charb + 0.30 * l_grad + 0.25 * l_chroma + 0.15 * l_cgrad
+            l_flat = flat_shadow_smooth_l1(pred_lin, clean_rgb) if args.flat_smooth_weight > 0.0 else pred_lin.new_tensor(0.0)
+            loss = l_charb + args.grad_weight * l_grad + 0.25 * l_chroma + 0.15 * l_cgrad + args.flat_smooth_weight * l_flat
 
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite loss at epoch {epoch}, step {global_step}: {loss.item()}")
@@ -530,6 +571,20 @@ def main() -> int:
                 )
                 marker = f" *BEST({cand_src})*"
 
+            if args.save_last:
+                torch.save(
+                    {
+                        "state_dict": ema_net.state_dict(),
+                        "raw_state_dict": net.state_dict(),
+                        "head_ch": args.head_ch,
+                        "num_head_blocks": args.num_head_blocks,
+                        "epoch": epoch,
+                        "ema": ema_m,
+                        "raw": raw_m,
+                    },
+                    str(last_path),
+                )
+
             elapsed = time.perf_counter() - t0
             rec = {
                 "epoch": epoch,
@@ -578,6 +633,8 @@ def main() -> int:
         "samples_per_epoch": args.samples_per_epoch,
         "batch_size": args.batch_size,
         "lr": args.lr,
+        "grad_weight": args.grad_weight,
+        "flat_smooth_weight": args.flat_smooth_weight,
         "total_time_s": round(total_s, 1),
         "peak_vram_mib": round(peak_mib, 1),
     }
