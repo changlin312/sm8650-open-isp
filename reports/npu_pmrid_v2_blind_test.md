@@ -145,4 +145,9 @@
   - `pmrid_hp3_isz_v2_w8a16_v75.bin`：`4,104,192` 字节 (`3.91 MiB`)，`input_rggb` `scale=0.061940, offset=-6`
   - QNN FP32 (`QnnCpu.dll`) vs PyTorch FP32：**`120.00 dB`** (`0.00000 DN` bias)
   - QNN W8A16 (`QnnHtp.dll`) vs PyTorch FP32：**`75.97 dB`**（`night 76.30`, `isz21 73.75`, `indoor 75.87`, `backlit 77.94`，门禁 `>= 70.0 dB` PASS；max `|ch_bias| = 0.14007 DN`，待复插手机后实测真机 HTP v75 精度与耗时）。
-- 已接入 [build.gradle.kts](../app/openisp/build.gradle.kts) / [AssetExtractor.java](../app/openisp/src/com/sm8650/openisp/pipeline/AssetExtractor.java)，待手机重连后安装验收。
+- **真机 SM8650 HTP v75 实测与一致性验证（PASS）**：
+  - 稳态纯 HTP（excl. wait）：**`1.77–1.79 ms/tile`**（`1,770–1,789 us`）；`63 tiles` `692 ms`、`126 tiles` `1,114 ms`；`skin`: `44.89 → 44.76 °C`、`battery`: `39.0 → 39.0 °C`；
+  - **真机线性 PSNR（vs PyTorch FP32）**：**`78.53 dB`**（`night 78.29`, `isz21 75.76`, `indoor 77.79`, `backlit 82.28`，较 PC 仿真 `+2.56 dB`，远超 `70.00 dB` 门禁）；
+  - **最大通道偏色**：**`0.03896 DN < 0.05 DN` PASS**；Root vs Non-Root `shell` (`uid=2000`) **`0.000000 DN`（100% Bit-Exact）**；
+  - **App 冷启自检 (`untrusted_app_34`, `ION_ZERO_COPY`)**：**`SELF_TEST=PASS`**，`graph=pmrid_hp3_v2_fp32` **`1.977 ms/tile`** (`init_ms=33.28`)，`graph=pmrid_hp3_isz_v2_fp32` **`1.942 ms/tile`** (`init_ms=18.21`)。
+- 已接入 [build.gradle.kts](../app/openisp/build.gradle.kts) / [AssetExtractor.java](../app/openisp/src/com/sm8650/openisp/pipeline/AssetExtractor.java) 并安装 **`47.1 MB`** APK 至魅族 21（`461QYFDQ2247V`）。
