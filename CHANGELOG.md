@@ -4,6 +4,17 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
 
 ## [Unreleased]
 
+### Added & Improved (`exp/npu-pmrid-v2-distill` — `PMRID-HP3-v2` + Live Photo Alignment)
+- **Distilled High-Capacity `PMRID-HP3-v2` NPU Denoiser** ([train_pmrid_v2.py](research/src/eld/train_pmrid_v2.py), [eval_pmrid_v2_blind_test.py](research/src/eld/eval_pmrid_v2_blind_test.py), [npu_pmrid_v2_blind_test.md](reports/npu_pmrid_v2_blind_test.md)):
+  - Upgraded training with frozen `PMRID_HP3_ELD_v1` cosine-annealed KD, RGGB-safe D4 augmentation, Model EMA (`0.995`), and `bfloat16` AMP with FP32 loss (`val_psnr: 58.562 → 58.954 dB`, beating teacher `58.813 dB` and improving `val_grad` / `val_chroma`).
+  - Documented JSR local intensity-scale equivariance vs. standard K-Sigma decision and probed `FP16` HTP v75 build (`7.68 MiB` vs `W8A16` `3.91 MiB`).
+  - **SM8650 HTP v75 silicon verified**: **`1.81 ms/tile`** steady-state (excl. wait; `4.68 GMACs`, `4.0×` compute vs `v1` at `1.69×` latency), **`86.84 dB`** mean linear PSNR vs PyTorch FP32 (`+15 dB` over `v1`), max `|ch_bias| = 0.02665 DN`, and **bit-exact** Root vs Non-Root `shell` parity. Integrated as default `1×` NPU asset in [build.gradle.kts](app/openisp/build.gradle.kts) / [AssetExtractor.java](app/openisp/src/com/sm8650/openisp/pipeline/AssetExtractor.java).
+- **Live Photo Cover-to-Video Exposure Alignment** ([LivePhotoController.java](app/openisp/src/com/sm8650/openisp/livephoto/LivePhotoController.java)):
+  - Measured `+0.50 EV` (`1.413×`) median linear gap between static Ultra HDR cover (`p50=0.1434`) and embedded HLG10 video (`p50=0.1015`) on `OPENISP_LIVE_20261228_202538`; raised video `exposureGain` multiplier `0.56f → 0.76f` (`+0.49 EV` through `gammaS=1.12`).
+- **T04 On-Device Verification & Outdoor Supplemental GT Manifest** ([v1_7_0_s1_s2_verification.md](reports/v1_7_0_s1_s2_verification.md), [gt_datasets.md](manifests/gt_datasets.md)):
+  - Verified `test_core_cpu` `24/24 PASS`, `SELF_TEST=PASS` (`ION_ZERO_COPY`, `pmrid_hp3_v2`), 27MP landscape/portrait EXIF + Display P3 + 1/4 GainMap, and Live Photo (`7.28 MB`, `30.23 fps`).
+  - Archived 6 outdoor `1.0x ISO 100` OpenISP DNGs into git-ignored `local_data/raw_datasets/hp3_clean_gt_outdoor_supp/` with SHA-256 manifest and mandatory `< 0.065` linear shadow-masking policy.
+
 ### Planned
 - **Phase 3C (`SpectraLab` Film Simulation)**: Halation/Bloom + 3D `.cube` LUT + luminance-weighted grain + vignette.
 
