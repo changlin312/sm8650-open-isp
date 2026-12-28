@@ -169,6 +169,7 @@ public final class LivePhotoController {
     private int wbMode = RawColorScience.WB_MODE_ATMOSPHERE;
     private float wbNaturalStrength = 0.50f;
     private volatile float vibrance = 0.0f;
+    private volatile float liveVideoGain = 0.56f;
     private float hdrHeadroomStops = 2.3f;
     private boolean mfsr15xEnabled = false;
     private boolean fullAiAlpha = false;
@@ -353,6 +354,10 @@ public final class LivePhotoController {
     public void setVibrance(float v) {
         this.vibrance = Math.max(0f, Math.min(1f, v));
         if (glPipeline != null) glPipeline.setVibrance(this.vibrance);
+    }
+
+    public void setLiveVideoGain(float gain) {
+        this.liveVideoGain = Math.max(0.30f, Math.min(1.00f, gain));
     }
 
     public void setHdrHeadroom(float stops) {
@@ -1478,10 +1483,8 @@ public final class LivePhotoController {
                             frameBlRggb, whiteLevel, colorParams.wbGains, colorParams.camToBt2020,
                             postRawBoost, sceneBv, hdrHeadroomStops > 0.01f, 0.14f)
                     : Math.max(0.5f, postRawBoost);
-            // Align Live Photo HLG10 midtone brightness to static Ultra HDR cover on ColorOS Gallery:
-            // Empirically bracketed: 0.56f was slightly darker than cover; 0.76f was brighter than cover.
-            // 0.65f is the geometric midpoint sqrt(0.56 * 0.76) = 0.652.
-            float exposureGain = 0.65f * globalScale;
+            // Adjustable Live Photo HLG10 video brightness multiplier (Settings -> 实况视频亮度系数（标定）)
+            float exposureGain = liveVideoGain * globalScale;
             float satScale = 1.00f;
 
             boolean accepted = glPipeline.submitRawFrame(

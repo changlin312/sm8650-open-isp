@@ -125,6 +125,7 @@ public class MainActivity extends ComponentActivity {
     private float wbStrength = 0.50f;
     private float vibrance = 0.0f;
     private int exposurePolicy = 0;
+    private float liveVideoGain = OpenIspSettings.DEFAULT_LIVE_VIDEO_GAIN;
     private boolean mfsr15xEnabled = true;
     private int jpegQuality = 92;
     private boolean autoCapturePending = false;
@@ -193,6 +194,7 @@ public class MainActivity extends ComponentActivity {
         wbStrength = OpenIspSettings.getWbStrength(this);
         vibrance = OpenIspSettings.getVibrance(this);
         exposurePolicy = OpenIspSettings.getExpPolicy(this);
+        liveVideoGain = OpenIspSettings.getLiveVideoGain(this);
         currentFrames = OpenIspSettings.getBurstFrames(this);
         frameOptionIdx = 0;
         for (int i = 0; i < FRAME_OPTIONS.length; i++) {
@@ -226,6 +228,7 @@ public class MainActivity extends ComponentActivity {
         if (livePhotoController != null) {
             livePhotoController.setWbSettings(wbMode, wbStrength);
             livePhotoController.setVibrance(vibrance);
+            livePhotoController.setLiveVideoGain(liveVideoGain);
             livePhotoController.setHdrHeadroom(currentHdrHeadroom);
             livePhotoController.setMfsr15x(mfsr15xEnabled);
             livePhotoController.setFullAiAlpha(fullAiAlpha);
@@ -277,6 +280,7 @@ public class MainActivity extends ComponentActivity {
         livePhotoController = new LivePhotoController(this, surfaceView, livePhotoListener);
         livePhotoController.setWbSettings(wbMode, wbStrength);
         livePhotoController.setVibrance(vibrance);
+        livePhotoController.setLiveVideoGain(liveVideoGain);
         livePhotoController.setHdrHeadroom(currentHdrHeadroom);
         livePhotoController.setMfsr15x(mfsr15xEnabled);
         livePhotoController.setFullAiAlpha(fullAiAlpha);
