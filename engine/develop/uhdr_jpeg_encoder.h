@@ -15,6 +15,8 @@ struct UhdrJpegExifMeta {
     int64_t exposure_ns = 0;   // nanoseconds
     float focal_length_mm = 0.0f;
     float f_number = 0.0f;
+    int focal_length_35mm = 0;
+    std::string lens_model;
 };
 
 struct UhdrJpegEncodeParams {

@@ -517,6 +517,10 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeEncodeUhdrJpeg(
     jint iso,
     jlong exposure_ns,
     jstring j_date_time,
+    jfloat focal_length_mm,
+    jfloat f_number,
+    jint focal_length_35mm,
+    jstring j_lens_model,
     jobject j_thumb_rgba_buf,
     jint thumb_size) {
     if (!j_pixel_buf || width <= 0 || height <= 0 || (width & 1) != 0 || (height & 1) != 0) {
@@ -566,6 +570,10 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeEncodeUhdrJpeg(
     p.exif.date_time = jstr_to_std(env, j_date_time);
     p.exif.iso = iso;
     p.exif.exposure_ns = static_cast<int64_t>(exposure_ns);
+    p.exif.focal_length_mm = static_cast<float>(focal_length_mm);
+    p.exif.f_number = static_cast<float>(f_number);
+    p.exif.focal_length_35mm = static_cast<int>(focal_length_35mm);
+    p.exif.lens_model = jstr_to_std(env, j_lens_model);
 
     // Generate 192x192 square RGBA thumbnail directly from YUV420/RGBA in <0.5 ms
     if (j_thumb_rgba_buf && thumb_size > 0) {

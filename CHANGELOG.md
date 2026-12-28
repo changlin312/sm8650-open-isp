@@ -5,6 +5,8 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
 ## [Unreleased]
 
 ### Added & Improved (`feat/isz-v2-and-live-video-zoom`)
+- **Full EXIF Lens & Focal Metadata** ([uhdr_jpeg_encoder.cpp](engine/develop/uhdr_jpeg_encoder.cpp), [openisp_jni.cpp](app/openisp/jni/openisp_jni.cpp), [CaptureQueue.java](app/openisp/src/com/sm8650/openisp/pipeline/CaptureQueue.java)):
+  - Added hardware `FocalLength` (`0x920A`), `FNumber` (`0x829D`), `FocalLengthIn35mmFilm` (`0xA405`, `23mm` main base / `15mm` UW / `25mm` front scaled by zoom), and `LensModel` (`0xA434`) to native Ultra HDR EXIF output.
 - **`PMRID-HP3-ISZ-v2` (`2.0× ISZ` 4.68 GMACs NPU Model)** ([train_pmrid_v2.py](research/src/eld/train_pmrid_v2.py), [npu_pmrid_v2_blind_test.md](reports/npu_pmrid_v2_blind_test.md)):
   - Added `--init-ckpt` warm-start and `jitter_corr=synth.use_spatial_corr` to `train_pmrid_v2.py`; trained `120 epochs` from `pmrid_hp3_v2_best.pth` with `pmrid_hp3_isz_v1` KD (`val_psnr: 58.274 → 58.450 dB`, `+0.176 dB`, better `val_grad` / `val_chroma`).
   - Compiled `pmrid_hp3_isz_v2_w8a16_v75.bin` (`3.91 MiB`, PC `QnnHtp.dll` **`75.97 dB`** vs PyTorch FP32) and wired as default `2.0× ISZ` asset in [build.gradle.kts](app/openisp/build.gradle.kts) / [AssetExtractor.java](app/openisp/src/com/sm8650/openisp/pipeline/AssetExtractor.java).

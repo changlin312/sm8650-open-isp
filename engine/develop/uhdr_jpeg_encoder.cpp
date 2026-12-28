@@ -109,6 +109,13 @@ std::vector<uint8_t> build_exif_app1_payload(const UhdrJpegExifMeta& meta) {
         exif_ifd.push_back(make_rational(0x920A, num, 100u));
     }
     exif_ifd.push_back(make_short(0xA001, 0xFFFF)); // ColorSpace = Uncalibrated (Display P3 ICC)
+    if (meta.focal_length_35mm > 0) {
+        uint16_t fl35 = static_cast<uint16_t>(std::min(65535, meta.focal_length_35mm));
+        exif_ifd.push_back(make_short(0xA405, fl35)); // FocalLengthIn35mmFilm
+    }
+    if (!meta.lens_model.empty()) {
+        exif_ifd.push_back(make_ascii(0xA434, meta.lens_model)); // LensModel
+    }
 
     auto sort_by_tag = [](std::vector<Entry>& v) {
         std::sort(v.begin(), v.end(), [](const Entry& a, const Entry& b) { return a.tag < b.tag; });

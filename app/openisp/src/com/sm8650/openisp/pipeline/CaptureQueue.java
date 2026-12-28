@@ -3,6 +3,8 @@ package com.sm8650.openisp.pipeline;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -165,6 +167,27 @@ public final class CaptureQueue {
 
     private final boolean useNativeUhdr = RawPipeNative.nativeIsUhdrEncoderAvailable();
     private final ByteBuffer thumbScratchBuf = ByteBuffer.allocateDirect(192 * 192 * 4);
+    private final java.util.concurrent.ConcurrentHashMap<String, float[]> lensInfoCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private float[] getLensOpticalInfo(String cameraId) {
+        String key = (cameraId != null) ? cameraId : "0";
+        float[] cached = lensInfoCache.get(key);
+        if (cached != null) return cached;
+        float[] info = new float[]{0f, 0f}; // [focalLengthMm, fNumber]
+        try {
+            CameraManager cm = (CameraManager) appCtx.getSystemService(Context.CAMERA_SERVICE);
+            if (cm != null) {
+                CameraCharacteristics cc = cm.getCameraCharacteristics(key);
+                float[] fl = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                float[] ap = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
+                if (fl != null && fl.length > 0) info[0] = fl[0];
+                if (ap != null && ap.length > 0) info[1] = ap[0];
+            }
+        } catch (Exception ignored) {}
+        lensInfoCache.put(key, info);
+        return info;
+    }
 
     private void processJob(BurstJob job) {
         final int slot = nextSlot;
@@ -323,6 +346,14 @@ public final class CaptureQueue {
             if (useNativeUhdr) {
                 byte[] encodedJpeg;
                 Bitmap thumb;
+                float[] lensInfo = getLensOpticalInfo(job.cameraId);
+                float focalMm = lensInfo[0];
+                float fNum = lensInfo[1];
+                int base35 = "3".equals(job.cameraId) ? 15 : ("1".equals(job.cameraId) ? 25 : 23);
+                int focal35 = Math.max(base35, Math.round(base35 * Math.max(1.0f, job.displayZoom)));
+                String lensModel = (fNum > 0.1f)
+                        ? String.format(Locale.US, "SM8650 OpenISP %dmm f/%.1f", focal35, fNum)
+                        : String.format(Locale.US, "SM8650 OpenISP %dmm", focal35);
                 synchronized (slotLocks[slot]) {
                     thumbScratchBuf.clear();
                     encodedJpeg = RawPipeNative.nativeEncodeUhdrJpeg(
@@ -340,6 +371,10 @@ public final class CaptureQueue {
                             Math.round(job.iso),
                             job.exposureNs,
                             exifDt,
+                            focalMm,
+                            fNum,
+                            focal35,
+                            lensModel,
                             thumbScratchBuf,
                             192);
                     thumbScratchBuf.position(0);

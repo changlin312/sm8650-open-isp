@@ -111,6 +111,10 @@ public final class RawPipeNative {
             int iso,
             long exposureNs,
             String dateTime,
+            float focalLengthMm,
+            float fNumber,
+            int focalLength35mm,
+            String lensModel,
             ByteBuffer outThumbRgbaBuf,
             int thumbSize);
 }
