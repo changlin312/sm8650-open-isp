@@ -19,3 +19,8 @@ d345c430d5b3737a6f96b7c4eb52f44f09a372a4ff9a0791f68a4ec8f356c596  pmrid_hp3_eld_
 cc815bf7065a65f0ee744193d9e3fc891ce9623302c0f73297ed46a2b206327b  pmrid_hp3_isz_v1_best.pth
 07ba973146c883a160503dfd6c3973528657596f66d296a1ab50667f718641e0  pmrid_hp3_isz_v1_256.onnx
 fb826b925e639e97728d8035183a975a121b3781e446d46006370acbabf2fc21  pmrid_hp3_isz_v1_w8a16_v75.bin
+# T01 Distilled high-capacity model: PMRID-HP3-v2 (KD from v1 + D4 + EMA, 220 ep, E210 best, val_psnr=58.954 dB vs v1 58.813 dB, QAIRT 2.53.0.261127 W8A16 HTP v75, PC 83.49 dB)
+93da7c5573d5f68daf90bd904f7f3c4b079d118fed3ac963c34864a80977aba0  pmrid_hp3_v2_best.pth
+23b156406edc7d8aed61d85aff6fc57b9f122a3ed9b681ccfc85359a55582c64  pmrid_hp3_v2_256.onnx
+b1302a277b10573c75a642e98526351c1abb9f5db9fde983f82ed54fdb72ea4c  pmrid_hp3_v2_w8a16.dlc
+4c66b97a748b8e1782db3f1934f7c06bbaefa5811a386ab133db6ea29cc94c40  pmrid_hp3_v2_w8a16_v75.bin

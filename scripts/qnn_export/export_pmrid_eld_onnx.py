@@ -30,13 +30,17 @@ from eld.noise_synth import HP3ELDNoiseSynthesizer
 from raw_io import load_dng_frame, pack_bayer_4ch
 
 
-def load_pmrid_cpu(pmrid_meg_dir: Path, ckpt_path: Path) -> torch.nn.Module:
-    net_py = pmrid_meg_dir / "models" / "net_torch.py"
-    spec = importlib.util.spec_from_file_location("pmrid_net_torch", str(net_py))
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    net = mod.Network().cpu().float()
+def load_pmrid_cpu(pmrid_meg_dir: Path, ckpt_path: Path, arch: str = "v1") -> torch.nn.Module:
+    if arch == "v2":
+        from denoisers.pmrid_v2 import PMRIDv2Network
+        net = PMRIDv2Network().cpu().float()
+    else:
+        net_py = pmrid_meg_dir / "models" / "net_torch.py"
+        spec = importlib.util.spec_from_file_location("pmrid_net_torch", str(net_py))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        net = mod.Network().cpu().float()
     state = torch.load(str(ckpt_path), map_location="cpu")
     if isinstance(state, dict) and "state_dict" in state:
         state = state["state_dict"]
@@ -79,6 +83,7 @@ def main() -> int:
     parser.add_argument("--gt-train-dir", type=Path, default=REPO_ROOT / "local_data" / "raw_datasets" / "hp3_clean_gt_v1" / "train")
     parser.add_argument("--onnx-out", type=Path, default=REPO_ROOT / "local_data" / "checkpoints" / "pmrid_hp3_eld" / "pmrid_hp3_eld_v1_256.onnx")
     parser.add_argument("--calib-root", type=Path, default=REPO_ROOT / "local_data" / "qnn_calib" / "pmrid_eld_v1")
+    parser.add_argument("--arch", choices=["v1", "v2"], default="v1")
     parser.add_argument("--layout", choices=["NHWC", "NCHW"], default="NHWC")
     parser.add_argument("--inp-scale", type=float, default=256.0)
     parser.add_argument("--seed", type=int, default=42)
@@ -89,7 +94,7 @@ def main() -> int:
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
-    net = load_pmrid_cpu(args.pmrid_repo, args.ckpt)
+    net = load_pmrid_cpu(args.pmrid_repo, args.ckpt, arch=args.arch)
     synth = HP3ELDNoiseSynthesizer.from_json(args.profile)
 
     if not args.skip_onnx:
