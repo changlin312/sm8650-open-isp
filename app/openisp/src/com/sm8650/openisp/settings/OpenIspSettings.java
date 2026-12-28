@@ -17,7 +17,6 @@ public final class OpenIspSettings {
     public static final String KEY_WB_STRENGTH     = "wb_strength";
     public static final String KEY_VIBRANCE        = "global_vibrance";
     public static final String KEY_EXP_POLICY      = "exp_policy";
-    public static final String KEY_LIVE_VIDEO_GAIN = "live_video_gain";
     public static final String KEY_BURST_FRAMES    = "burst_frames";
     public static final String KEY_FULL_AI_ALPHA   = "full_ai_alpha";
     public static final String KEY_SHOW_ENG_HUD    = "show_eng_hud";
@@ -35,10 +34,9 @@ public final class OpenIspSettings {
     public static final boolean DEFAULT_MFSR_15X      = true;
     public static final float   DEFAULT_HDR_HEADROOM  = 2.3f;
     public static final int     DEFAULT_WB_MODE       = 0;     // 0=自然, 1=还原
-    public static final float   DEFAULT_WB_STRENGTH   = 0.50f; // [0.00, 1.00], step 0.05 (0.50 = v3 default)
-    public static final float   DEFAULT_VIBRANCE      = 0.00f; // [0.00, 1.00], step 0.05 (0.00 = neutral)
+    public static final float   DEFAULT_WB_STRENGTH   = 0.55f; // [0.00, 1.00], step 0.05
+    public static final float   DEFAULT_VIBRANCE      = 0.40f; // [0.00, 1.00], step 0.05
     public static final int     DEFAULT_EXP_POLICY    = 0;     // 0=全局ROI, 1=旧基线
-    public static final float   DEFAULT_LIVE_VIDEO_GAIN = 0.56f; // [0.30, 0.90], step 0.02 (calibration)
     public static final int     DEFAULT_BURST_FRAMES  = 0;     // 0=自动(4/6/8f), 4, 6, 8
     public static final boolean DEFAULT_FULL_AI_ALPHA = false; // false=自适应(0.85/0.15), true=全AI(1.0)
     public static final boolean DEFAULT_SHOW_ENG_HUD  = false;
@@ -124,17 +122,6 @@ public final class OpenIspSettings {
 
     public static void setExpPolicy(Context ctx, int policy) {
         prefs(ctx).edit().putInt(KEY_EXP_POLICY, (policy == 1) ? 1 : 0).apply();
-    }
-
-    public static float getLiveVideoGain(Context ctx) {
-        float v = prefs(ctx).getFloat(KEY_LIVE_VIDEO_GAIN, DEFAULT_LIVE_VIDEO_GAIN);
-        int steps = Math.max(15, Math.min(45, Math.round(v / 0.02f)));
-        return steps * 0.02f;
-    }
-
-    public static void setLiveVideoGain(Context ctx, float gain) {
-        int steps = Math.max(15, Math.min(45, Math.round(gain / 0.02f)));
-        prefs(ctx).edit().putFloat(KEY_LIVE_VIDEO_GAIN, steps * 0.02f).apply();
     }
 
     public static int getBurstFrames(Context ctx) {

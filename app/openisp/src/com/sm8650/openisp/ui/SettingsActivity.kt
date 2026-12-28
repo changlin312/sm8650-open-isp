@@ -111,7 +111,6 @@ private fun SettingsScreen(onBack: () -> Unit) {
     var wbStrength by remember { mutableFloatStateOf(OpenIspSettings.getWbStrength(ctx)) }
     var vibrance by remember { mutableFloatStateOf(OpenIspSettings.getVibrance(ctx)) }
     var expPolicy by remember { mutableIntStateOf(OpenIspSettings.getExpPolicy(ctx)) }
-    var liveVideoGain by remember { mutableFloatStateOf(OpenIspSettings.getLiveVideoGain(ctx)) }
     var burstFrames by remember { mutableIntStateOf(OpenIspSettings.getBurstFrames(ctx)) }
     var fullAiAlpha by remember { mutableStateOf(OpenIspSettings.getFullAiAlpha(ctx)) }
     var showEngHud by remember { mutableStateOf(OpenIspSettings.getShowEngHud(ctx)) }
@@ -314,19 +313,6 @@ private fun SettingsScreen(onBack: () -> Unit) {
                             expPolicy = idx
                             OpenIspSettings.setExpPolicy(ctx, idx)
                         },
-                    )
-                    MochiListSliderRow(
-                        value = liveVideoGain,
-                        onValueChange = { v ->
-                            val snapped = ((v / 0.02f).roundToInt().coerceIn(15, 45)) * 0.02f
-                            liveVideoGain = snapped
-                            OpenIspSettings.setLiveVideoGain(ctx, snapped)
-                        },
-                        valueRange = 0.30f..0.90f,
-                        steps = 29,
-                        title = "实况视频亮度系数（标定）",
-                        valueText = String.format(Locale.US, "%.2f×", liveVideoGain),
-                        supportingText = "调节实况 HLG10 视频亮度（0.30–0.90，步进 0.02，默认 0.56），滑至与静态封面一致后反馈数值即可固化。",
                     )
                 }
 

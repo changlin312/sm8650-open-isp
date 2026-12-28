@@ -37,7 +37,7 @@
 - 差距：`p50` 偏暗 **`1.413× (+0.50 EV)`**
 
 **修复措施**（[`LivePhotoController.java`](../app/openisp/src/com/sm8650/openisp/livephoto/LivePhotoController.java)）：
-- 将 `exposureGain = 0.56f * globalScale` 先调至 `0.76f`（实拍反馈视频略亮于封面），现收敛至几何中点 **`0.65f * globalScale`**（$\sqrt{0.56 \times 0.76} \approx 0.652$，约 `+0.24 EV`），兼顾 ColorOS 相册 HLG10 渲染亮度与 `k=0.25` 高光滚降。
+- 经用户通过临时标定滑块在 ColorOS 相册实拍确认，最终固化 **`exposureGain = 0.38f * globalScale`**（中灰最稳）并移除临时标定滑块；同时将自然白平衡氛围系数默认调至 **`0.55`**、全局自然饱和度默认调至 **`0.40`**（均保留滑块）。
 
 ---
 
