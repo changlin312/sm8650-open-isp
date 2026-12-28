@@ -169,6 +169,7 @@ public final class LivePhotoController {
     private int wbMode = RawColorScience.WB_MODE_ATMOSPHERE;
     private float wbNaturalStrength = 0.50f;
     private volatile float vibrance = 0.0f;
+    private volatile float currentZoom = 1.0f;
     private float hdrHeadroomStops = 2.3f;
     private boolean mfsr15xEnabled = false;
     private boolean fullAiAlpha = false;
@@ -353,6 +354,14 @@ public final class LivePhotoController {
     public void setVibrance(float v) {
         this.vibrance = Math.max(0f, Math.min(1f, v));
         if (glPipeline != null) glPipeline.setVibrance(this.vibrance);
+    }
+
+    public void setZoom(float z) {
+        float snapped = (z >= 1.5f) ? 2.0f : 1.0f;
+        if (Math.abs(snapped - this.currentZoom) < 0.01f) return;
+        this.currentZoom = snapped;
+        Log.i(TAG, "OPENISP_LIVE_ZOOM zoom=" + snapped + " isz=" + (snapped >= 1.99f));
+        if (camHandler != null) camHandler.post(this::updateRepeatingRequest);
     }
 
     public void setHdrHeadroom(float stops) {
@@ -632,9 +641,12 @@ public final class LivePhotoController {
 
                 final ByteBuffer[] bufsForRelease = u16Bufs;
                 final float snapVib = vibrance;
+                final boolean snapIsz = (currentZoom >= 1.99f);
+                final float snapZoom = snapIsz ? 2.0f : 1.0f;
+                final int snapSensorMode = snapIsz ? 1 : 0;
                 BurstJob job = new BurstJob(
                         u16Bufs, w, h, strides, bls, whiteLevel, nps, cfaId,
-                        isoVal, expVal, 1.0f, 1.0f, false, 0, cameraId, 1.0f,
+                        isoVal, expVal, snapZoom, 1.0f, snapIsz, snapSensorMode, cameraId, 1.0f,
                         asnCopy, colorMatrix1.clone(), colorMatrix2.clone(), cctCopy,
                         lscBuf, lscW, lscH, captureOrientDeg,
                         snapAlphaSh, snapAlphaHi, snapHdr, boostVal,
@@ -1217,6 +1229,7 @@ public final class LivePhotoController {
 
     private void applyRawControls(CaptureRequest.Builder b) {
         b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoom);
         b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
         b.set(CaptureRequest.CONTROL_AF_MODE,
                 !hasAutoFocus ? CaptureRequest.CONTROL_AF_MODE_OFF
@@ -1472,6 +1485,10 @@ public final class LivePhotoController {
             // Align dynamic video exposure to the static cover's spotlight-immune GLOBAL_ROI metering!
             float isoLog = (float) (Math.log(Math.max(100.0, iso) / 100.0) / Math.log(2.0));
             float chromaNr = Math.max(0.20f, Math.min(0.75f, 0.20f + 0.11f * isoLog));
+            if (currentZoom >= 1.99f) {
+                // Slightly stronger chroma NR for HP3 4-in-1 Remosaic noise under 2.0x ISZ
+                chromaNr = Math.min(0.85f, chromaNr + 0.10f);
+            }
             float globalScale = (exposurePolicy == 0)
                     ? colorScience.resolveGlobalRoiExposureScaleRaw10(
                             rawPlaneBuf, rawRowStride, img.getWidth(), img.getHeight(), cfaId,

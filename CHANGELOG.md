@@ -4,6 +4,13 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
 
 ## [Unreleased]
 
+### Added & Improved (`feat/isz-v2-and-live-video-zoom`)
+- **`PMRID-HP3-ISZ-v2` (`2.0× ISZ` 4.68 GMACs NPU Model)** ([train_pmrid_v2.py](research/src/eld/train_pmrid_v2.py), [npu_pmrid_v2_blind_test.md](reports/npu_pmrid_v2_blind_test.md)):
+  - Added `--init-ckpt` warm-start and `jitter_corr=synth.use_spatial_corr` to `train_pmrid_v2.py`; trained `120 epochs` from `pmrid_hp3_v2_best.pth` with `pmrid_hp3_isz_v1` KD (`val_psnr: 58.274 → 58.450 dB`, `+0.176 dB`, better `val_grad` / `val_chroma`).
+  - Compiled `pmrid_hp3_isz_v2_w8a16_v75.bin` (`3.91 MiB`, PC `QnnHtp.dll` **`75.97 dB`** vs PyTorch FP32) and wired as default `2.0× ISZ` asset in [build.gradle.kts](app/openisp/build.gradle.kts) / [AssetExtractor.java](app/openisp/src/com/sm8650/openisp/pipeline/AssetExtractor.java).
+- **`1× / 2× ISZ` Zoom Support in Live Photo & RAW Video** ([LivePhotoController.java](app/openisp/src/com/sm8650/openisp/livephoto/LivePhotoController.java), [RawVideoRecorderController.java](app/openisp/src/com/sm8650/openisp/rawvideo/RawVideoRecorderController.java), [MainActivity.java](app/openisp/src/com/sm8650/openisp/ui/MainActivity.java)):
+  - Unlocked `1× / 2× ISZ` zoom toggle (`CONTROL_ZOOM_RATIO`) on Cam 0 in both Live Photo and 4:3 Open Gate RAW Video modes with `+0.10f` Remosaic chroma NR boost at `2×` and automatic `iszActive=true / sensorMode=1` cover routing for Live Photo.
+
 ### Added & Improved (`exp/npu-pmrid-v2-distill` — `PMRID-HP3-v2` + Live Photo Alignment)
 - **Distilled High-Capacity `PMRID-HP3-v2` NPU Denoiser** ([train_pmrid_v2.py](research/src/eld/train_pmrid_v2.py), [eval_pmrid_v2_blind_test.py](research/src/eld/eval_pmrid_v2_blind_test.py), [npu_pmrid_v2_blind_test.md](reports/npu_pmrid_v2_blind_test.md)):
   - Upgraded training with frozen `PMRID_HP3_ELD_v1` cosine-annealed KD, RGGB-safe D4 augmentation, Model EMA (`0.995`), and `bfloat16` AMP with FP32 loss (`val_psnr: 58.562 → 58.954 dB`, beating teacher `58.813 dB` and improving `val_grad` / `val_chroma`).

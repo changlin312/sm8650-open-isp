@@ -120,6 +120,7 @@ public final class RawVideoRecorderController {
     private int wbMode = RawColorScience.WB_MODE_ATMOSPHERE;
     private float wbNaturalStrength = 0.50f;
     private volatile float vibrance = 0.0f;
+    private volatile float currentZoom = 1.0f;
     private int deviceOrientationDeg = 0;
     private int sensorOrientationDeg = 90;
     private boolean isFrontCamera = false;
@@ -376,6 +377,14 @@ public final class RawVideoRecorderController {
     public void setVibrance(float v) {
         this.vibrance = Math.max(0f, Math.min(1f, v));
         if (glPipeline != null) glPipeline.setVibrance(this.vibrance);
+    }
+
+    public void setZoom(float z) {
+        float snapped = (z >= 1.5f) ? 2.0f : 1.0f;
+        if (Math.abs(snapped - this.currentZoom) < 0.01f) return;
+        this.currentZoom = snapped;
+        Log.i(TAG, "OPENISP_RAWVIDEO_ZOOM zoom=" + snapped + " isz=" + (snapped >= 1.99f));
+        if (camHandler != null) camHandler.post(this::updateRepeatingRequest);
     }
 
     public void setDeviceOrientationDeg(int deg) {
@@ -879,6 +888,7 @@ public final class RawVideoRecorderController {
         }
 
         // Pure optical OIS (zero crop, works on RAW); request 17x13 LSC GainMap every frame
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoom);
         b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
         b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
         b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
@@ -1123,6 +1133,10 @@ public final class RawVideoRecorderController {
             // ISO-adaptive chroma-only bilateral NR (luma 100% untouched)
             float isoLog = (float) (Math.log(Math.max(100.0, iso) / 100.0) / Math.log(2.0));
             float chromaNr = Math.max(0.20f, Math.min(0.75f, 0.20f + 0.11f * isoLog));
+            if (currentZoom >= 1.99f) {
+                // Slightly stronger chroma NR for HP3 4-in-1 Remosaic noise under 2.0x ISZ
+                chromaNr = Math.min(0.85f, chromaNr + 0.10f);
+            }
             // BT.2408 HLG10 OLED-tuned anchor: 18% mid-gray -> ~0.084 linear (HLG 50%), diffuse white -> ~0.30 (HLG 77%)
             float exposureGain = 0.56f;
             float satScale = 1.00f;

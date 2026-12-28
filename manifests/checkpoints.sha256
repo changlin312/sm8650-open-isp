@@ -24,3 +24,8 @@ fb826b925e639e97728d8035183a975a121b3781e446d46006370acbabf2fc21  pmrid_hp3_isz_
 23b156406edc7d8aed61d85aff6fc57b9f122a3ed9b681ccfc85359a55582c64  pmrid_hp3_v2_256.onnx
 b1302a277b10573c75a642e98526351c1abb9f5db9fde983f82ed54fdb72ea4c  pmrid_hp3_v2_w8a16.dlc
 4c66b97a748b8e1782db3f1934f7c06bbaefa5811a386ab133db6ea29cc94c40  pmrid_hp3_v2_w8a16_v75.bin
+# Warm-started 2.0x ISZ high-capacity model: PMRID-HP3-ISZ-v2 (init from v2 + KD from isz_v1 + D4 + EMA + corr jitter, 120 ep, ema@E120 best, val_psnr=58.450 dB vs isz_v1 58.274 dB, QAIRT 2.53.0.261127 W8A16 HTP v75, PC 75.97 dB)
+7530a8da1b2132608aa58c94b1c212921040e3c254a2066899fedc4b8bd2905d  pmrid_hp3_isz_v2_best.pth
+a28bcab82a362251d836148bc7d62984de167646b1700a4277129e1350227f75  pmrid_hp3_isz_v2_256.onnx
+9da4f233c02212bff95b996f9a266188e76e9b34d5042544587cce0c8e6e4626  pmrid_hp3_isz_v2_w8a16.dlc
+2870ca16134bb07c0c9bf9265454d244f192d5d81e163c4129950fbbdad283ce  pmrid_hp3_isz_v2_w8a16_v75.bin

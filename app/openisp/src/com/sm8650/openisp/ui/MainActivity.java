@@ -801,6 +801,7 @@ public class MainActivity extends ComponentActivity {
                         livePhotoController.setMfsr15x(snapMfsr);
                         livePhotoController.setFullAiAlpha(snapFullAi);
                         livePhotoController.setExposurePolicy(snapExpPol);
+                        livePhotoController.setZoom(snapZoom >= 1.5f ? 2.0f : 1.0f);
                         livePhotoController.applyExposureState(snapExp);
                         livePhotoController.start();
                     }
@@ -811,6 +812,7 @@ public class MainActivity extends ComponentActivity {
                         rawVideoController.setOpenGate(snapOpenGate);
                         rawVideoController.setBitrateMbps(snapBitrate);
                         rawVideoController.setWbSettings(snapWbMode, snapWbStr);
+                        rawVideoController.setZoom(snapZoom >= 1.5f ? 2.0f : 1.0f);
                         rawVideoController.applyExposureState(snapExp);
                         rawVideoController.start();
                     }
@@ -880,7 +882,12 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void selectLensFromUi(String targetCameraId, float initialZoom) {
-        if (currentMode == 2 || currentMode == 3) return; // RAW video & Live Photo locked to Cam 0 (HP3 main)
+        if (currentMode == 2 || currentMode == 3) {
+            // RAW video & Live Photo locked to Cam 0 (HP3 main): support 1.0x and 2.0x ISZ toggle
+            if (!Camera2Controller.CAM_MAIN.equals(targetCameraId)) return;
+            setZoomFromUi(initialZoom >= 1.5f ? 2.0f : 1.0f);
+            return;
+        }
         if (currentMode == 1 && videoController != null && videoController.isRecording()) return;
         if (camera != null && camera.isCapturingBurst()) return;
         if (targetCameraId.equals(activeCameraId)) {
@@ -904,7 +911,19 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void setZoomFromUi(float z) {
-        if (currentMode == 2 || currentMode == 3) return; // RAW video & Live Photo 1:1 sensor crop
+        if (currentMode == 2 || currentMode == 3) {
+            float snapped = (z >= 1.5f) ? 2.0f : 1.0f;
+            currentZoom = snapped;
+            liveIszActive = (snapped >= 1.99f);
+            if (currentMode == 2 && rawVideoController != null) {
+                rawVideoController.setZoom(snapped);
+            } else if (currentMode == 3 && livePhotoController != null) {
+                livePhotoController.setZoom(snapped);
+            }
+            refreshZoomUi();
+            updateHudLine();
+            return;
+        }
         currentZoom = Math.max(minZoom, Math.min(maxZoom, z));
         if (currentMode == 1) {
             if (videoController != null) videoController.setZoom(currentZoom);

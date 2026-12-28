@@ -132,3 +132,17 @@
 - **门禁结论**：**全部 PASS**，且纯 HTP 耗时远优于预估的 `3.5–4.5 ms/tile`（实际稳态 **`1.81 ms/tile`**，12MP 纯算力仅 `~114 ms`），已具备接入 `engine/` 默认模型的条件。
 - `2.0x ISZ` 建议下一步基于 `pmrid_hp3_v2_best.pth` 热启动微调 `pmrid_hp3_isz_v2`；
 - 权重与二进制校验哈希已登记至 [`manifests/checkpoints.sha256`](../manifests/checkpoints.sha256)（未入库）。
+
+---
+
+## 6. `PMRID-HP3-ISZ-v2`（`2.0× ISZ`）热启动蒸馏训练与 PC 校验
+
+- **训练配置**：从 `pmrid_hp3_v2_best.pth` 热启动 + 冻结教师 `pmrid_hp3_isz_v1_best.pth` 退火蒸馏（`kd_weight=0.25, kd_frac=0.30`）+ `jitter_corr=True`（泛化 `3×3` Remosaic 空间相关系数漂移）+ D4 + EMA（`0.995`），`120 epochs`，耗时 `909.1 s`，峰值显存 `663.1 MiB`。
+- **验证集结果（同 32 crops）**：
+  - `pmrid_hp3_isz_v1`（教师基线）：`val_psnr = 58.274 dB`, `val_grad = 0.001721`, `val_chroma = 0.001168`
+  - **`pmrid_hp3_isz_v2`（`ema@E120`）**：**`val_psnr = 58.450 dB`** (**`+0.176 dB`**), **`val_grad = 0.001679`**, **`val_chroma = 0.001136`**
+- **QAIRT `2.53.0` HTP v75 `W8A16` 产物与 PC 仿真**：
+  - `pmrid_hp3_isz_v2_w8a16_v75.bin`：`4,104,192` 字节 (`3.91 MiB`)，`input_rggb` `scale=0.061940, offset=-6`
+  - QNN FP32 (`QnnCpu.dll`) vs PyTorch FP32：**`120.00 dB`** (`0.00000 DN` bias)
+  - QNN W8A16 (`QnnHtp.dll`) vs PyTorch FP32：**`75.97 dB`**（`night 76.30`, `isz21 73.75`, `indoor 75.87`, `backlit 77.94`，门禁 `>= 70.0 dB` PASS；max `|ch_bias| = 0.14007 DN`，待复插手机后实测真机 HTP v75 精度与耗时）。
+- 已接入 [build.gradle.kts](../app/openisp/build.gradle.kts) / [AssetExtractor.java](../app/openisp/src/com/sm8650/openisp/pipeline/AssetExtractor.java)，待手机重连后安装验收。

@@ -28,7 +28,7 @@ val stageNativeLibs by tasks.registering(Copy::class) {
 
 val stageModelAssets by tasks.registering(Copy::class) {
     val model1x = File(localDataDir, "qnn_binaries/pmrid_hp3_v2_w8a16_v75.bin")
-    val modelIsz = File(localDataDir, "qnn_binaries/pmrid_hp3_isz_v1_w8a16_v75.bin")
+    val modelIsz = File(localDataDir, "qnn_binaries/pmrid_hp3_isz_v2_w8a16_v75.bin")
     val noise1x = File(repoRoot, "manifests/hp3_eld_noise_profile_1.0x.json")
     val noiseIsz = File(repoRoot, "manifests/hp3_eld_noise_profile_2.0x.json")
     val noiseUw = File(repoRoot, "manifests/uw_eld_noise_profile_0.7x.json")

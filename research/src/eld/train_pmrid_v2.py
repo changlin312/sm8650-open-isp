@@ -164,6 +164,7 @@ def main() -> int:
     parser.add_argument("--gt-dir", type=Path, default=REPO_ROOT / "local_data" / "raw_datasets" / "hp3_clean_gt_v1")
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "local_data" / "checkpoints" / "pmrid_hp3_v2")
     parser.add_argument("--model-name", type=str, default="pmrid_hp3_v2")
+    parser.add_argument("--init-ckpt", type=Path, default=None, help="Optional warm-start PMRIDv2Network .pth")
     parser.add_argument(
         "--teacher-ckpt",
         type=Path,
@@ -229,6 +230,11 @@ def main() -> int:
         raise FileNotFoundError(f"Teacher checkpoint not found: {args.teacher_ckpt}")
 
     net = PMRIDv2Network().to(device)
+    if args.init_ckpt is not None and args.init_ckpt.exists():
+        init_obj = torch.load(str(args.init_ckpt), map_location="cpu", weights_only=True)
+        init_sd = init_obj["state_dict"] if (isinstance(init_obj, dict) and "state_dict" in init_obj) else init_obj
+        net.load_state_dict(init_sd, strict=True)
+        print(f"[INIT] Warm-started student from {args.init_ckpt}", flush=True)
     ema_net = copy.deepcopy(net).eval()
     for p in ema_net.parameters():
         p.requires_grad_(False)
@@ -273,7 +279,7 @@ def main() -> int:
             inp_k_list = []
             for b, (iso, n_eff) in enumerate(conds):
                 c_b = clean_batch[b : b + 1]
-                n_b = synth.add_noise(c_b, iso=iso, n_eff=n_eff)
+                n_b = synth.add_noise(c_b, iso=iso, n_eff=n_eff, jitter_corr=synth.use_spatial_corr)
                 inp_k_list.append(synth.ksigma_transform(n_b, iso=iso, n_eff=n_eff, inverse=False) * 256.0)
             inp_k = torch.cat(inp_k_list, dim=0)
 
