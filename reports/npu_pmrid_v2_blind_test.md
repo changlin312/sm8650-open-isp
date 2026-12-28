@@ -100,8 +100,35 @@
 
 ---
 
-## 5. 后续真机验证事项（待复插魅族 21）
+## 5. SM8650 真机实测与 Bit-Exact 一致性验证（PASS）
 
-- 在复插魅族 21 实测确认 `pmrid_hp3_v2_w8a16_v75.bin` 的真实 HTP v75 耗时（预期 `~3.5–4.5 ms/tile`）、端到端观感与 `12MP` 一致性前，**保留 `v1` 为引擎默认模型**；
-- `2.0x ISZ` 建议基于 `pmrid_hp3_v2_best.pth` 热启动微调 `pmrid_hp3_isz_v2`；
+> **测试隔离区**：`/data/local/tmp/sm8650_open_isp/pmrid_bench/`（`qnn-net-run` + `qnn-profile-viewer`，`QAIRT 2.53.0.261127`，Unsigned PD，Burst 性能档，4 HVX 线程）  
+> **测试日志**：`local_data/outputs/phase2_pmrid_hp3_v2_bench_20261228_200641.txt`
+
+### 5.1 耗时与温升实测（`v2` vs `v1`）
+
+| 指标 | `PMRID_HP3_ELD_v1` | **`PMRID-HP3-v2`** | 对比 |
+| :--- | :---: | :---: | :--- |
+| 模型规模 | `0.92M` / `1.17 GMACs` / `1.76 MiB` | `2.61M` / **`4.68 GMACs`** / `3.91 MiB` | `4.0×` 算力 / `2.2×` 体积 |
+| 单 tile 稳态纯 HTP（excl. wait） | `~1.07 ms` | **`1.81 ms`** (`1,806 us`) | 仅 `1.69×` 耗时换 `4.0×` 算力 |
+| 单 tile 稳态 RPC（含通信） | — | **`2.02–2.25 ms`**（第 1 tile 冷启 `2.92 ms`） | 可被 S1 `MFSR 1.5x` 异步隐藏 |
+| `63 tiles`（12MP native `u16` 端到端） | — | **`662 ms`**（含加载与文件 I/O） | 进程初始化仅 `9.7 ms` |
+| `126 tiles`（2×12MP 持续 native `u16`） | — | **`1,197 ms`** | 增量 `63 tiles` = `535 ms`（含磁盘 I/O） |
+| 非 Root `shell` (`uid=2000`) 4-tile | `PASS` | **`PASS` (`277 ms`, Root `289 ms`)** | Unsigned PD 完好 |
+| 机身表面 / 电池温升 | — | `skin`: `33.43 → 33.49 °C` (**`+0.06 °C`**)，`bat`: `30.0 → 30.0 °C` | `nsphvx-0`: `43.4 → 50.4 °C` |
+
+### 5.2 真机 HTP v75 量化精度与跨端一致性（vs PyTorch FP32）
+
+| 场景 | ISO | `N_eff` | **真机 Linear PSNR** | MAE (DN) | Max (DN) | Bias `R/Gr/Gb/B` (DN) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `night` | 1497 | 6.51 | **`87.07 dB`** | `0.0308` | `0.8119` | `+0.0152 / +0.0098 / -0.0179 / -0.0131` |
+| `isz21` | 1881 | 6.26 | **`84.79 dB`** | `0.0406` | `0.8053` | `+0.0182 / +0.0143 / -0.0266 / -0.0208` |
+| `indoor` | 1563 | 6.47 | **`86.56 dB`** | `0.0322` | `1.5530` | `+0.0159 / +0.0107 / -0.0191 / -0.0156` |
+| `backlit` | 1519 | 6.56 | **`88.93 dB`** | `0.0255` | `0.2871` | `+0.0108 / +0.0061 / -0.0132 / -0.0052` |
+| **均值 / 极值** | — | — | **`86.84 dB`**（比 PC 仿真还高 **`+3.35 dB`**） | **`0.0323`** | **`1.5530`** | **max `\|bias\| = 0.02665 DN` (`< 0.05 DN`)** |
+
+- **真机 HTP v75 vs PC `QnnHtp.dll`**：`max_abs_diff_k = 0.8662`, `mean_abs_diff_k = 0.0651`, `max_abs_diff_dn = 0.4695 DN`；
+- **Root vs Non-Root `shell` (`uid=2000`)**：**`max_abs_diff_k = 0.000000`、`max_abs_diff_dn = 0.000000 DN`（100% Bit-Exact）**；
+- **门禁结论**：**全部 PASS**，且纯 HTP 耗时远优于预估的 `3.5–4.5 ms/tile`（实际稳态 **`1.81 ms/tile`**，12MP 纯算力仅 `~114 ms`），已具备接入 `engine/` 默认模型的条件。
+- `2.0x ISZ` 建议下一步基于 `pmrid_hp3_v2_best.pth` 热启动微调 `pmrid_hp3_isz_v2`；
 - 权重与二进制校验哈希已登记至 [`manifests/checkpoints.sha256`](../manifests/checkpoints.sha256)（未入库）。

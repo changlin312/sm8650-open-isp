@@ -7,7 +7,10 @@
 param(
   [string]$SdkRoot = "C:\QualcomnSDK\qairt\2.53.0.261127",
   [string]$PythonExe = "C:\Users\17996\anaconda3\envs\sm8650-research\python.exe",
+  [string]$ModelName = "pmrid_hp3_eld_v1",
   [string]$BinPath = "",
+  [string]$TestDir = "",
+  [string]$DeviceVerifySubdir = "qnn_device_verify",
   [switch]$Clean
 )
 
@@ -17,14 +20,16 @@ $env:PYTHONNOUSERSITE = "1"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Resolve-Path (Join-Path $ScriptDir "..\..")
 $OutDir = Join-Path $RepoRoot "local_data\outputs"
-$TestDir = Join-Path $RepoRoot "local_data\qnn_calib\pmrid_eld_v1\test"
-$DeviceVerifyDir = Join-Path $OutDir "qnn_device_verify"
+if (-not $TestDir) {
+  $TestDir = Join-Path $RepoRoot "local_data\qnn_calib\pmrid_eld_v1\test"
+}
+$DeviceVerifyDir = Join-Path $OutDir $DeviceVerifySubdir
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $DeviceVerifyDir "root") -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $DeviceVerifyDir "shell") -Force | Out-Null
 
 if (-not $BinPath) {
-  $BinPath = Join-Path $RepoRoot "local_data\qnn_binaries\pmrid_hp3_eld_v1_w8a16_v75.bin"
+  $BinPath = Join-Path $RepoRoot "local_data\qnn_binaries\${ModelName}_w8a16_v75.bin"
 }
 if (-not (Test-Path $BinPath)) {
   Write-Error "Context binary not found: $BinPath"
@@ -32,8 +37,9 @@ if (-not (Test-Path $BinPath)) {
 }
 
 $Stamp = Get-Date -Format "yyyyMMdd_HHmmss"
-$LogFile = Join-Path $OutDir "phase2_pmrid_bench_$Stamp.txt"
+$LogFile = Join-Path $OutDir "phase2_${ModelName}_bench_$Stamp.txt"
 $RemoteDir = "/data/local/tmp/sm8650_open_isp/pmrid_bench"
+$RemoteBinName = "${ModelName}_w8a16_v75.bin"
 
 Write-Host "Checking ADB device..."
 $Devices = adb devices -l
@@ -75,7 +81,7 @@ foreach ($n in @(1, 63, 126)) {
 
 # 2. Push isolated QNN runtime & model assets (only into /data/local/tmp/sm8650_open_isp/pmrid_bench/)
 Write-Host "Preparing remote dir: $RemoteDir"
-adb shell "rm -rf $RemoteDir/out_* && mkdir -p $RemoteDir/bin $RemoteDir/lib $RemoteDir/dsp $RemoteDir/model"
+adb shell "su -c 'rm -rf $RemoteDir/out_*' && mkdir -p $RemoteDir/bin $RemoteDir/lib $RemoteDir/dsp $RemoteDir/model"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $PushPairs = @(
@@ -87,7 +93,7 @@ $PushPairs = @(
   @("$SdkRoot\lib\aarch64-android\libQnnSystem.so", "$RemoteDir/lib/"),
   @("$SdkRoot\lib\aarch64-android\libQnnHtpProfilingReader.so", "$RemoteDir/lib/"),
   @("$SdkRoot\lib\hexagon-v75\unsigned\libQnnHtpV75Skel.so", "$RemoteDir/dsp/"),
-  @($BinPath, "$RemoteDir/model/pmrid_hp3_eld_v1_w8a16_v75.bin"),
+  @($BinPath, "$RemoteDir/model/$RemoteBinName"),
   @((Join-Path $ScriptDir "htp_pmrid_runtime_config.json"), "$RemoteDir/model/"),
   @((Join-Path $ScriptDir "htp_pmrid_runtime_ext.json"), "$RemoteDir/model/"),
   @($InputU16Raw, "$RemoteDir/model/pmrid_input_night_u16.raw"),
@@ -143,7 +149,7 @@ run_case() {
   fi
   T0=`$(date +%s%3N)
   $RemoteDir/bin/qnn-net-run \
-    --retrieve_context $RemoteDir/model/pmrid_hp3_eld_v1_w8a16_v75.bin \
+    --retrieve_context $RemoteDir/model/$RemoteBinName \
     --backend $RemoteDir/lib/libQnnHtp.so \
     --config_file $RemoteDir/model/htp_pmrid_runtime_config.json \
     --input_list "`$LIST" \
@@ -185,7 +191,7 @@ id
 rm -rf $RemoteDir/out_shell_real4
 T0=`$(date +%s%3N)
 $RemoteDir/bin/qnn-net-run \
-  --retrieve_context $RemoteDir/model/pmrid_hp3_eld_v1_w8a16_v75.bin \
+  --retrieve_context $RemoteDir/model/$RemoteBinName \
   --backend $RemoteDir/lib/libQnnHtp.so \
   --config_file $RemoteDir/model/htp_pmrid_runtime_config.json \
   --input_list $RemoteDir/model/list_real4_f32.txt \
@@ -214,7 +220,7 @@ foreach ($i in 0..3) {
 }
 
 $Header = @(
-  "===== PHASE 2B PMRID_HP3_ELD v1 W8A16 HTP v75 BENCHMARK =====",
+  "===== PHASE 2B $ModelName W8A16 HTP v75 BENCHMARK =====",
   "DATE=$(Get-Date -Format 'yyyy-MM-ddTHH:mm:ssK')",
   "SDK_ROOT=$SdkRoot",
   "CONTEXT_BIN=$BinPath",
