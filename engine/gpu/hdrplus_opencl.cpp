@@ -366,12 +366,41 @@ bool HdrPlusMerger::init_opencl(std::string* device_name,
         return false;
     }
     cl_command_queue_properties qprops = enable_profiling ? CL_QUEUE_PROFILING_ENABLE : 0;
-    queue_ = cl_.clCreateCommandQueue(ctx_, device_, qprops, &rc);
+    std::string cl_exts;
+    if (cl_.clGetDeviceInfo) {
+        size_t ext_len = 0;
+        if (cl_.clGetDeviceInfo(device_, CL_DEVICE_EXTENSIONS, 0, nullptr, &ext_len) == CL_SUCCESS && ext_len > 1) {
+            cl_exts.resize(ext_len, '\0');
+            cl_.clGetDeviceInfo(device_, CL_DEVICE_EXTENSIONS, ext_len, cl_exts.data(), nullptr);
+        }
+    }
+    const bool has_prio_hints = (cl_exts.find("cl_khr_priority_hints") != std::string::npos);
+    bool low_prio_queue = false;
+    if (has_prio_hints && cl_.clCreateCommandQueueWithProperties) {
+        const cl_queue_properties props[] = {
+            CL_QUEUE_PROPERTIES, static_cast<cl_queue_properties>(qprops),
+            CL_QUEUE_PRIORITY_KHR, CL_QUEUE_PRIORITY_LOW_KHR,
+            0
+        };
+        queue_ = cl_.clCreateCommandQueueWithProperties(ctx_, device_, props, &rc);
+        if (rc == CL_SUCCESS && queue_) {
+            low_prio_queue = true;
+        } else {
+            queue_ = nullptr;
+        }
+    }
+    if (!queue_) {
+        queue_ = cl_.clCreateCommandQueue(ctx_, device_, qprops, &rc);
+    }
     if (rc != CL_SUCCESS || !queue_) {
         if (err) *err = "clCreateCommandQueue failed (rc=" + std::to_string(rc) + ")";
         shutdown_opencl();
         return false;
     }
+    device_name_ = std::string(name_buf) + " (CU=" + std::to_string(cu) +
+                   ", localMem=" + std::to_string(lmem / 1024) + "KB, prioLow=" +
+                   (low_prio_queue ? "1" : "0") + ")";
+    if (device_name) *device_name = device_name_;
     cl_profiling_enabled_ = (enable_profiling && cl_.clGetEventProfilingInfo && cl_.clReleaseEvent);
 
     const char* src_ptrs[3] = {kHdrPlusOpenCLKernels, kHdrPlusOpenCLMfsrKernels, kStage3PostRcdOpenCLKernels};
@@ -766,12 +795,21 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
             float subpx_scale = cfg.enable_subpixel_mfsr ? 1.0f : 0.0f;
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(float), &subpx_scale);
 
-            size_t ls[3] = {16, 8, 1};
-            size_t gs[3] = {static_cast<size_t>(nx_p) * 16, static_cast<size_t>(ny_p) * 8, 2};
-            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_wiener_, 3, nullptr, gs, ls, 0, nullptr, prof_slot("wiener_32x32"));
-            if (rc != CL_SUCCESS) {
-                if (err) *err = "wiener_merge_32x32_fast failed (rc=" + std::to_string(rc) + ")";
-                return false;
+            constexpr int kChunks = 8;
+            for (int ch_i = 0; ch_i < kChunks; ++ch_i) {
+                int gy0 = (ny_p * ch_i) / kChunks;
+                int gy1 = (ny_p * (ch_i + 1)) / kChunks;
+                int chunk_ny = gy1 - gy0;
+                if (chunk_ny <= 0) continue;
+                cl_.clSetKernelArg(k_wiener_, arg, sizeof(int), &gy0);
+                size_t ls[3] = {16, 8, 1};
+                size_t gs[3] = {static_cast<size_t>(nx_p) * 16, static_cast<size_t>(chunk_ny) * 8, 2};
+                cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_wiener_, 3, nullptr, gs, ls, 0, nullptr, prof_slot("wiener_32x32"));
+                if (rc != CL_SUCCESS) {
+                    if (err) *err = "wiener_merge_32x32_fast failed (rc=" + std::to_string(rc) + ")";
+                    return false;
+                }
+                if (cl_.clFlush) cl_.clFlush(queue_);
             }
         }
     }
@@ -1166,12 +1204,21 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
             float subpx_scale = cfg.enable_subpixel_mfsr ? 1.0f : 0.0f;
             cl_.clSetKernelArg(k_wiener_, arg++, sizeof(float), &subpx_scale);
 
-            size_t ls[3] = {16, 8, 1};
-            size_t gs[3] = {static_cast<size_t>(nx_p) * 16, static_cast<size_t>(ny_p) * 8, 2};
-            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_wiener_, 3, nullptr, gs, ls, 0, nullptr, nullptr);
-            if (rc != CL_SUCCESS) {
-                if (err) *err = "wiener_merge_32x32_fast failed (rc=" + std::to_string(rc) + ")";
-                return false;
+            constexpr int kChunks = 8;
+            for (int ch_i = 0; ch_i < kChunks; ++ch_i) {
+                int gy0 = (ny_p * ch_i) / kChunks;
+                int gy1 = (ny_p * (ch_i + 1)) / kChunks;
+                int chunk_ny = gy1 - gy0;
+                if (chunk_ny <= 0) continue;
+                cl_.clSetKernelArg(k_wiener_, arg, sizeof(int), &gy0);
+                size_t ls[3] = {16, 8, 1};
+                size_t gs[3] = {static_cast<size_t>(nx_p) * 16, static_cast<size_t>(chunk_ny) * 8, 2};
+                cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_wiener_, 3, nullptr, gs, ls, 0, nullptr, nullptr);
+                if (rc != CL_SUCCESS) {
+                    if (err) *err = "wiener_merge_32x32_fast failed (rc=" + std::to_string(rc) + ")";
+                    return false;
+                }
+                if (cl_.clFlush) cl_.clFlush(queue_);
             }
         }
     }

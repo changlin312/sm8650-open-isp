@@ -40,6 +40,8 @@ public final class LiveVideoGlPipeline {
     private static final int EGL_GL_COLORSPACE_KHR = 0x309D;
     private static final int EGL_GL_COLORSPACE_BT2020_HLG_EXT = 0x3540;
     private static final int EGL_OPENGL_ES3_BIT_KHR = 0x00000040;
+    private static final int EGL_CONTEXT_PRIORITY_LEVEL_IMG = 0x3100;
+    private static final int EGL_CONTEXT_PRIORITY_HIGH_IMG = 0x3101;
 
     private static final String FULLSCREEN_VERT =
             "#version 300 es\n" +
@@ -495,6 +497,8 @@ public final class LiveVideoGlPipeline {
     private EGLSurface encoderEglSurface = EGL14.EGL_NO_SURFACE;
     private boolean isTenBitConfig = false;
     private boolean hasHlgColorspaceExt = false;
+    private boolean hasHighPriorityCtx = false;
+    private long lastPreviewSwapNs = 0L;
 
     private int progPass0 = 0, progPass1 = 0, progPass1Half = 0, progPass2 = 0, progPass3 = 0;
     private int rawTex = 0, lscTex = 0, bayerLinTex = 0, rgbLinTex = 0, hlgOutTex = 0;
@@ -629,6 +633,7 @@ public final class LiveVideoGlPipeline {
             if (previewSurface != null && previewSurface.isValid()) {
                 previewEglSurface = createWindowSurface(previewSurface, true);
             }
+            lastPreviewSwapNs = 0L;
         });
     }
 
@@ -697,6 +702,8 @@ public final class LiveVideoGlPipeline {
                 pbufferSurface = EGL14.EGL_NO_SURFACE;
                 eglContext = EGL14.EGL_NO_CONTEXT;
                 eglDisplay = EGL14.EGL_NO_DISPLAY;
+                hasHighPriorityCtx = false;
+                lastPreviewSwapNs = 0L;
                 latch.countDown();
             }
         });
@@ -749,8 +756,24 @@ public final class LiveVideoGlPipeline {
             isTenBitConfig = false;
         }
 
-        int[] ctxAttribs = {EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE};
-        eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig10, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0);
+        boolean hasPrioExt = exts != null && exts.contains("EGL_IMG_context_priority");
+        hasHighPriorityCtx = false;
+        eglContext = EGL14.EGL_NO_CONTEXT;
+        if (hasPrioExt) {
+            int[] prioCtxAttribs = {
+                    EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
+                    EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_HIGH_IMG,
+                    EGL14.EGL_NONE
+            };
+            eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig10, EGL14.EGL_NO_CONTEXT, prioCtxAttribs, 0);
+            if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                hasHighPriorityCtx = true;
+            }
+        }
+        if (eglContext == EGL14.EGL_NO_CONTEXT) {
+            int[] ctxAttribs = {EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE};
+            eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig10, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0);
+        }
         if (eglContext == EGL14.EGL_NO_CONTEXT) throw new RuntimeException("eglCreateContext failed");
 
         pbufferSurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig10,
@@ -853,8 +876,8 @@ public final class LiveVideoGlPipeline {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
 
         Log.i(TAG, String.format(Locale.US,
-                "LIVE_GL_INIT ok 10bit=%b hlgExt=%b fmt=%s raw=%dx%d rgb=%dx%d(half=%b) out=%dx%d cfa=%d",
-                isTenBitConfig, hasHlgColorspaceExt, isRaw10 ? "RAW10" : "RAW16", rawW, rawH, rgbW, rgbH, halfResDemosaic, outW, outH, cfaId));
+                "LIVE_GL_INIT ok 10bit=%b hlgExt=%b prioHigh=%b fmt=%s raw=%dx%d rgb=%dx%d(half=%b) out=%dx%d cfa=%d",
+                isTenBitConfig, hasHlgColorspaceExt, hasHighPriorityCtx, isRaw10 ? "RAW10" : "RAW16", rawW, rawH, rgbW, rgbH, halfResDemosaic, outW, outH, cfaId));
     }
 
     private void attachFbo(int fbo, int tex, String name) {
@@ -1031,6 +1054,16 @@ public final class LiveVideoGlPipeline {
                 GLES30.glUniform1f(p2Vibrance, vibrance);
                 drawQuad(texFlipBuf);
                 EGL14.eglSwapBuffers(eglDisplay, previewEglSurface);
+                long swapNs = System.nanoTime();
+                if (lastPreviewSwapNs > 0L) {
+                    double gapMs = (swapNs - lastPreviewSwapNs) / 1e6;
+                    if (gapMs > 95.0) {
+                        Log.i(TAG, String.format(Locale.US,
+                                "PREVIEW_GAP gap_ms=%.1f gl_ms=%.1f inFlight=%d",
+                                gapMs, (swapNs - t0) / 1e6, inFlight.get()));
+                    }
+                }
+                lastPreviewSwapNs = swapNs;
             }
         }
 

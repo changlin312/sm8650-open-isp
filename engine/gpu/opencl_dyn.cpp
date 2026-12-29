@@ -33,6 +33,7 @@ bool OpenCLApi::load(std::string* err) {
     clCreateContext = reinterpret_cast<decltype(clCreateContext)>(sym("clCreateContext"));
     clReleaseContext = reinterpret_cast<decltype(clReleaseContext)>(sym("clReleaseContext"));
     clCreateCommandQueue = reinterpret_cast<decltype(clCreateCommandQueue)>(sym("clCreateCommandQueue"));
+    clCreateCommandQueueWithProperties = reinterpret_cast<decltype(clCreateCommandQueueWithProperties)>(sym("clCreateCommandQueueWithProperties"));
     clReleaseCommandQueue = reinterpret_cast<decltype(clReleaseCommandQueue)>(sym("clReleaseCommandQueue"));
     clFlush = reinterpret_cast<decltype(clFlush)>(sym("clFlush"));
     clFinish = reinterpret_cast<decltype(clFinish)>(sym("clFinish"));

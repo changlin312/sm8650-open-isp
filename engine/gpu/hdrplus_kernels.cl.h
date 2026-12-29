@@ -716,13 +716,14 @@ __kernel void wiener_merge_32x32_fast(
     int phase_x,
     int stride,
     int max_shift,
-    float subpixel_scale)
+    float subpixel_scale,
+    int gy_offset)
 {
     int lx = get_local_id(0);  // 0..15
     int ly = get_local_id(1);  // 0..7
     int tid = ly * 16 + lx;    // 0..127
     int gx = get_group_id(0);
-    int gy = get_group_id(1);
+    int gy = gy_offset + get_group_id(1);
     int pair = get_group_id(2);  // 0=(R,Gr), 1=(Gb,B)
 
     int c = phase_x + gx * 2;

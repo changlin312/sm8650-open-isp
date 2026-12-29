@@ -841,7 +841,7 @@ inline void cpu_yield_hint() {
 }
 
 #ifdef __ANDROID__
-inline bool read_top4_big_cores(cpu_set_t& out_set) {
+inline bool read_4_perf_cores_no_prime(cpu_set_t& out_set) {
     struct CpuCap { int cap; int cpu; };
     std::vector<CpuCap> caps;
     caps.reserve(16);
@@ -860,8 +860,11 @@ inline bool read_top4_big_cores(cpu_set_t& out_set) {
     std::sort(caps.begin(), caps.end(), [](const CpuCap& a, const CpuCap& b) {
         return (a.cap != b.cap) ? (a.cap > b.cap) : (a.cpu > b.cpu);
     });
+    // Skip caps[0] (Prime core, e.g. cpu7 Cortex-X4 on SM8650) so Android UI / RenderThread /
+    // Camera HAL always have an uncontended Prime core during burst processing.
+    const size_t start = (caps.size() >= 5) ? 1 : 0;
     CPU_ZERO(&out_set);
-    for (int i = 0; i < 4; ++i) {
+    for (size_t i = start; i < start + 4; ++i) {
         CPU_SET(caps[i].cpu, &out_set);
     }
     return true;
@@ -871,7 +874,7 @@ inline bool read_top4_big_cores(cpu_set_t& out_set) {
 class TilerThreadPool {
 public:
     static constexpr int kNumWorkers = 3;  // 3 workers + calling thread = 4 threads total
-    static constexpr int kSpinIters = 2000;
+    static constexpr int kSpinIters = 256;
 
     static TilerThreadPool& instance() {
         static TilerThreadPool pool;
@@ -921,20 +924,21 @@ public:
 private:
     TilerThreadPool() {
 #ifdef __ANDROID__
-        cpu_set_t big_set;
-        const bool has_big = read_top4_big_cores(big_set);
+        cpu_set_t perf_set;
+        const bool has_perf = read_4_perf_cores_no_prime(perf_set);
 #endif
         for (int i = 0; i < kNumWorkers; ++i) {
             const int tid = i + 1;
             workers_[i] = std::thread([this, tid
 #ifdef __ANDROID__
-                                       , has_big, big_set
+                                       , has_perf, perf_set
 #endif
             ]() {
 #ifdef __ANDROID__
-                if (has_big) {
-                    sched_setaffinity(0, sizeof(cpu_set_t), &big_set);
+                if (has_perf) {
+                    sched_setaffinity(0, sizeof(cpu_set_t), &perf_set);
                 }
+                setpriority(PRIO_PROCESS, 0, 1);
 #endif
                 uint64_t local_gen = 0;
                 while (true) {
