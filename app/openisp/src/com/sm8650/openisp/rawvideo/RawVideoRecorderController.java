@@ -800,15 +800,7 @@ public final class RawVideoRecorderController {
                 throw new IllegalStateException("RawVideoGlPipeline init failed");
             }
             glPipeline.setVibrance(vibrance);
-            if (OpenIspSettings.getVideoNpuDenoise(context)) {
-                try {
-                    File vdModel = AssetExtractor.extractModelAsset(context, AssetExtractor.VIDEO_DENOISE_MODEL_NAME);
-                    String libDir = context.getApplicationInfo().nativeLibraryDir;
-                    glPipeline.enableVideoNpuDenoise(libDir, vdModel.getAbsolutePath(), 1.0f);
-                } catch (Exception ne) {
-                    Log.w(TAG, "RawVideo NPU denoise enable failed: " + ne.getMessage());
-                }
-            }
+            // Stop-loss: Open Gate NPU video denoising disabled by default (see reports/video_denoise_phase2_train.md §5).
 
             rawReader = ImageReader.newInstance(rawW, rawH, rawFormat, 10);
             rawReader.setOnImageAvailableListener(this::onRawImageAvailable, rawImgHandler);
@@ -1347,8 +1339,9 @@ public final class RawVideoRecorderController {
 
             glPipeline.setEncoderSurface(encoderSurface);
 
-            listener.onRawVideoStateChanged(true, "REC RAW 4K" + activeFps + " · " + bitrateMbps + "M");
-            listener.onRawVideoStatus("REC RAW 4K" + activeFps + " HLG10 (" + bitrateMbps + "M"
+            String modeLabel = openGate ? ("OG " + outW + "x" + outH) : ("RAW 4K" + activeFps);
+            listener.onRawVideoStateChanged(true, "REC " + modeLabel + " · " + bitrateMbps + "M");
+            listener.onRawVideoStatus("REC " + modeLabel + " HLG10 (" + bitrateMbps + "M"
                     + (audioEnabled ? "+AAC" : "") + ")");
         } catch (Exception e) {
             Log.e(TAG, "startRecordingInternal failed", e);
@@ -1530,7 +1523,8 @@ public final class RawVideoRecorderController {
                 listener.onRawVideoStatus("RAW recording produced 0 frames");
             }
         }
-        listener.onRawVideoStateChanged(false, "RAW 4K" + activeFps + " HLG10 · " + bitrateMbps + "M");
+        String modeLabel = openGate ? ("OG " + getTargetOutW() + "x" + getTargetOutH()) : ("RAW 4K" + activeFps);
+        listener.onRawVideoStateChanged(false, modeLabel + " HLG10 · " + bitrateMbps + "M");
     }
 
     private void cleanupFailedOutput() {

@@ -584,6 +584,7 @@ public final class LivePhotoController {
         final int snapWbMode = wbMode;
         final float snapWbStrength = wbNaturalStrength;
         final int snapExpPolicy = exposurePolicy;
+        final Raw10RingPool ringRef = rawRingPool;
 
         unpackExecutor.execute(() -> {
             ByteBuffer[] u16Bufs = null;
@@ -636,7 +637,7 @@ public final class LivePhotoController {
                 float bvVal = anchor.sceneBv;
 
                 // Release RAW10 ring slots immediately so ring buffer can reuse them!
-                rawRingPool.releasePinned(pinned);
+                if (ringRef != null) ringRef.releasePinned(pinned);
 
                 Log.i(TAG, String.format(Locale.US,
                         "OPENISP_LIVE_BURST_ENQUEUE id=%d frames=%d unpack=%.1fms iso=%.0f exp=%.2fms orient=%d",
@@ -644,7 +645,7 @@ public final class LivePhotoController {
 
                 final ByteBuffer[] bufsForRelease = u16Bufs;
                 final float snapVib = vibrance;
-                final boolean snapIsz = (currentZoom >= 1.99f);
+                final boolean snapIsz = anchor.iszActive;
                 final float snapZoom = snapIsz ? 2.0f : 1.0f;
                 final int snapSensorMode = snapIsz ? 1 : 0;
                 BurstJob job = new BurstJob(
@@ -691,7 +692,7 @@ public final class LivePhotoController {
                     drainDeferredCoverJobs();
                 }
             } catch (Throwable t) {
-                rawRingPool.releasePinned(pinned);
+                if (ringRef != null) ringRef.releasePinned(pinned);
                 if (u16Bufs != null) releaseU16Buffers(u16Bufs);
                 Log.e(TAG, "Unpack/enqueue Live Photo failed id=" + shotId, t);
                 synchronized (pending) { pending.coverFailed = true; }
@@ -991,15 +992,7 @@ public final class LivePhotoController {
                 throw new IllegalStateException("LiveVideoGlPipeline init failed");
             }
             glPipeline.setVibrance(vibrance);
-            if (OpenIspSettings.getVideoNpuDenoise(context)) {
-                try {
-                    File vdModel = AssetExtractor.extractModelAsset(context, AssetExtractor.VIDEO_DENOISE_MODEL_NAME);
-                    String libDir = context.getApplicationInfo().nativeLibraryDir;
-                    glPipeline.enableVideoNpuDenoise(libDir, vdModel.getAbsolutePath(), 1.0f);
-                } catch (Exception ne) {
-                    Log.w(TAG, "LivePhoto NPU denoise enable failed: " + ne.getMessage());
-                }
-            }
+            // Stop-loss: Live Photo NPU video denoising disabled by default (see reports/video_denoise_phase2_train.md §5).
 
             startContinuousEncoder();
 
@@ -1476,11 +1469,13 @@ public final class LivePhotoController {
             // 7. Push RAW10 frame into 6-slot ref-counted ring pool (~0.6ms memcpy)
             ByteBuffer rawPlaneBuf = planes[0].getBuffer();
             int rawRowStride = planes[0].getRowStride();
+            Float resZoom = res.get(CaptureResult.CONTROL_ZOOM_RATIO);
+            boolean iszActive = (currentZoom >= 1.99f && resZoom != null && resZoom <= currentZoom * 0.65f);
             if (rawRingPool != null) {
                 rawRingPool.pushFrame(
                         rawPlaneBuf, rawRowStride, img.getTimestamp(),
                         iso, expNs, postRawBoost, sceneBv,
-                        frameBlRaw2x2, frameNp6, frameAsn, frameDynCct, lscArr, lscW, lscH);
+                        frameBlRaw2x2, frameNp6, frameAsn, frameDynCct, lscArr, lscW, lscH, iszActive);
             }
 
             // 8. Request IDR keyframe every 15 frames (0.5s) for tight ring-buffer slicing
@@ -1569,8 +1564,18 @@ public final class LivePhotoController {
     private void closeCameraInternal() {
         closeSessionInternal();
         if (glPipeline != null) { glPipeline.release(); glPipeline = null; }
-        if (rawRingPool != null) { rawRingPool.release(); rawRingPool = null; }
-        clearU16Pool();
+        final Raw10RingPool poolToRelease = rawRingPool;
+        rawRingPool = null;
+        try {
+            unpackExecutor.submit(() -> {
+                if (poolToRelease != null) poolToRelease.release();
+                clearU16Pool();
+            }).get(1500, TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            Log.w(TAG, "Wait for unpackExecutor barrier failed: " + t.getMessage());
+            if (poolToRelease != null) poolToRelease.release();
+            clearU16Pool();
+        }
         if (cameraDevice != null) { try { cameraDevice.close(); } catch (Exception ignored) {} cameraDevice = null; }
     }
 

@@ -7,6 +7,7 @@ import android.opengl.EGLDisplay;
 import android.opengl.EGLExt;
 import android.opengl.EGLSurface;
 import android.opengl.GLES30;
+import android.opengl.GLES31;
 import android.opengl.Matrix;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -56,7 +57,108 @@ public final class RawVideoGlPipeline {
             "    vTex = aTex;\n" +
             "}\n";
 
-    // Pass 0: RAW10 (MIPI 5 bytes = 4 px) or RAW16 unpack + dynamic BLC + 17x13 LSC -> linear Bayer GL_R16F
+    // Pass 0 Compute Shader (GLES 3.1): 16x16 workgroup + 20x20 shared memory halo.
+    // Unpacks each MIPI RAW10 pixel only ~1.56x instead of 9x, then runs exact 8-neighbor
+    // same-color Bayer DPC in on-chip shared memory BEFORE Demosaic (zero quality loss!).
+    private static String buildPass0ComputeShader() {
+        return "#version 310 es\n" +
+                "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n" +
+                "layout(rgba16f, binding = 0) writeonly uniform highp image2D uOutBayer;\n" +
+                "uniform highp usampler2D uRawTex;\n" +
+                "uniform highp sampler2D uLscTex;\n" +
+                "uniform int uIsRaw10;\n" +
+                "uniform int uCfaId;\n" +
+                "uniform vec4 uBlackLevel;\n" +
+                "uniform float uWhiteLevel;\n" +
+                "uniform int uHasLsc;\n" +
+                "uniform vec2 uSubOrigin;\n" +
+                "uniform vec2 uSensorSize;\n" +
+                "uniform ivec2 uSubSize;\n" +
+                "shared float sTile[20][20];\n" +
+                "int cfaPhase(int y, int x, int cid) {\n" +
+                "    int idx = ((y & 1) << 1) | (x & 1);\n" +
+                "    if (cid == 0) { if (idx == 0) return 2; if (idx == 1) return 3; if (idx == 2) return 0; return 1; }\n" +
+                "    if (cid == 1) { if (idx == 0) return 0; if (idx == 1) return 1; if (idx == 2) return 2; return 3; }\n" +
+                "    if (cid == 2) { if (idx == 0) return 1; if (idx == 1) return 0; if (idx == 2) return 3; return 2; }\n" +
+                "    if (idx == 0) return 3; if (idx == 1) return 2; if (idx == 2) return 1; return 0;\n" +
+                "}\n" +
+                "float fetchLin(int x, int y) {\n" +
+                "    uint dn;\n" +
+                "    if (uIsRaw10 == 1) {\n" +
+                "        int grp = x >> 2;\n" +
+                "        int rem = x & 3;\n" +
+                "        int bx = grp * 5;\n" +
+                "        uint hi = texelFetch(uRawTex, ivec2(bx + rem, y), 0).r;\n" +
+                "        uint loByte = texelFetch(uRawTex, ivec2(bx + 4, y), 0).r;\n" +
+                "        uint lo = (loByte >> uint(rem * 2)) & 3u;\n" +
+                "        dn = (hi << 2u) | lo;\n" +
+                "    } else {\n" +
+                "        dn = texelFetch(uRawTex, ivec2(x, y), 0).r;\n" +
+                "    }\n" +
+                "    int ph = cfaPhase(y, x, uCfaId);\n" +
+                "    float bl = (ph == 0) ? uBlackLevel.x : ((ph == 1) ? uBlackLevel.y : ((ph == 2) ? uBlackLevel.z : uBlackLevel.w));\n" +
+                "    return max(0.0, (float(dn) - bl) / max(1.0, uWhiteLevel - bl));\n" +
+                "}\n" +
+                "float dpc8nb(float c, float n, float s, float w, float e,\n" +
+                "             float nw, float ne, float sw, float se) {\n" +
+                "    float mn4 = min(min(n, s), min(w, e));\n" +
+                "    float mx4 = max(max(n, s), max(w, e));\n" +
+                "    float mn8 = min(mn4, min(min(nw, ne), min(sw, se)));\n" +
+                "    float mx8 = max(mx4, max(max(nw, ne), max(sw, se)));\n" +
+                "    float med4 = 0.5 * ((n + s + w + e) - mn4 - mx4);\n" +
+                "    float thr = max(0.018, 0.85 * (mx8 - mn8) + 0.12 * med4);\n" +
+                "    if (c > mx8 + thr || c < mn8 - thr) return med4;\n" +
+                "    return c;\n" +
+                "}\n" +
+                "float dpcAt(int x, int y) {\n" +
+                "    return dpc8nb(\n" +
+                "        sTile[y][x],\n" +
+                "        sTile[y - 2][x], sTile[y + 2][x],\n" +
+                "        sTile[y][x - 2], sTile[y][x + 2],\n" +
+                "        sTile[y - 2][x - 2], sTile[y - 2][x + 2],\n" +
+                "        sTile[y + 2][x - 2], sTile[y + 2][x + 2]);\n" +
+                "}\n" +
+                "float lscGain(vec4 g, int ph) {\n" +
+                "    return max(0.25, (ph == 0) ? g.r : ((ph == 1) ? g.g : ((ph == 2) ? g.b : g.a)));\n" +
+                "}\n" +
+                "void main() {\n" +
+                "    ivec2 base = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(2);\n" +
+                "    int lid = int(gl_LocalInvocationIndex);\n" +
+                "    for (int i = lid; i < 400; i += 64) {\n" +
+                "        int ty = i / 20;\n" +
+                "        int tx = i - ty * 20;\n" +
+                "        int gx = base.x + tx;\n" +
+                "        int gy = base.y + ty;\n" +
+                "        int px0 = gx & 1;\n" +
+                "        int py0 = gy & 1;\n" +
+                "        int cx = clamp(gx, px0, uSubSize.x - 2 + px0);\n" +
+                "        int cy = clamp(gy, py0, uSubSize.y - 2 + py0);\n" +
+                "        sTile[ty][tx] = fetchLin(cx, cy);\n" +
+                "    }\n" +
+                "    barrier();\n" +
+                "    ivec2 q = ivec2(gl_GlobalInvocationID.xy);\n" +
+                "    int gx = q.x * 2;\n" +
+                "    int gy = q.y * 2;\n" +
+                "    if (gx >= uSubSize.x || gy >= uSubSize.y) return;\n" +
+                "    int lx = int(gl_LocalInvocationID.x) * 2 + 2;\n" +
+                "    int ly = int(gl_LocalInvocationID.y) * 2 + 2;\n" +
+                "    float v00 = dpcAt(lx,     ly);\n" +
+                "    float v10 = dpcAt(lx + 1, ly);\n" +
+                "    float v01 = dpcAt(lx,     ly + 1);\n" +
+                "    float v11 = dpcAt(lx + 1, ly + 1);\n" +
+                "    if (uHasLsc == 1) {\n" +
+                "        vec2 uv = (uSubOrigin + vec2(float(gx) + 0.5, float(gy) + 0.5)) / max(uSensorSize, vec2(1.0));\n" +
+                "        vec4 g = texture(uLscTex, clamp(uv, 0.0, 1.0));\n" +
+                "        v00 *= lscGain(g, cfaPhase(gy,     gx,     uCfaId));\n" +
+                "        v10 *= lscGain(g, cfaPhase(gy,     gx + 1, uCfaId));\n" +
+                "        v01 *= lscGain(g, cfaPhase(gy + 1, gx,     uCfaId));\n" +
+                "        v11 *= lscGain(g, cfaPhase(gy + 1, gx + 1, uCfaId));\n" +
+                "    }\n" +
+                "    imageStore(uOutBayer, q, vec4(v00, v10, v01, v11));\n" +
+                "}\n";
+    }
+
+    // Pass 0 fallback fragment shader: RAW10 (MIPI 5 bytes = 4 px) or RAW16 unpack + DPC + LSC
     private static final String PASS0_UNPACK_FRAG =
             "#version 300 es\n" +
             "precision highp float;\n" +
@@ -72,6 +174,7 @@ public final class RawVideoGlPipeline {
             "uniform int uHasLsc;\n" +
             "uniform vec2 uSubOrigin;\n" + // (subX, subY) in full sensor coords
             "uniform vec2 uSensorSize;\n" + // (rawW - 1, rawH - 1)
+            "uniform ivec2 uSubSize;\n" +
             "\n" +
             "// Phase: 0=R, 1=Gr, 2=Gb, 3=B (matches hdr_iso21496.cpp)\n" +
             "int cfaPhase(int y, int x, int cid) {\n" +
@@ -87,23 +190,52 @@ public final class RawVideoGlPipeline {
             "    }\n" +
             "}\n" +
             "\n" +
-            "void main() {\n" +
-            "    ivec2 p = ivec2(gl_FragCoord.xy);\n" +
+            "float fetchLin(int x, int y, float bl, float invDenom) {\n" +
             "    uint dn;\n" +
             "    if (uIsRaw10 == 1) {\n" +
-            "        int grp = p.x >> 2;\n" +
-            "        int rem = p.x & 3;\n" +
+            "        int grp = x >> 2;\n" +
+            "        int rem = x & 3;\n" +
             "        int bx = grp * 5;\n" +
-            "        uint hi = texelFetch(uRawTex, ivec2(bx + rem, p.y), 0).r;\n" +
-            "        uint loByte = texelFetch(uRawTex, ivec2(bx + 4, p.y), 0).r;\n" +
+            "        uint hi = texelFetch(uRawTex, ivec2(bx + rem, y), 0).r;\n" +
+            "        uint loByte = texelFetch(uRawTex, ivec2(bx + 4, y), 0).r;\n" +
             "        uint lo = (loByte >> uint(rem * 2)) & 3u;\n" +
             "        dn = (hi << 2u) | lo;\n" +
             "    } else {\n" +
-            "        dn = texelFetch(uRawTex, p, 0).r;\n" +
+            "        dn = texelFetch(uRawTex, ivec2(x, y), 0).r;\n" +
             "    }\n" +
+            "    return max(0.0, (float(dn) - bl) * invDenom);\n" +
+            "}\n" +
+            "\n" +
+            "float dpc8nb(float c, float n, float s, float w, float e,\n" +
+            "             float nw, float ne, float sw, float se) {\n" +
+            "    float mn4 = min(min(n, s), min(w, e));\n" +
+            "    float mx4 = max(max(n, s), max(w, e));\n" +
+            "    float mn8 = min(mn4, min(min(nw, ne), min(sw, se)));\n" +
+            "    float mx8 = max(mx4, max(max(nw, ne), max(sw, se)));\n" +
+            "    float med4 = 0.5 * ((n + s + w + e) - mn4 - mx4);\n" +
+            "    float thr = max(0.018, 0.85 * (mx8 - mn8) + 0.12 * med4);\n" +
+            "    if (c > mx8 + thr || c < mn8 - thr) return med4;\n" +
+            "    return c;\n" +
+            "}\n" +
+            "\n" +
+            "void main() {\n" +
+            "    ivec2 p = ivec2(gl_FragCoord.xy);\n" +
             "    int ph = cfaPhase(p.y, p.x, uCfaId);\n" +
             "    float bl = (ph == 0) ? uBlackLevel.x : ((ph == 1) ? uBlackLevel.y : ((ph == 2) ? uBlackLevel.z : uBlackLevel.w));\n" +
-            "    float v = max(0.0, (float(dn) - bl) / max(1.0, uWhiteLevel - bl));\n" +
+            "    float invDenom = 1.0 / max(1.0, uWhiteLevel - bl);\n" +
+            "    float c = fetchLin(p.x, p.y, bl, invDenom);\n" +
+            "    int py0 = p.y & 1;\n" +
+            "    int px0 = p.x & 1;\n" +
+            "    int ym = max(py0, p.y - 2);\n" +
+            "    int yp = min(uSubSize.y - 2 + py0, p.y + 2);\n" +
+            "    int xm = max(px0, p.x - 2);\n" +
+            "    int xp = min(uSubSize.x - 2 + px0, p.x + 2);\n" +
+            "    float v = dpc8nb(\n" +
+            "        c,\n" +
+            "        fetchLin(p.x, ym, bl, invDenom), fetchLin(p.x, yp, bl, invDenom),\n" +
+            "        fetchLin(xm, p.y, bl, invDenom), fetchLin(xp, p.y, bl, invDenom),\n" +
+            "        fetchLin(xm, ym, bl, invDenom), fetchLin(xp, ym, bl, invDenom),\n" +
+            "        fetchLin(xm, yp, bl, invDenom), fetchLin(xp, yp, bl, invDenom));\n" +
             "    if (uHasLsc == 1) {\n" +
             "        vec2 uv = (uSubOrigin + vec2(p)) / max(uSensorSize, vec2(1.0));\n" +
             "        vec4 g = texture(uLscTex, clamp(uv, 0.0, 1.0));\n" +
@@ -114,8 +246,13 @@ public final class RawVideoGlPipeline {
             "}\n";
 
     // Pass 1: Malvar-He-Cutler 5x5 Demosaic + WB + Chroma-aware Highlight Recovery + WB_Cam -> Linear BT.2020
-    private static final String PASS1_DEMOSAIC_FRAG =
-            "#version 300 es\n" +
+    private static String buildPass1DemosaicShader(boolean bayerIsQuad) {
+        String tapBody = bayerIsQuad
+                ? "    vec4 q = texelFetch(uBayerTex, p >> 1, 0);\n" +
+                  "    int sel = ((p.y & 1) << 1) | (p.x & 1);\n" +
+                  "    return (sel == 0) ? q.r : ((sel == 1) ? q.g : ((sel == 2) ? q.b : q.a));\n"
+                : "    return texelFetch(uBayerTex, p, 0).r;\n";
+        return "#version 300 es\n" +
             "precision highp float;\n" +
             "precision highp int;\n" +
             "out vec4 outBt2020;\n" +
@@ -143,7 +280,7 @@ public final class RawVideoGlPipeline {
             "}\n" +
             "\n" +
             "float tap(ivec2 p) {\n" +
-            "    return texelFetch(uBayerTex, p, 0).r;\n" +
+            tapBody +
             "}\n" +
             "\n" +
             "void main() {\n" +
@@ -232,6 +369,7 @@ public final class RawVideoGlPipeline {
             "    vec3 bt2020 = max(uCamToBt2020 * rgbWb, vec3(0.0));\n" +
             "    outBt2020 = vec4(bt2020, 1.0);\n" +
             "}\n";
+    }
 
     // Pass 2: Edge-aware Chroma-only NR + HNCS Soft-Shoulder Tone Mapping + BT.2100 HLG OETF
     private static final String PASS2_DEVELOP_HLG_FRAG =
@@ -438,13 +576,16 @@ public final class RawVideoGlPipeline {
     private boolean isTenBitConfig = false;
     private boolean hasHlgColorspaceExt = false;
 
-    private int progPass0 = 0, progPass1 = 0, progPass2 = 0, progPass3 = 0;
+    private int progPass0 = 0, progPass0Cs = 0, progPass1 = 0, progPass2 = 0, progPass3 = 0;
+    private int bayerImgFmt = GLES30.GL_R16F;
+    private String pass0Mode = "FRAG_FALLBACK";
+    private int c0RawTex, c0LscTex, c0IsRaw10, c0CfaId, c0Bl, c0Wl, c0HasLsc, c0SubOrigin, c0SensorSize, c0SubSize;
     private int rawTex = 0, lscTex = 0, bayerLinTex = 0, rgbLinTex = 0, hlgOutTex = 0;
     private int fboBayer = 0, fboRgb = 0, fboHlg = 0;
     private int lscTexW = 0, lscTexH = 0;
 
     // Cached uniform locations
-    private int p0Mvp, p0RawTex, p0LscTex, p0IsRaw10, p0CfaId, p0Bl, p0Wl, p0HasLsc, p0SubOrigin, p0SensorSize;
+    private int p0Mvp, p0RawTex, p0LscTex, p0IsRaw10, p0CfaId, p0Bl, p0Wl, p0HasLsc, p0SubOrigin, p0SensorSize, p0SubSize;
     private int p1Mvp, p1BayerTex, p1LscTex, p1CfaId, p1Halo, p1HasLsc, p1CropOrigin, p1SensorSize, p1Wb, p1Ccm;
     private int p2Mvp, p2LinTex, p2TexelSize, p2ExpGain, p2ChromaNr, p2SatScale, p2Vibrance;
     private int p3Mvp, p3HlgTex;
@@ -670,6 +811,7 @@ public final class RawVideoGlPipeline {
                 int[] fbos = {fboBayer, fboRgb, fboHlg};
                 GLES30.glDeleteFramebuffers(fbos.length, fbos, 0);
                 if (progPass0 != 0) GLES30.glDeleteProgram(progPass0);
+                if (progPass0Cs != 0) GLES30.glDeleteProgram(progPass0Cs);
                 if (progPass1 != 0) GLES30.glDeleteProgram(progPass1);
                 if (progPass2 != 0) GLES30.glDeleteProgram(progPass2);
                 if (progPass3 != 0) GLES30.glDeleteProgram(progPass3);
@@ -757,22 +899,42 @@ public final class RawVideoGlPipeline {
             previewEglSurface = createWindowSurface(previewSurface, true);
         }
 
-        // Compile all 4 shader programs
-        progPass0 = buildProgram(FULLSCREEN_VERT, PASS0_UNPACK_FRAG);
-        progPass1 = buildProgram(FULLSCREEN_VERT, PASS1_DEMOSAIC_FRAG);
+        // Compile all shader programs (GLES 3.1 core r16ui Compute Pass 0 with frag fallback)
+        progPass0Cs = tryBuildComputeProgram(buildPass0ComputeShader());
+        if (progPass0Cs != 0) {
+            bayerImgFmt = GLES30.GL_RGBA16F;
+            pass0Mode = "CS_RGBA16F";
+            progPass0 = 0;
+            progPass1 = buildProgram(FULLSCREEN_VERT, buildPass1DemosaicShader(true));
+            c0RawTex = GLES30.glGetUniformLocation(progPass0Cs, "uRawTex");
+            c0LscTex = GLES30.glGetUniformLocation(progPass0Cs, "uLscTex");
+            c0IsRaw10 = GLES30.glGetUniformLocation(progPass0Cs, "uIsRaw10");
+            c0CfaId = GLES30.glGetUniformLocation(progPass0Cs, "uCfaId");
+            c0Bl = GLES30.glGetUniformLocation(progPass0Cs, "uBlackLevel");
+            c0Wl = GLES30.glGetUniformLocation(progPass0Cs, "uWhiteLevel");
+            c0HasLsc = GLES30.glGetUniformLocation(progPass0Cs, "uHasLsc");
+            c0SubOrigin = GLES30.glGetUniformLocation(progPass0Cs, "uSubOrigin");
+            c0SensorSize = GLES30.glGetUniformLocation(progPass0Cs, "uSensorSize");
+            c0SubSize = GLES30.glGetUniformLocation(progPass0Cs, "uSubSize");
+        } else {
+            bayerImgFmt = GLES30.GL_R16F;
+            pass0Mode = "FRAG_FALLBACK";
+            progPass0 = buildProgram(FULLSCREEN_VERT, PASS0_UNPACK_FRAG);
+            progPass1 = buildProgram(FULLSCREEN_VERT, buildPass1DemosaicShader(false));
+            p0Mvp = GLES30.glGetUniformLocation(progPass0, "uMvp");
+            p0RawTex = GLES30.glGetUniformLocation(progPass0, "uRawTex");
+            p0LscTex = GLES30.glGetUniformLocation(progPass0, "uLscTex");
+            p0IsRaw10 = GLES30.glGetUniformLocation(progPass0, "uIsRaw10");
+            p0CfaId = GLES30.glGetUniformLocation(progPass0, "uCfaId");
+            p0Bl = GLES30.glGetUniformLocation(progPass0, "uBlackLevel");
+            p0Wl = GLES30.glGetUniformLocation(progPass0, "uWhiteLevel");
+            p0HasLsc = GLES30.glGetUniformLocation(progPass0, "uHasLsc");
+            p0SubOrigin = GLES30.glGetUniformLocation(progPass0, "uSubOrigin");
+            p0SensorSize = GLES30.glGetUniformLocation(progPass0, "uSensorSize");
+            p0SubSize = GLES30.glGetUniformLocation(progPass0, "uSubSize");
+        }
         progPass2 = buildProgram(FULLSCREEN_VERT, PASS2_DEVELOP_HLG_FRAG);
         progPass3 = buildProgram(FULLSCREEN_VERT, PASS3_BLIT_FRAG);
-
-        p0Mvp = GLES30.glGetUniformLocation(progPass0, "uMvp");
-        p0RawTex = GLES30.glGetUniformLocation(progPass0, "uRawTex");
-        p0LscTex = GLES30.glGetUniformLocation(progPass0, "uLscTex");
-        p0IsRaw10 = GLES30.glGetUniformLocation(progPass0, "uIsRaw10");
-        p0CfaId = GLES30.glGetUniformLocation(progPass0, "uCfaId");
-        p0Bl = GLES30.glGetUniformLocation(progPass0, "uBlackLevel");
-        p0Wl = GLES30.glGetUniformLocation(progPass0, "uWhiteLevel");
-        p0HasLsc = GLES30.glGetUniformLocation(progPass0, "uHasLsc");
-        p0SubOrigin = GLES30.glGetUniformLocation(progPass0, "uSubOrigin");
-        p0SensorSize = GLES30.glGetUniformLocation(progPass0, "uSensorSize");
 
         p1Mvp = GLES30.glGetUniformLocation(progPass1, "uMvp");
         p1BayerTex = GLES30.glGetUniformLocation(progPass1, "uBayerTex");
@@ -820,11 +982,15 @@ public final class RawVideoGlPipeline {
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex);
         setTexLinearClamp();
 
-        // Pass 0 output: GL_R16F linear Bayer (subW x subH)
+        // Pass 0 output: immutable storage required by glBindImageTexture for Compute Shader
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, bayerLinTex);
         setTexNearestClamp();
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R16F,
-                subW, subH, 0, GLES30.GL_RED, GLES30.GL_HALF_FLOAT, null);
+        if (progPass0Cs != 0) {
+            GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, bayerImgFmt, subW / 2, subH / 2);
+        } else {
+            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R16F,
+                    subW, subH, 0, GLES30.GL_RED, GLES30.GL_HALF_FLOAT, null);
+        }
 
         // Pass 1 output: GL_RGBA16F Linear BT.2020 RGB (outW x outH)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rgbLinTex);
@@ -836,17 +1002,21 @@ public final class RawVideoGlPipeline {
         // eliminating the redundant 44MB 11MP hlgOutTex FBO + Pass 3 blit (saves 88.4 MB/frame bandwidth).
         int[] fbos = new int[2];
         GLES30.glGenFramebuffers(2, fbos, 0);
-        fboBayer = fbos[0];
+        fboBayer = (progPass0Cs == 0) ? fbos[0] : 0;
         fboRgb = fbos[1];
         fboHlg = 0;
 
-        attachFbo(fboBayer, bayerLinTex, "fboBayer(R16F)");
+        if (fboBayer != 0) {
+            attachFbo(fboBayer, bayerLinTex, "fboBayer(R16F)");
+        } else {
+            GLES30.glDeleteFramebuffers(1, fbos, 0);
+        }
         attachFbo(fboRgb, rgbLinTex, "fboRgb(RGBA16F)");
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
 
         Log.i(TAG, String.format(Locale.US,
-                "RAW_GL_INIT ok 10bit=%b hlgExt=%b fmt=%s raw=%dx%d crop=(%d,%d) sub=%dx%d out=%dx%d cfa=%d renderer=%s",
-                isTenBitConfig, hasHlgColorspaceExt, isRaw10 ? "RAW10" : "RAW16",
+                "RAW_GL_INIT ok 10bit=%b hlgExt=%b pass0=%s fmt=%s raw=%dx%d crop=(%d,%d) sub=%dx%d out=%dx%d cfa=%d renderer=%s",
+                isTenBitConfig, hasHlgColorspaceExt, pass0Mode, isRaw10 ? "RAW10" : "RAW16",
                 rawW, rawH, cropX, cropY, subW, subH, outW, outH, cfaId,
                 GLES30.glGetString(GLES30.GL_RENDERER)));
     }
@@ -876,15 +1046,16 @@ public final class RawVideoGlPipeline {
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex);
         int byteOffset = subY * rowStrideBytes + (isRaw10 ? ((subX / 4) * 5) : (subX * 2));
         if (byteOffset < 0 || byteOffset >= rawBuf.capacity()) return;
-        rawBuf.position(byteOffset);
+        ByteBuffer dup = rawBuf.duplicate();
+        dup.position(byteOffset);
         if (isRaw10) {
             GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, rowStrideBytes);
             GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, rawUploadW, subH,
-                    GLES30.GL_RED_INTEGER, GLES30.GL_UNSIGNED_BYTE, rawBuf);
+                    GLES30.GL_RED_INTEGER, GLES30.GL_UNSIGNED_BYTE, dup);
         } else {
             GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, rowStrideBytes / 2);
             GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, rawUploadW, subH,
-                    GLES30.GL_RED_INTEGER, GLES30.GL_UNSIGNED_SHORT, rawBuf);
+                    GLES30.GL_RED_INTEGER, GLES30.GL_UNSIGNED_SHORT, dup);
         }
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0);
 
@@ -904,25 +1075,47 @@ public final class RawVideoGlPipeline {
             }
         }
 
-        // Pass 0: Unpack + BLC + LSC -> bayerLinTex (subW x subH)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboBayer);
-        GLES30.glViewport(0, 0, subW, subH);
-        GLES30.glUseProgram(progPass0);
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex);
-        GLES30.glUniform1i(p0RawTex, 0);
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex);
-        GLES30.glUniform1i(p0LscTex, 1);
-        GLES30.glUniformMatrix4fv(p0Mvp, 1, false, identityMvp, 0);
-        GLES30.glUniform1i(p0IsRaw10, isRaw10 ? 1 : 0);
-        GLES30.glUniform1i(p0CfaId, cfaId);
-        GLES30.glUniform4f(p0Bl, bl[0], bl[1], bl[2], bl[3]);
-        GLES30.glUniform1f(p0Wl, whiteLevel);
-        GLES30.glUniform1i(p0HasLsc, hasLsc ? 1 : 0);
-        GLES30.glUniform2f(p0SubOrigin, subX, subY);
-        GLES30.glUniform2f(p0SensorSize, Math.max(1, rawW - 1), Math.max(1, rawH - 1));
-        drawQuad(texUnitBuf);
+        // Pass 0: Unpack + 8-nb DPC + LSC -> bayerLinTex (subW x subH)
+        if (progPass0Cs != 0) {
+            GLES30.glUseProgram(progPass0Cs);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex);
+            GLES30.glUniform1i(c0RawTex, 0);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex);
+            GLES30.glUniform1i(c0LscTex, 1);
+            GLES30.glUniform1i(c0IsRaw10, isRaw10 ? 1 : 0);
+            GLES30.glUniform1i(c0CfaId, cfaId);
+            GLES30.glUniform4f(c0Bl, bl[0], bl[1], bl[2], bl[3]);
+            GLES30.glUniform1f(c0Wl, whiteLevel);
+            GLES30.glUniform1i(c0HasLsc, hasLsc ? 1 : 0);
+            GLES30.glUniform2f(c0SubOrigin, subX, subY);
+            GLES30.glUniform2f(c0SensorSize, Math.max(1, rawW - 1), Math.max(1, rawH - 1));
+            GLES30.glUniform2i(c0SubSize, subW, subH);
+            GLES31.glBindImageTexture(0, bayerLinTex, 0, false, 0, GLES31.GL_WRITE_ONLY, bayerImgFmt);
+            GLES31.glDispatchCompute((subW / 2 + 7) / 8, (subH / 2 + 7) / 8, 1);
+            GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT);
+        } else {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboBayer);
+            GLES30.glViewport(0, 0, subW, subH);
+            GLES30.glUseProgram(progPass0);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex);
+            GLES30.glUniform1i(p0RawTex, 0);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex);
+            GLES30.glUniform1i(p0LscTex, 1);
+            GLES30.glUniformMatrix4fv(p0Mvp, 1, false, identityMvp, 0);
+            GLES30.glUniform1i(p0IsRaw10, isRaw10 ? 1 : 0);
+            GLES30.glUniform1i(p0CfaId, cfaId);
+            GLES30.glUniform4f(p0Bl, bl[0], bl[1], bl[2], bl[3]);
+            GLES30.glUniform1f(p0Wl, whiteLevel);
+            GLES30.glUniform1i(p0HasLsc, hasLsc ? 1 : 0);
+            GLES30.glUniform2f(p0SubOrigin, subX, subY);
+            GLES30.glUniform2f(p0SensorSize, Math.max(1, rawW - 1), Math.max(1, rawH - 1));
+            GLES30.glUniform2i(p0SubSize, subW, subH);
+            drawQuad(texUnitBuf);
+        }
 
         // Pass 1: Malvar 5x5 Demosaic + Highlight Recovery + WB_Cam->BT.2020 -> rgbLinTex (outW x outH)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboRgb);
@@ -1090,6 +1283,31 @@ public final class RawVideoGlPipeline {
             throw new RuntimeException("Shader compile failed: " + log);
         }
         return id;
+    }
+
+    private static int tryBuildComputeProgram(String csSrc) {
+        int cs = GLES30.glCreateShader(GLES31.GL_COMPUTE_SHADER);
+        if (cs == 0) return 0;
+        GLES30.glShaderSource(cs, csSrc);
+        GLES30.glCompileShader(cs);
+        int[] ok = new int[1];
+        GLES30.glGetShaderiv(cs, GLES30.GL_COMPILE_STATUS, ok, 0);
+        if (ok[0] == 0) {
+            Log.w(TAG, "Compute shader compile failed: " + GLES30.glGetShaderInfoLog(cs));
+            GLES30.glDeleteShader(cs);
+            return 0;
+        }
+        int p = GLES30.glCreateProgram();
+        GLES30.glAttachShader(p, cs);
+        GLES30.glLinkProgram(p);
+        GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, ok, 0);
+        GLES30.glDeleteShader(cs);
+        if (ok[0] == 0) {
+            Log.w(TAG, "Compute program link failed: " + GLES30.glGetProgramInfoLog(p));
+            GLES30.glDeleteProgram(p);
+            return 0;
+        }
+        return p;
     }
 
     private static int buildProgram(String vs, String fs) {

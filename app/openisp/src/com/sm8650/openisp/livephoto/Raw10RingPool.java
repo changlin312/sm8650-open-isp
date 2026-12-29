@@ -41,6 +41,7 @@ public final class Raw10RingPool {
         public float[] lscGains = null;
         public int lscW = 0;
         public int lscH = 0;
+        public boolean iszActive = false;
 
         int refCount = 0;
 
@@ -96,7 +97,8 @@ public final class Raw10RingPool {
             float[] cct9,
             float[] lscGains,
             int lscW,
-            int lscH) {
+            int lscH,
+            boolean iszActive) {
         final FrameSlot target;
         synchronized (lock) {
             if (released) return -1L;
@@ -165,6 +167,7 @@ public final class Raw10RingPool {
                 target.lscW = 0;
                 target.lscH = 0;
             }
+            target.iszActive = iszActive;
 
             synchronized (lock) {
                 if (released) {

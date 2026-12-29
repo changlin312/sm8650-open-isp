@@ -371,6 +371,8 @@ public final class Camera2Controller {
         this.pendingLogZoom = this.currentZoom;
         this.lastLoggedZoom = -1.0f;
         this.zoomSettleFrames = 0;
+        this.lastPreviewResult = null;
+        this.previewFrameCount = 0;
         if (camHandler == null) return;
 
         isSwitchingCamera = true;
@@ -420,6 +422,9 @@ public final class Camera2Controller {
         float clamped = clampZoom(zoom);
         this.displayZoom = CAM_UW.equals(cameraId) ? (UW_BASE_ZOOM * clamped) : clamped;
         if (Math.abs(clamped - this.currentZoom) < 0.002f) return;
+        if (Math.abs(clamped - this.currentZoom) >= 0.05f) {
+            this.previewFrameCount = 0;
+        }
         this.currentZoom = clamped;
         this.pendingLogZoom = clamped;
         this.zoomSettleFrames = 0;

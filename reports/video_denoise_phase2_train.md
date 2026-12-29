@@ -62,3 +62,19 @@ powershell -ExecutionPolicy Bypass -File scripts\qnn_export\run_video_denoise_be
   -CalibDir local_data\qnn_calib\video_denoise_c24_res_1080p_nhwc `
   -NumFrames 30
 ```
+
+---
+
+## 5. 止损结项纪要（2026-12-29）
+
+本项目已于阶段三完成后正式止损结项，终止第二阶段 v3 训练及所有 Open Gate NPU 视频降噪后续开发；录像与实况管线均恢复默认关闭 NPU 降噪（仅保留无副作用的 GLES 3.1 Compute `20×20` 共享内存 `PASS0` 同色 8 邻域 Bayer DPC 热像素修复）：
+
+1. **底层链路已 100% 验真**：
+   - `AHardwareBuffer` ↔ `EGLImageKHR` ↔ `QnnMem_register(ION)` 零拷贝（`AHB_ZERO_COPY`）工作正常，stride 严格对齐、零错行；
+   - 15 帧递归环零 DC 漂移（`prev_f15 mean = 84.61` vs `curr_f15 mean = 84.57`）；
+   - 真机输出与 PC PyTorch `c24_res_qat_best.pth` 数值完全一致（`f01 MAE = 0.00197`，`f15 MAE = 0.00194`，`q` 范围 `[38, 187]`，零负向饱和）。
+2. **止损核心原因**：
+   - 在真实 `enc=true` 4:3 Open Gate（`3840×2880` 11MP 180M HEVC Main10）负载下，即便 **`noNPU+noHF` 纯基线**冷机耗时也已达 **`25.19 ms`**、微热 **`29.87 ms`**（最大头为 `apply = 13.67–14.76 ms`），已无余量容纳 NPU（`5.6–6.3 ms`）及打包/显影带宽开销（`NPU+HF` 串行 `35.2–36.9 ms`，实录掉至 `28.6 fps`）；
+   - `11MP → 1080p` 面积比达 **`5.33×`**，单个 `1080p` 残差像素理论最多覆盖不到 **20%** 的独立高频噪声方差，投入产出比过低。
+3. **后续可选备忘（当前不执行）**：
+   - 若未来优化 Open Gate 裸录帧率或发热，应优先排查基线 `apply` 阶段编码器与预览重复执行完整显影的开销，而非引入 NPU。

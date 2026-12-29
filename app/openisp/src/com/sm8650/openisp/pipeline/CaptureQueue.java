@@ -123,8 +123,11 @@ public final class CaptureQueue {
     }
 
     public void setJpegQuality(int q) {
-        this.jpegQuality = Math.max(70, Math.min(100, q));
-        this.gainmapVerifiedOnce = false;
+        int newQ = Math.max(70, Math.min(100, q));
+        if (newQ != this.jpegQuality) {
+            this.jpegQuality = newQ;
+            this.gainmapVerifiedOnce = false;
+        }
     }
 
     public int getJpegQuality() {
@@ -401,7 +404,7 @@ public final class CaptureQueue {
                 }
 
                 boolean[] verifiedGm = new boolean[]{false};
-                float[] verifiedRatioMax = new float[]{1.0f};
+                float[] verifiedRatioMax = new float[]{-1.0f};
                 Uri[] savedUriHolder = new Uri[1];
                 String jpgName = saveJpegBytesToMediaStore(
                         baseName + ".jpg", encodedJpeg, hasHdrGainmap, verifiedGm, verifiedRatioMax, savedUriHolder);
@@ -415,18 +418,20 @@ public final class CaptureQueue {
                     dngMs = (System.nanoTime() - tDng0) / 1e6;
                 }
 
+                String verifiedRmaxStr = (verifiedRatioMax[0] >= 0.0f)
+                        ? String.format(Locale.US, "%.3f", verifiedRatioMax[0]) : "cached";
                 String logMsg = String.format(
                         Locale.US,
                         "OPENISP_SHOT_DONE cam=%s slot=%d zoom=%.1fx isz=%s dz=%.2f rot=%d frames=%d iso=%.0f boost=%.2f n_eff=%.3f " +
                                 "cl_alloc=%.1f upload=%.1f align=%.1f wiener=%.1f dl=%.1f " +
                                 "s2_wall=%.1f s2_npu=%.1f s3_dev=%.1f engine_total=%.1f jni_wall=%.1f " +
                                 "jpg_ms=%.1f jpg_q=%d yuv=%s dng_ms=%.1f out=%dx%d gm=%dx%d ratioMax=%.3f headroom=%.2fEV " +
-                                "verified_gm=%s verified_rmax=%.3f jpg=%s dng=%s",
+                                "verified_gm=%s verified_rmax=%s jpg=%s dng=%s",
                         job.cameraId, job.profileSlot, job.displayZoom, job.iszActive, job.digitalCropZoom, job.orientationDeg, job.frameBuffers.length, job.iso, job.postRawBoost, outTimings[9],
                         outTimings[0], outTimings[1], outTimings[2], outTimings[3], outTimings[4],
                         outTimings[5], outTimings[6], outTimings[7], outTimings[8], jniWallMs,
                         jpgMs, jpegQuality, isYuv420, dngMs, sdrW, sdrH, gmW, gmH, gmRatioMax, gmHeadroomStops,
-                        verifiedGm[0], verifiedRatioMax[0], jpgName, dngName);
+                        verifiedGm[0], verifiedRmaxStr, jpgName, dngName);
                 Log.i(TAG, logMsg);
                 if (listener != null) {
                     String uiSummary = String.format(
@@ -498,7 +503,7 @@ public final class CaptureQueue {
             }
 
             boolean[] verifiedGm = new boolean[]{false};
-            float[] verifiedRatioMax = new float[]{1.0f};
+            float[] verifiedRatioMax = new float[]{-1.0f};
             Uri[] savedUriHolder = new Uri[1];
             String jpgName = saveJpegToMediaStore(
                     baseName + ".jpg", bmp, hasHdrGainmap, job, verifiedGm, verifiedRatioMax, savedUriHolder);
@@ -515,18 +520,20 @@ public final class CaptureQueue {
                 dngMs = (System.nanoTime() - tDng0) / 1e6;
             }
 
+            String verifiedRmaxStr = (verifiedRatioMax[0] >= 0.0f)
+                    ? String.format(Locale.US, "%.3f", verifiedRatioMax[0]) : "cached";
             String logMsg = String.format(
                     Locale.US,
                     "OPENISP_SHOT_DONE cam=%s slot=%d zoom=%.1fx isz=%s dz=%.2f rot=%d frames=%d iso=%.0f boost=%.2f n_eff=%.3f " +
                             "cl_alloc=%.1f upload=%.1f align=%.1f wiener=%.1f dl=%.1f " +
                             "s2_wall=%.1f s2_npu=%.1f s3_dev=%.1f engine_total=%.1f jni_wall=%.1f " +
                             "jpg_ms=%.1f jpg_q=%d dng_ms=%.1f out=%dx%d gm=%dx%d ratioMax=%.3f headroom=%.2fEV " +
-                            "verified_gm=%s verified_rmax=%.3f jpg=%s dng=%s",
+                            "verified_gm=%s verified_rmax=%s jpg=%s dng=%s",
                     job.cameraId, job.profileSlot, job.displayZoom, job.iszActive, job.digitalCropZoom, job.orientationDeg, job.frameBuffers.length, job.iso, job.postRawBoost, outTimings[9],
                     outTimings[0], outTimings[1], outTimings[2], outTimings[3], outTimings[4],
                     outTimings[5], outTimings[6], outTimings[7], outTimings[8], jniWallMs,
                     jpgMs, jpegQuality, dngMs, sdrW, sdrH, gmW, gmH, gmRatioMax, gmHeadroomStops,
-                    verifiedGm[0], verifiedRatioMax[0], jpgName, dngName);
+                    verifiedGm[0], verifiedRmaxStr, jpgName, dngName);
             Log.i(TAG, logMsg);
 
             String uiSummary = String.format(

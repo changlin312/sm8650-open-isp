@@ -35,7 +35,7 @@ public final class OpenIspSettings {
     public static final boolean DEFAULT_MFSR_15X      = true;
     public static final float   DEFAULT_HDR_HEADROOM  = 2.3f;
     public static final int     DEFAULT_WB_MODE       = 0;     // 0=自然, 1=还原
-    public static final float   DEFAULT_WB_STRENGTH   = 0.55f; // [0.00, 1.00], step 0.05
+    public static final float   DEFAULT_WB_STRENGTH   = 0.50f; // [0.00, 1.00], step 0.05
     public static final float   DEFAULT_VIBRANCE      = 0.40f; // [0.00, 1.00], step 0.05
     public static final int     DEFAULT_EXP_POLICY    = 0;     // 0=全局ROI, 1=旧基线
     public static final int     DEFAULT_BURST_FRAMES  = 0;     // 0=自动(4/6/8f), 4, 6, 8
@@ -44,7 +44,7 @@ public final class OpenIspSettings {
     public static final boolean DEFAULT_SHOW_LEVEL    = true;
     public static final int     DEFAULT_VIDEO_BITRATE = 180;   // Mbps [20..240]
     public static final boolean DEFAULT_VIDEO_EIS     = false; // false=Pure OIS (zero crop), true=OIS+EIS
-    public static final boolean DEFAULT_VIDEO_NPU_DENOISE = true;
+    public static final boolean DEFAULT_VIDEO_NPU_DENOISE = false;
     public static final int     DEFAULT_GALLERY_APP   = GALLERY_GOOGLE_PHOTOS; // 0=Google Photos, 1=System Gallery
 
     private OpenIspSettings() {}
@@ -214,6 +214,7 @@ public final class OpenIspSettings {
                 .putBoolean(KEY_SHOW_LEVEL, DEFAULT_SHOW_LEVEL)
                 .putInt(KEY_VIDEO_BITRATE, DEFAULT_VIDEO_BITRATE)
                 .putBoolean(KEY_VIDEO_EIS, DEFAULT_VIDEO_EIS)
+                .putBoolean(KEY_VIDEO_NPU_DENOISE, DEFAULT_VIDEO_NPU_DENOISE)
                 .putInt(KEY_GALLERY_APP, DEFAULT_GALLERY_APP)
                 .apply();
     }
