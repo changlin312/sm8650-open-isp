@@ -627,7 +627,7 @@ public final class Camera2Controller {
                 try { rawReader.close(); } catch (Exception ignored) {}
             }
             rawReader = ImageReader.newInstance(rawSize.getWidth(), rawSize.getHeight(),
-                    ImageFormat.RAW_SENSOR, 14);
+                    ImageFormat.RAW_SENSOR, 18);
             rawReader.setOnImageAvailableListener(onRawAvailable, camHandler);
 
             if (yuvStatsReader != null) {
@@ -1177,31 +1177,37 @@ public final class Camera2Controller {
                 }
             }
 
-            // Pair with repeating RAW_SENSOR preview frame for unified 10-bit HLG10 GPU viewfinder
-            if (!isCapturingBurst) {
-                Long ts = result.get(CaptureResult.SENSOR_TIMESTAMP);
-                if (ts != null) {
-                    Image img = pendingPreviewImages.remove(ts);
-                    if (img != null) {
-                        dispatchPreviewRawFrame(img, result);
-                    } else {
-                        pendingPreviewResults.put(ts, result);
-                        evictStalePreviewPending();
-                    }
+            // Pair with repeating RAW_SENSOR preview frame for unified 10-bit HLG10 GPU viewfinder.
+            // Keep preview alive across burst captures by routing strictly on SENSOR_TIMESTAMP.
+            Long ts = result.get(CaptureResult.SENSOR_TIMESTAMP);
+            if (ts != null) {
+                Image img = pendingPreviewImages.remove(ts);
+                if (img != null) {
+                    dispatchPreviewRawFrame(img, result);
+                } else {
+                    pendingPreviewResults.put(ts, result);
+                    evictStalePreviewPending();
                 }
             }
         }
     };
 
     private void dispatchPreviewRawFrame(Image img, TotalCaptureResult res) {
+        Image.Plane[] planes = img.getPlanes();
+        if (planes == null || planes.length == 0) {
+            img.close();
+            return;
+        }
+        dispatchPreviewRawBuffer(planes[0].getBuffer(), planes[0].getRowStride(),
+                img.getTimestamp(), res, 1.0f, img::close);
+    }
+
+    private void dispatchPreviewRawBuffer(ByteBuffer rawBuf, int rowStride, long tsNs,
+                                          TotalCaptureResult res, float extraExposureGain,
+                                          Runnable onDone) {
         synchronized (previewDispatchLock) {
-            if (previewGl == null || isCapturingBurst) {
-                img.close();
-                return;
-            }
-            Image.Plane[] planes = img.getPlanes();
-            if (planes == null || planes.length == 0) {
-                img.close();
+            if (previewGl == null) {
+                if (onDone != null) onDone.run();
                 return;
             }
 
@@ -1286,15 +1292,16 @@ public final class Camera2Controller {
 
             float isoLog = (float) (Math.log(Math.max(100.0, iso) / 100.0) / Math.log(2.0));
             float chromaNr = Math.max(0.20f, Math.min(0.75f, 0.20f + 0.11f * isoLog));
+            float expGain = 0.56f * Math.max(0.5f, Math.min(4.0f, extraExposureGain));
             boolean accepted = previewGl.submitRawFrame(
-                    planes[0].getBuffer(), planes[0].getRowStride(), img.getTimestamp(),
+                    rawBuf, rowStride, tsNs,
                     previewBlRggb, staticWhiteLevel,
                     previewColorParams.wbGains, previewColorParams.camToBt2020,
                     lscBuf, lscW, lscH,
-                    0.56f, chromaNr, 1.00f,
-                    img::close);
-            if (!accepted) {
-                img.close();
+                    expGain, chromaNr, 1.00f,
+                    onDone);
+            if (!accepted && onDone != null) {
+                onDone.run();
             }
         }
     }
@@ -1310,10 +1317,11 @@ public final class Camera2Controller {
     }
 
     private void evictStalePreviewPending() {
-        while (pendingPreviewImages.size() > 3) {
+        int maxPending = isCapturingBurst ? 14 : 6;
+        while (pendingPreviewImages.size() > maxPending) {
             evictOldestPreviewImage();
         }
-        if (pendingPreviewResults.size() > 8) {
+        if (pendingPreviewResults.size() > 16) {
             long oldest = Long.MAX_VALUE;
             for (Long k : pendingPreviewResults.keySet()) if (k < oldest) oldest = k;
             pendingPreviewResults.remove(oldest);
@@ -1624,8 +1632,6 @@ public final class Camera2Controller {
         }
 
         isCapturingBurst = true;
-        try { captureSession.stopRepeating(); } catch (Exception ignored) {}
-        clearPreviewPending();
         synchronized (burstLock) {
             for (Image img : pendingImages.values()) {
                 try { img.close(); } catch (Exception ignored) {}
@@ -1713,10 +1719,21 @@ public final class Camera2Controller {
                         CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
                 reqs.add(b.build());
             }
-            captureSession.captureBurst(reqs, burstCallback, camHandler);
+            final List<CaptureRequest> burstReqs = reqs;
+            final CameraCaptureSession sess = captureSession;
+            camHandler.post(() -> {
+                try {
+                    sess.captureBurst(burstReqs, burstCallback, camHandler);
+                } catch (Exception e) {
+                    Log.e(TAG, "captureBurst failed on camHandler", e);
+                    isCapturingBurst = false;
+                    startPreviewRepeating();
+                    listener.onBurstCaptureFailed("captureBurst failed: " + e.getMessage());
+                }
+            });
             return true;
         } catch (Exception e) {
-            Log.e(TAG, "captureBurst failed", e);
+            Log.e(TAG, "captureBurst build failed", e);
             isCapturingBurst = false;
             startPreviewRepeating();
             listener.onBurstCaptureFailed("captureBurst failed: " + e.getMessage());
@@ -1733,8 +1750,16 @@ public final class Camera2Controller {
                 checkBurstReady();
                 return;
             }
-            pendingResults.put(ts, result);
-            tryDrainPaired(ts);
+            Image img = pendingPreviewImages.remove(ts);
+            if (img != null) {
+                final int idx;
+                synchronized (burstLock) {
+                    idx = dispatchedFrames++;
+                }
+                copyHandler.post(() -> copyAndCloseFrame(idx, img, result));
+            } else {
+                pendingResults.put(ts, result);
+            }
         }
 
         @Override
@@ -1762,19 +1787,23 @@ public final class Camera2Controller {
             return;
         }
         if (img == null) return;
-        if (!isCapturingBurst) {
-            long ts = img.getTimestamp();
-            TotalCaptureResult res = pendingPreviewResults.remove(ts);
-            if (res != null) {
-                dispatchPreviewRawFrame(img, res);
-            } else {
-                pendingPreviewImages.put(ts, img);
-                evictStalePreviewPending();
+        long ts = img.getTimestamp();
+        TotalCaptureResult burstRes = pendingResults.remove(ts);
+        if (burstRes != null) {
+            final int idx;
+            synchronized (burstLock) {
+                idx = dispatchedFrames++;
             }
+            copyHandler.post(() -> copyAndCloseFrame(idx, img, burstRes));
             return;
         }
-        pendingImages.put(img.getTimestamp(), img);
-        tryDrainPaired(img.getTimestamp());
+        TotalCaptureResult prevRes = pendingPreviewResults.remove(ts);
+        if (prevRes != null) {
+            dispatchPreviewRawFrame(img, prevRes);
+            return;
+        }
+        pendingPreviewImages.put(ts, img);
+        evictStalePreviewPending();
     };
 
     private void tryDrainPaired(long ts) {
@@ -1795,7 +1824,12 @@ public final class Camera2Controller {
     }
 
     private void copyAndCloseFrame(int idx, Image img, TotalCaptureResult res) {
+        ByteBuffer previewDup = null;
+        int previewStride = 0;
+        float previewEttrGain = 1.0f;
+        long frameTsNs = 0L;
         try {
+            frameTsNs = img.getTimestamp();
             int w = img.getWidth();
             int h = img.getHeight();
             Image.Plane plane = img.getPlanes()[0];
@@ -1820,6 +1854,9 @@ public final class Camera2Controller {
                 }
             }
             dst.flip();
+
+            previewDup = dst.duplicate();
+            previewStride = tightRowBytes;
 
             byte[] dngTpl = null;
             if (idx == 0 && burstSaveDng) {
@@ -1938,6 +1975,9 @@ public final class Camera2Controller {
                     }
                     burstDngTemplate = dngTpl;
                 }
+                if (previewDup != null) {
+                    previewEttrGain = burstEttrGain;
+                }
                 copiedFrames++;
             }
         } catch (Throwable t) {
@@ -1945,6 +1985,9 @@ public final class Camera2Controller {
             synchronized (burstLock) { failedFrames++; }
         } finally {
             img.close();
+            if (previewDup != null) {
+                dispatchPreviewRawBuffer(previewDup, previewStride, frameTsNs, res, previewEttrGain, null);
+            }
             checkBurstReady();
         }
     }
@@ -2023,10 +2066,8 @@ public final class Camera2Controller {
         if (job != null) {
             Log.i(TAG, String.format(Locale.US, "OPENISP_BURST_COPIED frames=%d failed=%d capture_copy_ms=%d",
                     job.frameBuffers.length, failed, captureMs));
-            startPreviewRepeating();
             listener.onBurstReady(job);
         } else {
-            startPreviewRepeating();
             listener.onBurstCaptureFailed("All burst frames failed");
         }
     }
