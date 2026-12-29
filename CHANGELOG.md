@@ -4,6 +4,16 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
 
 ## [Unreleased]
 
+### Added & Improved (`perf/stage2-neon-and-merge-ocl` & `fix/viewfinder-shutter-smoothness` — 1.0s E2E Engine & Smooth Viewfinder)
+- **Stage-2 ARM64 NEON + 4-Thread Pool (`5c5fe07`, [bayer_tiler.cpp](engine/core/bayer_tiler.cpp))**:
+  - Vectorized `unpack_jdd_nchw_u16_and_accumulate` and `finalize_and_blend_jdd_rgb` with ARM64 NEON and a persistent 4-thread pool pinned to A720 perf cores (`cpu2-5`, yielding Prime `cpu7` to UI/RenderThread/HAL). `[TEST 25]` `acc_err=0.0`, `blend_err=2.09e-7` (`25/25 PASS`).
+- **OpenCL Merge Profiling, UMA Zero-Copy & Adreno 750 FP16 (`2907069`, `fa9ec51`, [hdrplus_kernels.cl.h](engine/gpu/hdrplus_kernels.cl.h), [hdrplus_opencl.cpp](engine/gpu/hdrplus_opencl.cpp))**:
+  - Added `--cl-profile` (`CL_QUEUE_PROFILING_ENABLE`), 2-slot `CL_MEM_ALLOC_HOST_PTR` ping-pong input mapping, and removed redundant mid-pipeline `clFinish` (bit-exact vs P0).
+  - Upgraded merge buffers to `half`, Wiener FFT regs/smem to `half2` with separable phase table (FP32 `acc`/`wsum` preserved), and split `coarse`/`fine` `half4` pyramid align (`align` 4 levels `311.0 → 87.7 ms`, **3.54×**; GPU total `751.2 → 494.6 ms`; `merge_ms` `1297.9 → 657.3 ms`; RAW PSNR **`82.40 dB`** on `night`, **`79.07 dB`** on `isz21`).
+  - **Real in-App Meizu 21 27MP 8-frame shot (`OPENISP_SHOT_DONE`)**: Stage 1 `516.2 ms` + Stage 2 `297.4 ms` + Stage 3 `193.4 ms` = **`engine_total 1007.1 ms`** (`~1.10 s` incl. `89.8 ms` JPEG encode).
+- **Viewfinder Stutter Elimination (`5241d65`, [Camera2Controller.java](app/openisp/src/com/sm8650/openisp/camera/Camera2Controller.java), [LiveVideoGlPipeline.java](app/openisp/src/com/sm8650/openisp/livephoto/LiveVideoGlPipeline.java), [hdrplus_opencl.cpp](engine/gpu/hdrplus_opencl.cpp))**:
+  - Enabled `EGL_CONTEXT_PRIORITY_HIGH_IMG` (`prioHigh=true`) on `LiveVideoGlPipeline`, added `cl_khr_priority_hints` query/fallback in OpenCL (`prioLow=0` on current Adreno 750 driver), fed all 8 burst frames zero-copy to `previewGl` with `burstEttrGain` compensation, and split `wiener_32x32` into **8 tile-row sub-dispatches** (`32 calls × 11.89 ms`, `+6.95 ms` total, **BIT-EXACT**). Full report: [perf_stage2_neon_and_merge_ocl.md](reports/perf_stage2_neon_and_merge_ocl.md).
+
 ### Added & Improved (`feat/isz-v2-and-live-video-zoom`)
 - **Full EXIF Lens & Focal Metadata** ([uhdr_jpeg_encoder.cpp](engine/develop/uhdr_jpeg_encoder.cpp), [openisp_jni.cpp](app/openisp/jni/openisp_jni.cpp), [CaptureQueue.java](app/openisp/src/com/sm8650/openisp/pipeline/CaptureQueue.java)):
   - Added hardware `FocalLength` (`0x920A`), `FNumber` (`0x829D`), `FocalLengthIn35mmFilm` (`0xA405`, `23mm` main base / `15mm` UW / `25mm` front scaled by zoom), and `LensModel` (`0xA434`) to native Ultra HDR EXIF output.

@@ -43,13 +43,15 @@
 | **M5** | IQ 专项 Q1–Q4 & 27MP MFSR & P0–P2 精调 | `PMRID_HP3_ISZ_v1`、高光重建+紫边消除、EV100 Auto-ETTR、27MP MFSR、空间 $N_{\text{eff}}(x,y)$ + ELD SNR 融合、8 邻域 DPC、Stage-3 软肩/夜景反差保护与 JPEG Q92 | 已完成（`v1.1.0`） |
 | **M5+** | 全局测光曝光、自然氛围白平衡与零裁剪边缘去杂色 | 纯全局 ROI 锚定测光、CIE 1960 `tanh` 自然白平衡 + 氛围强度滑块、Stage-1/3 零裁剪边缘杂色根治、`mochi-compose` 哈苏 UI 重构 | 已完成（`v1.2.0`–`v1.4.1`） |
 | **M6** | 4:3 Open Gate RAW 视频、10-bit HLG10 实况照片与 Color Science v4.0 | 4:3 Open Gate 10-bit HLG10 RAW-to-GPU 视频、Android Motion Photo v2 实况（12MP Ultra HDR + 2560×1920 HLG10 HEVC `<10 MB` + 30fps 零掉帧重叠连拍）、三模式统一 HLG10 预览、全局保色相 Vibrance 与 v4.0 木纹/青蓝定标 | 已完成（`v1.5.0`） |
-| **M7** | App & 引擎性能专项优化 | 全量 GPU OpenCL Stage-3（RCD+Defringe+FCS+MFSR+HNCS，27MP 8 帧引擎冷启动 `3.70s → 1.66s` / `2.2×`）、OpenCL 二进制缓存（`36 ms`）与异步预分配（`cl_alloc=0 ms`）、拍照半分辨率预览（4× 省带宽）、视频/实况 Pass 2 直出与独立起录线程（4:3 Open Gate 首秒 `31/30fps`、`GPU 4.9ms`、`0 drop`）、192MB 内存池修复与切模式异步化 | 已完成（**当前 `main` `v1.6.0`**） |
-| **M8** | Phase 3C 胶片模拟（`SpectraLab`） | Halation / Bloom + 3D `.cube` LUT + 亮度加权胶片颗粒 + 暗角 | 规划中 |
+| **M7** | App & 引擎性能专项优化 | 全量 GPU OpenCL Stage-3（RCD+Defringe+FCS+MFSR+HNCS，27MP 8 帧引擎冷启动 `3.70s → 1.66s` / `2.2×`）、OpenCL 二进制缓存（`36 ms`）与异步预分配（`cl_alloc=0 ms`）、拍照半分辨率预览（4× 省带宽）、视频/实况 Pass 2 直出与独立起录线程（4:3 Open Gate 首秒 `31/30fps`、`GPU 4.9ms`、`0 drop`）、192MB 内存池修复与切模式异步化 | 已完成（`v1.6.0`） |
+| **M7+** | JDD-v2 + 端到端 1.0s 性能优化与取景框流畅度 | Stage-2 ARM64 NEON + 4T（绑核 `cpu2-5` 让出 `cpu7`）、OpenCL UMA 零拷贝 + Adreno 750 `half`/`half2`/`half4`（align `3.54×`、PSNR `82.40 dB`）、27MP 实拍 **`engine_total = 1007.1 ms`**；EGL 高优先级 + 8 帧连拍零拷贝喂 `previewGl` + `wiener_32x32` 8 分片（单次 `11.89 ms`，Bit-Exact） | 已完成（**当前 `main`**） |
+| **M8** | 实时视频降噪 / `SpectraLab` 胶片模拟 | SM8650 HTP v75 实时视频降噪（`exp/npu-video-denoise`）；Halation / Bloom + 3D `.cube` LUT + 颗粒 + 暗角 | 进行中 / 规划中 |
 
 ---
 
 ## 关键报告链接
 
+- 性能与取景框流畅度专项（P0 NEON+4T / P1-P2 OpenCL `half` / 8 分片防卡顿）：[reports/perf_stage2_neon_and_merge_ocl.md](reports/perf_stage2_neon_and_merge_ocl.md)
 - 基础画质专项（Q1–Q4、27MP、P0–P2 自适应精调 & 全局测光/自然白平衡）：
   - 全局主体锚定测光与人眼色适应自然白平衡：[reports/global_metering_atmosphere_wb.md](reports/global_metering_atmosphere_wb.md) · 规范：[docs/02-global-metering-atmosphere-wb.md](docs/02-global-metering-atmosphere-wb.md)
   - P0 空间 $N_{\text{eff}}(x,y)$ + ELD 信噪比统一驱动降噪：[reports/iq_p0_spatial_neff_snr_blend.md](reports/iq_p0_spatial_neff_snr_blend.md)
