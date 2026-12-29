@@ -1,6 +1,7 @@
 package com.sm8650.openisp.ui
 
 import android.graphics.Bitmap
+import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -24,11 +25,15 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -36,6 +41,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -49,6 +55,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,7 +68,11 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -74,12 +85,19 @@ import com.sm8650.openisp.camera.ExposureControlState
 import com.sm8650.openisp.ui.theme.OpenIspPalette
 import com.sm8650.openisp.ui.theme.OpenIspTheme
 import kotlinx.collections.immutable.persistentListOf
+import ui.feice.mochi.basic.MochiButton
+import ui.feice.mochi.basic.MochiButtonStyle
+import ui.feice.mochi.basic.MochiChip
+import ui.feice.mochi.basic.MochiIconButton
 import ui.feice.mochi.basic.MochiSegmentedControl
+import ui.feice.mochi.basic.MochiSegmentedDefaults
 import ui.feice.mochi.basic.MochiSlider
 import ui.feice.mochi.icons.MochiLucideIcon
+import ui.feice.mochi.theme.MochiTheme
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ln
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 class CameraUiState {
@@ -185,7 +203,7 @@ private fun CameraScreen(
     state: CameraUiState,
     callbacks: CameraUiCallbacks,
 ) {
-    var showZoomRail by remember { mutableStateOf(false) }
+    var draggingZoomText by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = Modifier
@@ -272,7 +290,21 @@ private fun CameraScreen(
         }
 
         // ================= Calm Telemetry / Engineering HUD =================
-        TelemetryStrip(state = state)
+        val isFrontCam = Camera2Controller.CAM_FRONT == state.activeCameraId
+        val isUwCam = !isFrontCam && Camera2Controller.CAM_UW == state.activeCameraId
+        val zCur = state.currentZoom
+        val isAtExactPreset = if (isFrontCam) {
+            abs(zCur - 1.0f) <= 0.05f || abs(zCur - 1.5f) <= 0.05f || abs(zCur - 2.0f) <= 0.05f
+        } else {
+            (isUwCam && zCur <= 1.05f) ||
+                (!isUwCam && (abs(zCur - 1.0f) <= 0.05f || abs(zCur - 2.0f) <= 0.05f || abs(zCur - 5.0f) <= 0.05f))
+        }
+        val topRightZoomText = draggingZoomText ?: if (!isAtExactPreset) {
+            String.format(Locale.US, "%.1f×", zCur)
+        } else {
+            null
+        }
+        TelemetryStrip(state = state, draggingZoomText = topRightZoomText)
 
         // ================= Bottom Control Deck =================
         Column(
@@ -282,32 +314,12 @@ private fun CameraScreen(
                 .padding(horizontal = 14.dp, vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // 1. Focal length segmented capsule + live zoom badge
+            // 1. Unified focal length capsule: tap preset or slide continuously
             LensControlRow(
                 state = state,
-                showZoomRail = showZoomRail,
-                onToggleZoomRail = { showZoomRail = !showZoomRail },
                 callbacks = callbacks,
+                onDraggingZoomTextChanged = { draggingZoomText = it },
             )
-
-            // Optional expandable continuous zoom rail
-            AnimatedVisibility(
-                visible = showZoomRail,
-                enter = expandVertically(spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
-                exit = shrinkVertically() + fadeOut(),
-            ) {
-                val ratio = (state.maxZoom / state.minZoom.coerceAtLeast(0.1f)).coerceAtLeast(1.01f)
-                val norm = (ln((state.currentZoom.coerceAtLeast(state.minZoom) / state.minZoom.coerceAtLeast(0.1f)).toDouble())
-                        / ln(ratio.toDouble())).toFloat().coerceIn(0f, 1f)
-                MochiSlider(
-                    value = norm,
-                    onValueChange = { callbacks.onZoomNormalizedChanged(it) },
-                    valueRange = 0f..1f,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp, bottom = 2.dp),
-                )
-            }
 
             Spacer(modifier = Modifier.height(8.dp))
 
@@ -455,15 +467,16 @@ private fun TopCameraBar(
             }
         }
 
-        // Crisp Lucide settings gear button (zero emoji)
-        BounceCircleButton(
-            size = 34.dp,
+        // Crisp Lucide settings button using genuine mochi-compose dark Tonal style
+        MochiIconButton(
             onClick = callbacks::onOpenSettings,
+            style = MochiButtonStyle.Tonal,
+            size = 36.dp,
         ) {
             MochiLucideIcon(
                 name = "settings",
                 modifier = Modifier.size(18.dp),
-                tint = TextPrimary,
+                tint = MochiTheme.colorScheme.onSurface,
             )
         }
     }
@@ -475,46 +488,11 @@ private fun TopChip(
     active: Boolean,
     onClick: () -> Unit,
 ) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.93f else 1f,
-        animationSpec = spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMedium),
-        label = "chipScale",
+    MochiChip(
+        label = label,
+        selected = active,
+        onClick = onClick,
     )
-    Row(
-        modifier = Modifier
-            .scale(scale)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (active) SurfacePillActive else SurfacePill)
-            .border(
-                width = 1.dp,
-                color = if (active) OpenIspPalette.HasselbladOrange.copy(alpha = 0.85f) else BorderSubtle,
-                shape = RoundedCornerShape(10.dp),
-            )
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        if (active) {
-            Box(
-                modifier = Modifier
-                    .size(5.dp)
-                    .clip(CircleShape)
-                    .background(OpenIspPalette.HasselbladOrange),
-            )
-        }
-        BasicText(
-            text = label,
-            style = TextStyle(
-                color = if (active) TextPrimary else TextMuted,
-                fontSize = 11.5.sp,
-                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                fontFeatureSettings = "tnum",
-            ),
-        )
-    }
 }
 
 @Composable
@@ -541,15 +519,17 @@ private fun ViewfinderFrameMarks(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun TelemetryStrip(state: CameraUiState) {
+private fun TelemetryStrip(
+    state: CameraUiState,
+    draggingZoomText: String? = null,
+) {
     val text = if (state.showEngHud) {
         state.engHudLine
     } else {
         val focal = when {
-            Camera2Controller.CAM_UW == state.activeCameraId -> "15mm"
+            Camera2Controller.CAM_UW == state.activeCameraId -> "${(15f * state.currentZoom).roundToInt()}mm"
             Camera2Controller.CAM_FRONT == state.activeCameraId -> "FRONT"
-            state.currentZoom >= 1.95f -> "${(23f * state.currentZoom).roundToInt()}mm"
-            else -> "23mm"
+            else -> "${(23f * state.currentZoom).roundToInt()}mm"
         }
         val iso = if (state.isoLocked) state.manualIso else state.liveIso
         val exp = if (state.shutterLocked) state.manualExpNs else state.liveExpNs
@@ -583,119 +563,294 @@ private fun TelemetryStrip(state: CameraUiState) {
         1.0f
     }
 
-    Row(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .background(Color(0xFF0E0E10))
             .padding(horizontal = 12.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
     ) {
-        // Non-blocking camera-body status LED indicator
         Row(
+            modifier = Modifier.align(Alignment.Center),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.Center,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(ledColor.copy(alpha = dotAlpha)),
-            )
-            if (ledLabel.isNotEmpty()) {
-                BasicText(
-                    text = ledLabel,
-                    style = TextStyle(
-                        color = ledColor,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                    ),
+            // Non-blocking camera-body status LED indicator
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(ledColor.copy(alpha = dotAlpha)),
                 )
+                if (ledLabel.isNotEmpty()) {
+                    BasicText(
+                        text = ledLabel,
+                        style = TextStyle(
+                            color = ledColor,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                        ),
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            BasicText(
+                text = text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = TextStyle(
+                    color = Color(0xFFA0A3AC),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontFeatureSettings = "tnum",
+                ),
+            )
+        }
+        if (draggingZoomText != null) {
+            BasicText(
+                text = draggingZoomText,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 2.dp),
+                style = TextStyle(
+                    color = OpenIspPalette.HasselbladOrange,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    fontFeatureSettings = "tnum",
+                ),
+            )
+        }
+    }
+}
+
+private fun lerpLog(a: Float, b: Float, t: Float): Float {
+    val safeA = a.coerceAtLeast(0.01f).toDouble()
+    val safeB = b.coerceAtLeast(safeA.toFloat()).toDouble()
+    return (safeA * (safeB / safeA).pow(t.coerceIn(0f, 1f).toDouble())).toFloat()
+}
+
+private fun posToZoom(pos: Float, isFront: Boolean, minZ: Float, maxZ: Float): Float {
+    val p = pos.coerceIn(0f, 1f)
+    val z = if (isFront) {
+        when {
+            p <= 1f / 6f -> 1.0f
+            p <= 0.5f -> lerpLog(1.0f, 1.5f, (p - 1f / 6f) / (1f / 3f))
+            p <= 5f / 6f -> lerpLog(1.5f, 2.0f, (p - 0.5f) / (1f / 3f))
+            else -> lerpLog(2.0f, maxZ.coerceAtLeast(2.0f), (p - 5f / 6f) / (1f / 6f))
+        }
+    } else {
+        when {
+            p <= 0.375f -> 1.0f
+            p <= 0.625f -> lerpLog(1.0f, 2.0f, (p - 0.375f) / 0.25f)
+            p <= 0.875f -> lerpLog(2.0f, 5.0f, (p - 0.625f) / 0.25f)
+            else -> lerpLog(5.0f, maxZ.coerceAtLeast(5.0f), (p - 0.875f) / 0.125f)
+        }
+    }
+    return z.coerceIn(minZ, maxZ)
+}
+
+private fun zoomToPos(zoom: Float, isFront: Boolean, isUw: Boolean, minZ: Float, maxZ: Float): Float {
+    val z = zoom.coerceIn(minZ, maxZ).toDouble()
+    val p = if (isFront) {
+        when {
+            z <= 1.0 -> 1.0 / 6.0
+            z <= 1.5 -> 1.0 / 6.0 + (1.0 / 3.0) * (ln(z) / ln(1.5))
+            z <= 2.0 -> 0.5 + (1.0 / 3.0) * (ln(z / 1.5) / ln(2.0 / 1.5))
+            else -> {
+                val top = maxZ.coerceAtLeast(2.01f).toDouble()
+                5.0 / 6.0 + (1.0 / 6.0) * (ln(z / 2.0) / ln(top / 2.0))
             }
         }
-        Spacer(modifier = Modifier.width(8.dp))
-        BasicText(
-            text = text,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            style = TextStyle(
-                color = Color(0xFFA0A3AC),
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                fontFeatureSettings = "tnum",
-            ),
-        )
+    } else {
+        when {
+            isUw -> 0.125
+            z <= 1.0 -> 0.375
+            z <= 2.0 -> 0.375 + 0.25 * (ln(z) / ln(2.0))
+            z <= 5.0 -> 0.625 + 0.25 * (ln(z / 2.0) / ln(2.5))
+            else -> {
+                val top = maxZ.coerceAtLeast(5.01f).toDouble()
+                0.875 + 0.125 * (ln(z / 5.0) / ln(top / 5.0))
+            }
+        }
     }
+    return p.toFloat().coerceIn(0f, 1f)
+}
+
+private fun zoomToNorm(zoom: Float, minZ: Float, maxZ: Float): Float {
+    val safeMin = minZ.coerceAtLeast(0.1f)
+    val ratio = (maxZ / safeMin).coerceAtLeast(1.01f)
+    return (ln((zoom.coerceIn(safeMin, maxZ) / safeMin).toDouble()) / ln(ratio.toDouble()))
+        .toFloat()
+        .coerceIn(0f, 1f)
 }
 
 @Composable
 private fun LensControlRow(
     state: CameraUiState,
-    showZoomRail: Boolean,
-    onToggleZoomRail: () -> Unit,
     callbacks: CameraUiCallbacks,
+    onDraggingZoomTextChanged: (String?) -> Unit = {},
 ) {
     val isFront = Camera2Controller.CAM_FRONT == state.activeCameraId
-    val selectedIdx = if (isFront) {
-        when {
-            state.currentZoom >= 1.75f -> 2
-            state.currentZoom >= 1.25f -> 1
-            else -> 0
-        }
-    } else {
-        when {
-            Camera2Controller.CAM_UW == state.activeCameraId -> 0
-            state.currentZoom >= 3.5f -> 3
-            state.currentZoom >= 1.85f -> 2
-            else -> 1
-        }
-    }
+    val isUw = !isFront && Camera2Controller.CAM_UW == state.activeCameraId
+    val baseLabels = if (isFront) FRONT_LENS_LABELS else REAR_LENS_LABELS
+    val segCount = baseLabels.size
+    val halfSeg = 0.5f / segCount.toFloat()
 
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        MochiSegmentedControl(
-            selectedIndex = selectedIdx,
-            onSelect = { idx ->
-                if (isFront) callbacks.onSelectFrontPreset(idx) else callbacks.onSelectRearPreset(idx)
+    val minZ = state.minZoom.coerceAtLeast(0.1f)
+    val maxZ = state.maxZoom.coerceAtLeast(minZ * 1.01f)
+    val segColors = MochiSegmentedDefaults.colors()
+
+    var isDragging by remember { mutableStateOf(false) }
+    var dragPos by remember { mutableFloatStateOf(if (isFront) 1f / 6f else 0.375f) }
+    val settledPos = zoomToPos(state.currentZoom, isFront, isUw, minZ, maxZ)
+    val animatedPos by animateFloatAsState(
+        targetValue = settledPos,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+        label = "zoomThumbPos",
+    )
+    val activePos = if (isDragging) dragPos else animatedPos
+    val clampedCenter = activePos.coerceIn(halfSeg, 1f - halfSeg)
+
+    val view = LocalView.current
+    val touchSlop = LocalViewConfiguration.current.touchSlop
+    val latestIsFront by rememberUpdatedState(isFront)
+    val latestIsUw by rememberUpdatedState(isUw)
+    val latestSegCount by rememberUpdatedState(segCount)
+    val latestMinZ by rememberUpdatedState(minZ)
+    val latestMaxZ by rememberUpdatedState(maxZ)
+    val latestCallbacks by rememberUpdatedState(callbacks)
+    val latestOnDraggingZoomTextChanged by rememberUpdatedState(onDraggingZoomTextChanged)
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(40.dp)
+            .clip(CircleShape)
+            .background(segColors.track)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val barWidth = size.width.toFloat().coerceAtLeast(1f)
+                    val downX = down.position.x
+                    var dragged = false
+                    var lastTenth = -1
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                if (!dragged) {
+                                    val count = latestSegCount
+                                    val idx = ((downX / barWidth) * count).toInt().coerceIn(0, count - 1)
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    if (latestIsFront) {
+                                        latestCallbacks.onSelectFrontPreset(idx)
+                                    } else {
+                                        latestCallbacks.onSelectRearPreset(idx)
+                                    }
+                                } else if (!latestIsFront) {
+                                    if (dragPos < 0.25f && !latestIsUw) {
+                                        latestCallbacks.onSelectRearPreset(0)
+                                    } else if (dragPos >= 0.25f && latestIsUw) {
+                                        val zEnd = posToZoom(dragPos, false, latestMinZ, latestMaxZ)
+                                        latestCallbacks.onSelectRearPreset(1)
+                                        latestCallbacks.onZoomNormalizedChanged(
+                                            zoomToNorm(zEnd, latestMinZ, latestMaxZ)
+                                        )
+                                    }
+                                }
+                                change.consume()
+                                break
+                            }
+
+                            if (!dragged && abs(change.position.x - downX) > touchSlop) {
+                                dragged = true
+                                isDragging = true
+                            }
+                            if (dragged) {
+                                val pos = (change.position.x / barWidth).coerceIn(0f, 1f)
+                                dragPos = pos
+                                val zNow = posToZoom(pos, latestIsFront, latestMinZ, latestMaxZ)
+                                val tenth = if (!latestIsFront && pos < 0.25f) 7 else (zNow * 10f).roundToInt()
+                                if (tenth != lastTenth) {
+                                    lastTenth = tenth
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                }
+                                if (latestIsFront || pos >= 0.25f) {
+                                    latestCallbacks.onZoomNormalizedChanged(
+                                        zoomToNorm(zNow, latestMinZ, latestMaxZ)
+                                    )
+                                }
+                                latestOnDraggingZoomTextChanged(
+                                    if (!latestIsFront && pos < 0.25f) {
+                                        "0.7×"
+                                    } else {
+                                        String.format(Locale.US, "%.1f×", zNow)
+                                    }
+                                )
+                                change.consume()
+                            }
+                        }
+                    } finally {
+                        isDragging = false
+                        latestOnDraggingZoomTextChanged(null)
+                    }
+                }
             },
-            items = if (isFront) FRONT_LENS_LABELS else REAR_LENS_LABELS,
-            modifier = Modifier.weight(1f),
-        )
+    ) {
+        val innerPadding = 3.dp
+        val innerWidth = maxWidth - innerPadding * 2
+        val thumbWidth = innerWidth / segCount
+        val thumbOffsetX = innerWidth * (clampedCenter - halfSeg)
 
-        // Tap live zoom readout to expand/collapse continuous zoom rail
-        val zoomTag = String.format(Locale.US, "%.1f×", state.currentZoom)
-        Row(
+        Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (showZoomRail) SurfacePillActive else SurfacePill)
-                .border(
-                    width = 1.dp,
-                    color = if (showZoomRail) OpenIspPalette.HasselbladOrange else BorderSubtle,
-                    shape = RoundedCornerShape(10.dp),
-                )
-                .clickable(onClick = onToggleZoomRail)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                .fillMaxSize()
+                .padding(innerPadding),
         ) {
-            BasicText(
-                text = zoomTag,
-                style = TextStyle(
-                    color = if (showZoomRail || state.liveIszActive) OpenIspPalette.HasselbladOrange else TextPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    fontFeatureSettings = "tnum",
-                ),
+            // Free-sliding Mochi thumb: glides to presets on tap, rests at exact continuous zoom on slide
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbOffsetX)
+                    .width(thumbWidth)
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .background(segColors.thumb),
             )
-            MochiLucideIcon(
-                name = if (showZoomRail) "chevron-up" else "sliders-horizontal",
-                modifier = Modifier.size(13.dp),
-                tint = TextMuted,
-            )
+
+            // Fixed preset labels matching MochiSegmentedControl typography
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                baseLabels.forEachIndexed { idx, label ->
+                    val segCenter = (idx + 0.5f) / segCount.toFloat()
+                    val covered = abs(clampedCenter - segCenter) < halfSeg
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        BasicText(
+                            text = label,
+                            maxLines = 1,
+                            style = TextStyle(
+                                color = if (covered) segColors.selectedContent else segColors.content,
+                                fontSize = 13.sp,
+                                fontWeight = if (covered) FontWeight.SemiBold else FontWeight.Medium,
+                                fontFeatureSettings = "tnum",
+                            ),
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -745,14 +900,11 @@ private fun ProExposureBar(
         )
 
         AnimatedVisibility(visible = anyLock) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(SurfacePillActive)
-                    .border(1.dp, OpenIspPalette.HasselbladOrange, RoundedCornerShape(12.dp))
-                    .clickable(onClick = callbacks::onResetAllExposure)
-                    .padding(horizontal = 10.dp, vertical = 9.dp),
-                contentAlignment = Alignment.Center,
+            MochiButton(
+                onClick = callbacks::onResetAllExposure,
+                style = MochiButtonStyle.Tonal,
+                modifier = Modifier.height(36.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
             ) {
                 BasicText(
                     text = "AUTO",
@@ -778,21 +930,32 @@ private fun ProPill(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.94f else 1f,
+        animationSpec = spring(dampingRatio = 0.58f, stiffness = Spring.StiffnessMedium),
+        label = "proPillScale",
+    )
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (selected || locked) SurfacePillActive else SurfacePill)
-            .border(
-                width = 1.dp,
-                color = when {
-                    selected -> OpenIspPalette.HasselbladOrange
-                    locked -> OpenIspPalette.HasselbladOrange.copy(alpha = 0.65f)
-                    else -> BorderSubtle
+            .height(36.dp)
+            .scale(scale)
+            .clip(CircleShape)
+            .background(
+                when {
+                    selected -> MochiTheme.colorScheme.surfaceContainerHigh
+                    locked -> SurfacePillActive
+                    else -> MochiTheme.colorScheme.surfaceContainer
                 },
-                shape = RoundedCornerShape(12.dp),
             )
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 8.dp, vertical = 9.dp),
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
+            .padding(horizontal = 10.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -854,10 +1017,9 @@ private fun ProDialDrawer(
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 8.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF141417))
-            .border(1.dp, BorderSubtle, RoundedCornerShape(14.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .clip(RoundedCornerShape(20.dp))
+            .background(MochiTheme.colorScheme.surfaceContainerLow)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -880,25 +1042,28 @@ private fun ProDialDrawer(
                     ),
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 if (isLocked) {
-                    BasicText(
-                        text = "恢复自动",
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(SurfacePillActive)
-                            .clickable { callbacks.onUnlockParam(drawer) }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        style = TextStyle(color = OpenIspPalette.HasselbladOrange, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                    MochiChip(
+                        label = "恢复自动",
+                        selected = true,
+                        onClick = { callbacks.onUnlockParam(drawer) },
                     )
                 }
-                MochiLucideIcon(
-                    name = "x",
-                    modifier = Modifier
-                        .size(18.dp)
-                        .clickable { callbacks.onToggleDrawer(drawer) },
-                    tint = TextMuted,
-                )
+                MochiIconButton(
+                    onClick = { callbacks.onToggleDrawer(drawer) },
+                    style = MochiButtonStyle.Text,
+                    size = 30.dp,
+                ) {
+                    MochiLucideIcon(
+                        name = "x",
+                        modifier = Modifier.size(16.dp),
+                        tint = MochiTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
 
@@ -982,55 +1147,21 @@ private fun HasselbladTickRuler(
     }
 }
 
+private val CAMERA_MODE_LABELS = persistentListOf("拍照", "实况", "视频", "快速视频")
+private val CAMERA_MODE_IDS = intArrayOf(0, 3, 2, 1)
+
 @Composable
 private fun ModeSwitchRow(
     mode: Int,
     onSelect: (Int) -> Unit,
 ) {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(20.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        ModeLabel(text = "拍照", active = mode == 0, onClick = { onSelect(0) })
-        ModeLabel(text = "实况", active = mode == 3, onClick = { onSelect(3) })
-        ModeLabel(text = "视频", active = mode == 2, onClick = { onSelect(2) })
-        ModeLabel(text = "快速视频", active = mode == 1, onClick = { onSelect(1) })
-    }
-}
-
-@Composable
-private fun ModeLabel(
-    text: String,
-    active: Boolean,
-    onClick: () -> Unit,
-) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-    ) {
-        BasicText(
-            text = text,
-            style = TextStyle(
-                color = if (active) TextPrimary else TextMuted,
-                fontSize = 13.sp,
-                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                letterSpacing = 1.sp,
-            ),
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Box(
-            modifier = Modifier
-                .size(4.5.dp)
-                .clip(CircleShape)
-                .background(if (active) OpenIspPalette.HasselbladOrange else Color.Transparent),
-        )
-    }
+    val selectedIdx = CAMERA_MODE_IDS.indexOf(mode).coerceAtLeast(0)
+    MochiSegmentedControl(
+        selectedIndex = selectedIdx,
+        onSelect = { idx -> onSelect(CAMERA_MODE_IDS[idx]) },
+        items = CAMERA_MODE_LABELS,
+        modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 @Composable
@@ -1045,13 +1176,12 @@ private fun ShutterRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        // Left: Gallery thumbnail
+        // Left: Gallery thumbnail (soft Mochi rounded card, zero harsh border)
         Box(
             modifier = Modifier
                 .size(54.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(SurfacePill)
-                .border(1.dp, BorderSubtle, RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(16.dp))
+                .background(MochiTheme.colorScheme.surfaceContainer)
                 .clickable(onClick = callbacks::onThumbClick),
             contentAlignment = Alignment.Center,
         ) {
@@ -1082,15 +1212,16 @@ private fun ShutterRow(
             onClick = callbacks::onShutterClick,
         )
 
-        // Right: Flip Rear/Front camera
-        BounceCircleButton(
-            size = 48.dp,
+        // Right: Flip Rear/Front camera using genuine mochi-compose dark Tonal icon button
+        MochiIconButton(
             onClick = callbacks::onFlipCamera,
+            style = MochiButtonStyle.Tonal,
+            size = 48.dp,
         ) {
             MochiLucideIcon(
                 name = "refresh-cw",
                 modifier = Modifier.size(20.dp),
-                tint = TextPrimary,
+                tint = MochiTheme.colorScheme.onSurface,
             )
         }
     }
@@ -1185,33 +1316,6 @@ private fun HasselbladShutterButton(
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun BounceCircleButton(
-    size: androidx.compose.ui.unit.Dp,
-    onClick: () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.90f else 1f,
-        animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium),
-        label = "circleBtnScale",
-    )
-    Box(
-        modifier = Modifier
-            .size(size)
-            .scale(scale)
-            .clip(CircleShape)
-            .background(SurfacePill)
-            .border(1.dp, BorderSubtle, CircleShape)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        content()
     }
 }
 
