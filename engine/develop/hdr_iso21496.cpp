@@ -1367,18 +1367,85 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                 if (exp >= 31) return static_cast<uint16_t>(sign | 0x7bffu);
                 return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
             };
-            for (int ly = 0; ly < ch; ++ly) {
-                const float* srow = p.pre_demosaiced_rgb_01 + (static_cast<size_t>(cy0 + ly) * W + cx0) * 3;
-                uint16_t* drow = jdd_rgb_h4.data() + static_cast<size_t>(ly) * cw * 4;
+            struct LscXTap { int x0; float tx; };
+            std::vector<LscXTap> x_lut;
+            if (has_lsc) {
+                x_lut.resize(static_cast<size_t>(cw));
+                const float lsc_wm1 = static_cast<float>(p.lsc_w - 1);
+                const int lsc_x_max = p.lsc_w - 2;
                 for (int lx = 0; lx < cw; ++lx) {
-                    const float rw = std::max(0.0f, srow[lx * 3]     * wb_r);
-                    const float gw = std::max(0.0f, srow[lx * 3 + 1] * wb_g);
-                    const float bw = std::max(0.0f, srow[lx * 3 + 2] * wb_b);
-                    drow[lx * 4]     = f32_to_f16(rw);
-                    drow[lx * 4 + 1] = f32_to_f16(gw);
-                    drow[lx * 4 + 2] = f32_to_f16(bw);
-                    drow[lx * 4 + 3] = 0;
+                    const float fx = static_cast<float>(cx0 + lx) * inv_wm1 * lsc_wm1;
+                    const int x0 = clamp_i(static_cast<int>(fx), 0, lsc_x_max);
+                    x_lut[lx] = {x0, fx - static_cast<float>(x0)};
                 }
+            }
+            const int n_pack_th = std::min(4, std::max(1, ch / 256));
+            auto pack_worker = [&](int t) {
+                const int y_beg = (ch * t) / n_pack_th;
+                const int y_end = (ch * (t + 1)) / n_pack_th;
+                if (has_lsc) {
+                    const int lsc_w = p.lsc_w;
+                    const float lsc_hm1 = static_cast<float>(p.lsc_h - 1);
+                    const int lsc_y_max = p.lsc_h - 2;
+                    const size_t lsc_row_stride = static_cast<size_t>(lsc_w) * 4;
+                    std::vector<float> row_rgb(static_cast<size_t>(lsc_w) * 3);
+                    for (int ly = y_beg; ly < y_end; ++ly) {
+                        const float fy = static_cast<float>(cy0 + ly) * inv_hm1 * lsc_hm1;
+                        const int y0 = clamp_i(static_cast<int>(fy), 0, lsc_y_max);
+                        const float ty = fy - static_cast<float>(y0);
+                        const float* lrow0 = p.lsc_map + static_cast<size_t>(y0) * lsc_row_stride;
+                        const float* lrow1 = lrow0 + lsc_row_stride;
+                        for (int k = 0; k < lsc_w; ++k) {
+                            const int si = k * 4;
+                            const int di = k * 3;
+                            const float r  = lrow0[si + 0] + (lrow1[si + 0] - lrow0[si + 0]) * ty;
+                            const float g1 = lrow0[si + 1] + (lrow1[si + 1] - lrow0[si + 1]) * ty;
+                            const float g2 = lrow0[si + 2] + (lrow1[si + 2] - lrow0[si + 2]) * ty;
+                            const float b  = lrow0[si + 3] + (lrow1[si + 3] - lrow0[si + 3]) * ty;
+                            row_rgb[di + 0] = r;
+                            row_rgb[di + 1] = 0.5f * (g1 + g2);
+                            row_rgb[di + 2] = b;
+                        }
+                        const float* srow = p.pre_demosaiced_rgb_01 + (static_cast<size_t>(cy0 + ly) * W + cx0) * 3;
+                        uint16_t* drow = jdd_rgb_h4.data() + static_cast<size_t>(ly) * cw * 4;
+                        for (int lx = 0; lx < cw; ++lx) {
+                            const LscXTap xt = x_lut[lx];
+                            const float* p0 = row_rgb.data() + static_cast<size_t>(xt.x0) * 3;
+                            const float lr = std::max(0.25f, p0[0] + (p0[3] - p0[0]) * xt.tx);
+                            const float lg = std::max(0.25f, p0[1] + (p0[4] - p0[1]) * xt.tx);
+                            const float lb = std::max(0.25f, p0[2] + (p0[5] - p0[2]) * xt.tx);
+                            const float rw = std::max(0.0f, srow[lx * 3]     * lr * wb_r);
+                            const float gw = std::max(0.0f, srow[lx * 3 + 1] * lg * wb_g);
+                            const float bw = std::max(0.0f, srow[lx * 3 + 2] * lb * wb_b);
+                            drow[lx * 4]     = f32_to_f16(rw);
+                            drow[lx * 4 + 1] = f32_to_f16(gw);
+                            drow[lx * 4 + 2] = f32_to_f16(bw);
+                            drow[lx * 4 + 3] = 0;
+                        }
+                    }
+                } else {
+                    for (int ly = y_beg; ly < y_end; ++ly) {
+                        const float* srow = p.pre_demosaiced_rgb_01 + (static_cast<size_t>(cy0 + ly) * W + cx0) * 3;
+                        uint16_t* drow = jdd_rgb_h4.data() + static_cast<size_t>(ly) * cw * 4;
+                        for (int lx = 0; lx < cw; ++lx) {
+                            const float rw = std::max(0.0f, srow[lx * 3]     * wb_r);
+                            const float gw = std::max(0.0f, srow[lx * 3 + 1] * wb_g);
+                            const float bw = std::max(0.0f, srow[lx * 3 + 2] * wb_b);
+                            drow[lx * 4]     = f32_to_f16(rw);
+                            drow[lx * 4 + 1] = f32_to_f16(gw);
+                            drow[lx * 4 + 2] = f32_to_f16(bw);
+                            drow[lx * 4 + 3] = 0;
+                        }
+                    }
+                }
+            };
+            if (n_pack_th <= 1) {
+                pack_worker(0);
+            } else {
+                std::vector<std::thread> ths;
+                ths.reserve(n_pack_th);
+                for (int t = 0; t < n_pack_th; ++t) ths.emplace_back(pack_worker, t);
+                for (auto& th : ths) th.join();
             }
             gargs.bayer_01 = nullptr;
             gargs.rcd_rgb_h4 = jdd_rgb_h4.data();
@@ -1734,12 +1801,23 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                 const int chunk_h = cy_blk_end - cy_blk;
                 if (p.pre_demosaiced_rgb_01 != nullptr) {
                     for (int ly = 0; ly < chunk_h; ++ly) {
-                        const float* srow = p.pre_demosaiced_rgb_01 + (static_cast<size_t>(cy0 + cy_blk + ly) * W + cx0) * 3;
+                        const int gy = cy0 + cy_blk + ly;
+                        const float* srow = p.pre_demosaiced_rgb_01 + (static_cast<size_t>(gy) * W + cx0) * 3;
                         float* drow = chunk_rgb.data() + static_cast<size_t>(ly) * cw * 3;
-                        for (int lx = 0; lx < cw; ++lx) {
-                            drow[lx * 3]     = std::max(0.0f, srow[lx * 3]     * wb_r);
-                            drow[lx * 3 + 1] = std::max(0.0f, srow[lx * 3 + 1] * wb_g);
-                            drow[lx * 3 + 2] = std::max(0.0f, srow[lx * 3 + 2] * wb_b);
+                        if (has_lsc) {
+                            for (int lx = 0; lx < cw; ++lx) {
+                                float lr = 1.0f, lg = 1.0f, lb = 1.0f;
+                                sample_rgb_lsc_gains(p, gy, cx0 + lx, inv_wm1, inv_hm1, lr, lg, lb);
+                                drow[lx * 3]     = std::max(0.0f, srow[lx * 3]     * lr * wb_r);
+                                drow[lx * 3 + 1] = std::max(0.0f, srow[lx * 3 + 1] * lg * wb_g);
+                                drow[lx * 3 + 2] = std::max(0.0f, srow[lx * 3 + 2] * lb * wb_b);
+                            }
+                        } else {
+                            for (int lx = 0; lx < cw; ++lx) {
+                                drow[lx * 3]     = std::max(0.0f, srow[lx * 3]     * wb_r);
+                                drow[lx * 3 + 1] = std::max(0.0f, srow[lx * 3 + 1] * wb_g);
+                                drow[lx * 3 + 2] = std::max(0.0f, srow[lx * 3 + 2] * wb_b);
+                            }
                         }
                     }
                 } else {
