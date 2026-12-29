@@ -477,10 +477,15 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                 sm8650::tile_needs_npu_under_ks_safe(merged_bayer.data(), img_h, img_w, tc, grid.tile_size, ks_safe)) {
                 double tile_neff = std::max(1.0, static_cast<double>(n_eff));
                 if (neff_map.valid() && neff_map.tile_stride > 0) {
-                    const int r0 = std::max(0, (tc.y / 2) / neff_map.tile_stride);
-                    const int r1 = std::min(neff_map.ny - 1, ((tc.y + grid.tile_size) / 2) / neff_map.tile_stride);
-                    const int c0 = std::max(0, (tc.x / 2) / neff_map.tile_stride);
-                    const int c1 = std::min(neff_map.nx - 1, ((tc.x + grid.tile_size) / 2) / neff_map.tile_stride);
+                    const int half_t = neff_map.tile_size / 2;
+                    const int y2_beg = tc.y / 2;
+                    const int y2_end = (tc.y + grid.tile_size) / 2 - 1;
+                    const int x2_beg = tc.x / 2;
+                    const int x2_end = (tc.x + grid.tile_size) / 2 - 1;
+                    const int r0 = std::max(0, std::min(neff_map.ny - 1, (y2_beg - half_t) / neff_map.tile_stride));
+                    const int r1 = std::max(r0, std::min(neff_map.ny - 1, (y2_end - half_t) / neff_map.tile_stride));
+                    const int c0 = std::max(0, std::min(neff_map.nx - 1, (x2_beg - half_t) / neff_map.tile_stride));
+                    const int c1 = std::max(c0, std::min(neff_map.nx - 1, (x2_end - half_t) / neff_map.tile_stride));
                     tile_neff_vals.clear();
                     for (int r = r0; r <= r1; ++r) {
                         const float* row = neff_map.grid.data() + static_cast<size_t>(r) * neff_map.nx;
