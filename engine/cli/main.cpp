@@ -271,8 +271,25 @@ int run_stage2_denoise(const CliArgs& a,
     auto t_tile0 = Clock::now();
     const sm8650::TileGrid grid = sm8650::build_bayer_tile_grid(img_h, img_w, 512, 32);
     const size_t pad_px = static_cast<size_t>(grid.padded_h) * grid.padded_w;
-    std::vector<float> acc(is_jdd_model ? (pad_px * 3) : pad_px, 0.0f);
-    std::vector<float> wsum(pad_px, 0.0f);
+    std::vector<float> acc(is_jdd_model ? (pad_px * 3) : pad_px);
+    std::vector<float> wsum(pad_px);
+    {
+        constexpr int kZThreads = 4;
+        std::thread zt[kZThreads];
+        for (int t = 0; t < kZThreads; ++t) {
+            const size_t s0 = (pad_px * static_cast<size_t>(t)) / kZThreads;
+            const size_t s1 = (pad_px * static_cast<size_t>(t + 1)) / kZThreads;
+            zt[t] = std::thread([&, s0, s1]() {
+                if (is_jdd_model) {
+                    std::memset(acc.data() + s0 * 3, 0, (s1 - s0) * 3 * sizeof(float));
+                } else {
+                    std::memset(acc.data() + s0, 0, (s1 - s0) * sizeof(float));
+                }
+                std::memset(wsum.data() + s0, 0, (s1 - s0) * sizeof(float));
+            });
+        }
+        for (int t = 0; t < kZThreads; ++t) zt[t].join();
+    }
 
     double pack_ms = 0.0, npu_ms = 0.0, unpack_ms = 0.0;
     const size_t n_tiles = grid.tiles.size();

@@ -1911,6 +1911,208 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 25. Test JDD NEON + 4-thread unpack_jdd_nchw_u16_and_accumulate & finalize_and_blend_jdd_rgb
+    //     parity vs exact scalar reference across all 4 CFA patterns and 3 blend modes.
+    {
+        const int W = 132, H = 98;  // non-multiple-of-8 width to exercise NEON + borders + tail
+        const int T = 64, OV = 16;
+        const sm8650::TileGrid g = sm8650::build_bayer_tile_grid(H, W, T, OV);
+        const size_t pad_px = static_cast<size_t>(g.padded_h) * g.padded_w;
+        const size_t plane_sz = static_cast<size_t>(T) * T;
+
+        std::vector<float> merged(static_cast<size_t>(H) * W);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                float v = 0.02f + 0.90f * std::fabs(std::sin(x * 0.11f + y * 0.07f));
+                merged[static_cast<size_t>(y) * W + x] = v;
+            }
+        }
+        std::vector<uint16_t> tile_u16(plane_sz * 3);
+        for (size_t i = 0; i < tile_u16.size(); ++i) {
+            tile_u16[i] = static_cast<uint16_t>((i * 7919u + 12345u) & 0xFFFFu);
+        }
+
+        const sm8650::KSigmaAffine ks_ref = sm8650::compute_ksigma_affine(prof, 1600.0, 4.0);
+        constexpr double q_scale = 0.058115184307;
+        constexpr int32_t q_offset = -18;
+        const float deq_mul = static_cast<float>(q_scale) * ks_ref.inv_mul;
+        const float deq_add = static_cast<float>(q_scale * static_cast<double>(q_offset)) * ks_ref.inv_mul + ks_ref.inv_add;
+
+        auto clampf_ref = [](float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); };
+        auto clampi_ref = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
+        auto cfa_col_ref = [](int y, int x, int cfa_id) {
+            static const int kLut[4][4] = {
+                {1, 2, 0, 1},  // 0: GBRG
+                {0, 1, 1, 2},  // 1: RGGB
+                {1, 0, 2, 1},  // 2: GRBG
+                {2, 1, 1, 0},  // 3: BGGR
+            };
+            return kLut[cfa_id & 3][((y & 1) << 1) | (x & 1)];
+        };
+        auto bilinear_ref = [&](int cfa_id, int y, int x, float& r, float& gr, float& b) {
+            auto s = [&](int yy, int xx) {
+                return merged[static_cast<size_t>(clampi_ref(yy, 0, H - 1)) * W + clampi_ref(xx, 0, W - 1)];
+            };
+            int col = cfa_col_ref(y, x, cfa_id);
+            float cv = s(y, x);
+            if (col == 0) {
+                r = cv;
+                gr = 0.25f * (s(y - 1, x) + s(y + 1, x) + s(y, x - 1) + s(y, x + 1));
+                b = 0.25f * (s(y - 1, x - 1) + s(y - 1, x + 1) + s(y + 1, x - 1) + s(y + 1, x + 1));
+            } else if (col == 2) {
+                b = cv;
+                gr = 0.25f * (s(y - 1, x) + s(y + 1, x) + s(y, x - 1) + s(y, x + 1));
+                r = 0.25f * (s(y - 1, x - 1) + s(y - 1, x + 1) + s(y + 1, x - 1) + s(y + 1, x + 1));
+            } else {
+                gr = cv;
+                float ha = 0.5f * (s(y, x - 1) + s(y, x + 1));
+                float va = 0.5f * (s(y - 1, x) + s(y + 1, x));
+                if (cfa_col_ref(y, x - 1, cfa_id) == 0) { r = ha; b = va; } else { r = va; b = ha; }
+            }
+        };
+
+        // Spatial N_eff map
+        const int nny = 4, nnx = 5;
+        std::vector<float> raw_neff(nny * nnx * 4);
+        for (size_t i = 0; i < raw_neff.size(); ++i) raw_neff[i] = 1.0f + static_cast<float>(i % 7);
+        sm8650::SpatialNeffMap neff_map;
+        sm8650::build_smoothed_neff_map(raw_neff.data(), nny, nnx, 16, 8, 8, neff_map);
+        const sm8650::SnrBlendConfig snr_cfg = sm8650::make_snr_blend_config(prof, 1600.0, &neff_map, 4.0f, 0.2f);
+        sm8650::KSigmaSafeRange sr;
+        sr.ramp_start = 0.72f;
+        sr.ramp_end = 0.90f;
+        sr.enabled = true;
+
+        const char* kCfas[4] = {"GBRG", "RGGB", "GRBG", "BGGR"};
+        float max_acc_err = 0.0f;
+        float max_wsum_err = 0.0f;
+        float max_blend_err = 0.0f;
+
+        for (int cfa_id = 0; cfa_id < 4; ++cfa_id) {
+            const std::string cfa = kCfas[cfa_id];
+            const bool flip_y = (cfa == "GBRG" || cfa == "BGGR");
+            const bool flip_x = (cfa == "GRBG" || cfa == "BGGR");
+
+            std::vector<float> acc_ref(pad_px * 3, 0.0f), wsum_ref(pad_px, 0.0f);
+            std::vector<float> acc_opt(pad_px * 3, 0.0f), wsum_opt(pad_px, 0.0f);
+
+            for (const auto& tc : g.tiles) {
+                sm8650::unpack_jdd_nchw_u16_and_accumulate(
+                    tile_u16.data(), g, tc, cfa, ks_ref, q_scale, q_offset, acc_opt, wsum_opt);
+
+                for (int sy = 0; sy < T; ++sy) {
+                    const int dy = flip_y ? (T - 1 - sy) : sy;
+                    const size_t srow = static_cast<size_t>(sy) * T;
+                    const size_t drow = static_cast<size_t>(tc.y + dy) * g.padded_w + tc.x;
+                    const float* wrow = g.window_2d.data() + static_cast<size_t>(dy) * T;
+                    for (int sx = 0; sx < T; ++sx) {
+                        const int dx = flip_x ? (T - 1 - sx) : sx;
+                        const float w = wrow[dx];
+                        const float r = clampf_ref(static_cast<float>(tile_u16[srow + sx]) * deq_mul + deq_add, 0.0f, 1.0f);
+                        const float gr = clampf_ref(static_cast<float>(tile_u16[plane_sz + srow + sx]) * deq_mul + deq_add, 0.0f, 1.0f);
+                        const float b = clampf_ref(static_cast<float>(tile_u16[plane_sz * 2 + srow + sx]) * deq_mul + deq_add, 0.0f, 1.0f);
+                        acc_ref[(drow + dx) * 3]     += r * w;
+                        acc_ref[(drow + dx) * 3 + 1] += gr * w;
+                        acc_ref[(drow + dx) * 3 + 2] += b * w;
+                        wsum_ref[drow + dx]          += w;
+                    }
+                }
+            }
+            for (size_t i = 0; i < acc_ref.size(); ++i) {
+                max_acc_err = std::max(max_acc_err, std::fabs(acc_ref[i] - acc_opt[i]));
+            }
+            for (size_t i = 0; i < wsum_ref.size(); ++i) {
+                max_wsum_err = std::max(max_wsum_err, std::fabs(wsum_ref[i] - wsum_opt[i]));
+            }
+
+            // 3 blend modes: (0) SNR + SpatialNeff + KSigmaSafeRange, (1) full_ai alpha=1.0, (2) linear luma ramp
+            for (int mode = 0; mode < 3; ++mode) {
+                const float a_sh = (mode == 1) ? 1.0f : 0.85f;
+                const float a_hi = (mode == 1) ? 1.0f : 0.15f;
+                const float l_lo = 0.04f, l_hi = 0.35f;
+                const sm8650::KSigmaSafeRange* p_sr = (mode == 0) ? &sr : nullptr;
+                const sm8650::SnrBlendConfig* p_snr = (mode == 0) ? &snr_cfg : nullptr;
+
+                std::vector<float> out_opt(static_cast<size_t>(H) * W * 3, 0.0f);
+                sm8650::finalize_and_blend_jdd_rgb(g, acc_ref, wsum_ref, merged.data(), cfa,
+                                                   a_sh, a_hi, l_lo, l_hi, out_opt.data(), p_sr, p_snr);
+
+                // Scalar reference
+                const int h2 = H / 2, w2 = W / 2;
+                const bool use_snr = (p_snr && p_snr->enabled && a_sh != a_hi);
+                auto q_luma = [&](int qy, int qx) {
+                    const int yy = clampi_ref(qy, 0, h2 - 1) * 2;
+                    const int xx = clampi_ref(qx, 0, w2 - 1) * 2;
+                    return 0.25f * (merged[yy * W + xx] + merged[yy * W + xx + 1] +
+                                    merged[(yy + 1) * W + xx] + merged[(yy + 1) * W + xx + 1]);
+                };
+                for (int y2 = 0; y2 < h2; ++y2) {
+                    for (int x2 = 0; x2 < w2; ++x2) {
+                        const int y = y2 * 2, x = x2 * 2;
+                        const float m00 = merged[y * W + x], m01 = merged[y * W + x + 1];
+                        const float m10 = merged[(y + 1) * W + x], m11 = merged[(y + 1) * W + x + 1];
+                        float a = a_sh;
+                        if (use_snr) {
+                            float sum = 0.0f;
+                            for (int ky = -1; ky <= 1; ++ky)
+                                for (int kx = -1; kx <= 1; ++kx)
+                                    sum += q_luma(y2 + ky, x2 + kx);
+                            float ne = sm8650::sample_spatial_neff(neff_map, y2, x2);
+                            a = sm8650::compute_snr_adaptive_alpha(sum / 9.0f, ne, *p_snr);
+                        } else if (a_sh != a_hi) {
+                            float l = 0.25f * (m00 + m01 + m10 + m11);
+                            float t = clampf_ref((l - l_lo) / (l_hi - l_lo), 0.0f, 1.0f);
+                            a = a_sh + (a_hi - a_sh) * t;
+                        }
+                        if (p_sr && p_sr->enabled) {
+                            float qm = std::max(std::max(m00, m01), std::max(m10, m11));
+                            if (qm >= p_sr->ramp_end) a = 0.0f;
+                            else if (qm > p_sr->ramp_start) {
+                                float ct = (qm - p_sr->ramp_start) / (p_sr->ramp_end - p_sr->ramp_start);
+                                a *= (1.0f - ct * ct * (3.0f - 2.0f * ct));
+                            }
+                        }
+                        for (int dy = 0; dy < 2; ++dy) {
+                            for (int dx = 0; dx < 2; ++dx) {
+                                const size_t prow = static_cast<size_t>(y + dy) * g.padded_w + (x + dx);
+                                const size_t oidx = (static_cast<size_t>(y + dy) * W + (x + dx)) * 3;
+                                float ws = wsum_ref[prow];
+                                float jr = 0.0f, jg = 0.0f, jb = 0.0f;
+                                if (ws > 1e-6f && a > 1e-4f) {
+                                    jr = clampf_ref(acc_ref[prow * 3] / ws, 0.0f, 1.0f);
+                                    jg = clampf_ref(acc_ref[prow * 3 + 1] / ws, 0.0f, 1.0f);
+                                    jb = clampf_ref(acc_ref[prow * 3 + 2] / ws, 0.0f, 1.0f);
+                                }
+                                float er, eg, eb;
+                                if (a >= 0.999f && ws > 1e-6f) {
+                                    er = jr; eg = jg; eb = jb;
+                                } else {
+                                    float br, bg, bb;
+                                    bilinear_ref(cfa_id, y + dy, x + dx, br, bg, bb);
+                                    if (ws <= 1e-6f) { er = br; eg = bg; eb = bb; }
+                                    else {
+                                        er = clampf_ref((1.0f - a) * br + a * jr, 0.0f, 1.0f);
+                                        eg = clampf_ref((1.0f - a) * bg + a * jg, 0.0f, 1.0f);
+                                        eb = clampf_ref((1.0f - a) * bb + a * jb, 0.0f, 1.0f);
+                                    }
+                                }
+                                max_blend_err = std::max(max_blend_err, std::fabs(er - out_opt[oidx]));
+                                max_blend_err = std::max(max_blend_err, std::fabs(eg - out_opt[oidx + 1]));
+                                max_blend_err = std::max(max_blend_err, std::fabs(eb - out_opt[oidx + 2]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("[TEST 25] JDD NEON+4T parity (4 CFAs x 3 modes): acc_err=%.2e wsum_err=%.2e blend_err=%.2e\n",
+                    max_acc_err, max_wsum_err, max_blend_err);
+        if (max_acc_err >= 1e-4f || max_wsum_err >= 1e-4f || max_blend_err >= 1e-4f) {
+            std::fprintf(stderr, "[FAIL] TEST 25 JDD NEON+4T parity error >= 1e-4\n");
+            return 76;
+        }
+    }
+
     std::printf("\n[ALL HOST CORE TESTS PASSED]\n");
     return 0;
 }
