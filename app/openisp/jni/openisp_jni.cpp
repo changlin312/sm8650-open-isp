@@ -1,5 +1,6 @@
 #include "api/raw_pipe_api.h"
 #include "develop/uhdr_jpeg_encoder.h"
+#include "npu/video_denoise_runner.h"
 
 #include <android/log.h>
 #include <jni.h>
@@ -598,6 +599,102 @@ Java_com_sm8650_openisp_jni_RawPipeNative_nativeEncodeUhdrJpeg(
     env->SetByteArrayRegion(j_out, 0, static_cast<jsize>(out_jpg.size()),
                             reinterpret_cast<const jbyte*>(out_jpg.data()));
     return j_out;
+}
+
+// ===== Video NPU Denoiser (GLES 3.2 <-> HTP v75 zero-copy AHB bridge) =====
+
+JNIEXPORT jlong JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeVideoDenoiseCreate(
+    JNIEnv* env, jclass, jstring j_native_lib_dir, jstring j_model_bin_path) {
+    std::string lib_dir = jstr_to_std(env, j_native_lib_dir);
+    std::string model_path = jstr_to_std(env, j_model_bin_path);
+    auto* runner = new sm8650::VideoDenoiseRunner();
+    std::string err;
+    if (!runner->init_gl(lib_dir, model_path, &err)) {
+        JNI_LOGE("nativeVideoDenoiseCreate failed: %s", err.c_str());
+        delete runner;
+        return 0;
+    }
+    return reinterpret_cast<jlong>(runner);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeVideoDenoiseGetGlHandles(
+    JNIEnv* env, jclass, jlong handle, jintArray out_handles) {
+    auto* r = reinterpret_cast<sm8650::VideoDenoiseRunner*>(handle);
+    if (!r || !r->is_ready() || !out_handles || env->GetArrayLength(out_handles) < 8) {
+        return JNI_FALSE;
+    }
+    const auto& h = r->gl_handles();
+    jint vals[8] = {
+        static_cast<jint>(h.fbo_curr),
+        static_cast<jint>(h.fbo_prev[0]),
+        static_cast<jint>(h.fbo_prev[1]),
+        static_cast<jint>(h.tex_curr),
+        static_cast<jint>(h.tex_prev[0]),
+        static_cast<jint>(h.tex_prev[1]),
+        static_cast<jint>(h.tex_delta),
+        static_cast<jint>(h.ping_slot),
+    };
+    env->SetIntArrayRegion(out_handles, 0, 8, vals);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeVideoDenoiseGetInfo(
+    JNIEnv* env, jclass, jlong handle) {
+    auto* r = reinterpret_cast<sm8650::VideoDenoiseRunner*>(handle);
+    return env->NewStringUTF(r ? r->info_string().c_str() : "NULL");
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeVideoDenoiseGetDeltaQuant(
+    JNIEnv* env, jclass, jlong handle, jdoubleArray out_params2) {
+    auto* r = reinterpret_cast<sm8650::VideoDenoiseRunner*>(handle);
+    if (!r || !r->is_ready() || !out_params2 || env->GetArrayLength(out_params2) < 2) {
+        return JNI_FALSE;
+    }
+    jdouble vals[2] = {r->delta_scale(), static_cast<jdouble>(-r->delta_offset())};
+    env->SetDoubleArrayRegion(out_params2, 0, 2, vals);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeVideoDenoiseExecute(
+    JNIEnv* env, jclass, jlong handle, jboolean cold_start, jdoubleArray out_npu_ms) {
+    auto* r = reinterpret_cast<sm8650::VideoDenoiseRunner*>(handle);
+    if (!r || !r->is_ready()) return JNI_FALSE;
+    double ms = 0.0;
+    std::string err;
+    if (!r->execute(cold_start == JNI_TRUE, &ms, &err)) {
+        JNI_LOGE("nativeVideoDenoiseExecute failed: %s", err.c_str());
+        return JNI_FALSE;
+    }
+    if (out_npu_ms && env->GetArrayLength(out_npu_ms) >= 1) {
+        env->SetDoubleArrayRegion(out_npu_ms, 0, 1, &ms);
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeVideoDenoiseSwapPrev(
+    JNIEnv*, jclass, jlong handle) {
+    auto* r = reinterpret_cast<sm8650::VideoDenoiseRunner*>(handle);
+    return r ? r->swap_prev_slot() : 0;
+}
+
+JNIEXPORT void JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeVideoDenoiseReset(
+    JNIEnv*, jclass, jlong handle) {
+    auto* r = reinterpret_cast<sm8650::VideoDenoiseRunner*>(handle);
+    if (r) r->reset_temporal();
+}
+
+JNIEXPORT void JNICALL
+Java_com_sm8650_openisp_jni_RawPipeNative_nativeVideoDenoiseDestroy(
+    JNIEnv*, jclass, jlong handle) {
+    auto* r = reinterpret_cast<sm8650::VideoDenoiseRunner*>(handle);
+    delete r;
 }
 
 }  // extern "C"

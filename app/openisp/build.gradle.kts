@@ -31,11 +31,12 @@ val stageModelAssets by tasks.registering(Copy::class) {
     // Fallback: swap back to pmrid_hp3_v2_w8a16_v75.bin / pmrid_hp3_isz_v2_w8a16_v75.bin
     val model1x = File(localDataDir, "qnn_binaries/jdd_hp3_v2_w8a16_v75.bin")
     val modelIsz = File(localDataDir, "qnn_binaries/jdd_hp3_v2_isz_w8a16_v75.bin")
+    val modelVideo = File(localDataDir, "qnn_binaries/video_denoise_c24_res_qat_nhwc_w8a8_v75.bin")
     val noise1x = File(repoRoot, "manifests/hp3_eld_noise_profile_1.0x.json")
     val noiseIsz = File(repoRoot, "manifests/hp3_eld_noise_profile_2.0x.json")
     val noiseUw = File(repoRoot, "manifests/uw_eld_noise_profile_0.7x.json")
 
-    from(model1x, modelIsz, noise1x, noiseIsz, noiseUw)
+    from(model1x, modelIsz, modelVideo, noise1x, noiseIsz, noiseUw)
     into(stagedAssetsDir.map { it.dir("models") })
 }
 

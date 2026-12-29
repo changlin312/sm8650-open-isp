@@ -54,9 +54,11 @@ import android.widget.FrameLayout;
 
 import com.sm8650.openisp.camera.ExposureControlState;
 import com.sm8650.openisp.jni.RawPipeNative;
+import com.sm8650.openisp.pipeline.AssetExtractor;
 import com.sm8650.openisp.pipeline.BurstJob;
 import com.sm8650.openisp.pipeline.CaptureQueue;
 import com.sm8650.openisp.rawvideo.RawColorScience;
+import com.sm8650.openisp.settings.OpenIspSettings;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -360,6 +362,7 @@ public final class LivePhotoController {
         float snapped = (z >= 1.5f) ? 2.0f : 1.0f;
         if (Math.abs(snapped - this.currentZoom) < 0.01f) return;
         this.currentZoom = snapped;
+        if (glPipeline != null) glPipeline.resetNpuTemporal();
         Log.i(TAG, "OPENISP_LIVE_ZOOM zoom=" + snapped + " isz=" + (snapped >= 1.99f));
         if (camHandler != null) camHandler.post(this::updateRepeatingRequest);
     }
@@ -988,6 +991,15 @@ public final class LivePhotoController {
                 throw new IllegalStateException("LiveVideoGlPipeline init failed");
             }
             glPipeline.setVibrance(vibrance);
+            if (OpenIspSettings.getVideoNpuDenoise(context)) {
+                try {
+                    File vdModel = AssetExtractor.extractModelAsset(context, AssetExtractor.VIDEO_DENOISE_MODEL_NAME);
+                    String libDir = context.getApplicationInfo().nativeLibraryDir;
+                    glPipeline.enableVideoNpuDenoise(libDir, vdModel.getAbsolutePath(), 1.0f);
+                } catch (Exception ne) {
+                    Log.w(TAG, "LivePhoto NPU denoise enable failed: " + ne.getMessage());
+                }
+            }
 
             startContinuousEncoder();
 

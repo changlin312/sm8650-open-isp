@@ -117,4 +117,14 @@ public final class RawPipeNative {
             String lensModel,
             ByteBuffer outThumbRgbaBuf,
             int thumbSize);
+
+    // ===== Video NPU Denoiser (GLES 3.2 <-> HTP v75 zero-copy AHB bridge) =====
+    public static native long nativeVideoDenoiseCreate(String nativeLibDir, String modelBinPath);
+    public static native boolean nativeVideoDenoiseGetGlHandles(long handle, int[] outHandles8);
+    public static native String nativeVideoDenoiseGetInfo(long handle);
+    public static native boolean nativeVideoDenoiseGetDeltaQuant(long handle, double[] outScaleZeroPoint2);
+    public static native boolean nativeVideoDenoiseExecute(long handle, boolean coldStart, double[] outNpuMs);
+    public static native int nativeVideoDenoiseSwapPrev(long handle);
+    public static native void nativeVideoDenoiseReset(long handle);
+    public static native void nativeVideoDenoiseDestroy(long handle);
 }
