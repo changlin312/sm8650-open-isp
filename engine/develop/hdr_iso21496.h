@@ -38,6 +38,7 @@ struct Stage3PostRcdGpuArgs {
     const float* lsc_map = nullptr;
     int lsc_w = 0, lsc_h = 0;
     float inv_wb_r = 1.0f, inv_wb_g = 1.0f, inv_wb_b = 1.0f, hl_pre_thresh = 0.92f;
+    float mfsr_wb_ratio_r = 1.0f, mfsr_wb_ratio_g = 1.0f, mfsr_wb_ratio_b = 1.0f;
     const float* ccm9 = nullptr;
     float black_floor = 0.0f, inv_bf = 1.0f, exp_scale = 1.0f;
     const float* base_x_grid = nullptr;

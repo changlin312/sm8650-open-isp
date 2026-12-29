@@ -1108,6 +1108,13 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     const float inv_wb_r = 1.0f / std::max(wb_r, 1e-4f);
     const float inv_wb_g = 1.0f / std::max(wb_g, 1e-4f);
     const float inv_wb_b = 1.0f / std::max(wb_b, 1e-4f);
+    // Stage 1 mfsr_splat_1_5x uses unnormalized 1/as_shot_neutral[c]; Stage 3 uses normalized Atmosphere WB.
+    const float wb1_r = 1.0f / std::max(1e-4f, p.as_shot_neutral[0]);
+    const float wb1_g = 1.0f / std::max(1e-4f, p.as_shot_neutral[1]);
+    const float wb1_b = 1.0f / std::max(1e-4f, p.as_shot_neutral[2]);
+    const float mfsr_wb_ratio_r = wb_r / wb1_r;
+    const float mfsr_wb_ratio_g = wb_g / wb1_g;
+    const float mfsr_wb_ratio_b = wb_b / wb1_b;
 
     float ccm[9];
     const int ccm_mode_used = build_wb_cam_to_display_p3_matrix(
@@ -1467,6 +1474,9 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         gargs.lsc_map = p.lsc_map; gargs.lsc_w = p.lsc_w; gargs.lsc_h = p.lsc_h;
         gargs.inv_wb_r = inv_wb_r; gargs.inv_wb_g = inv_wb_g; gargs.inv_wb_b = inv_wb_b;
         gargs.hl_pre_thresh = hl_pre_thresh;
+        gargs.mfsr_wb_ratio_r = mfsr_wb_ratio_r;
+        gargs.mfsr_wb_ratio_g = mfsr_wb_ratio_g;
+        gargs.mfsr_wb_ratio_b = mfsr_wb_ratio_b;
         gargs.ccm9 = ccm;
         gargs.black_floor = black_floor; gargs.inv_bf = inv_bf; gargs.exp_scale = exp_scale;
         gargs.base_x_grid = base_x_grid.empty() ? nullptr : base_x_grid.data();
@@ -1996,6 +2006,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
             for (int r = 0; r < ochunk_h; ++r) {
                 const int oy = oy_blk + r;
                 const int my = clamp_i(mfsr_cy0 + oy, 0, p.mfsr_h - 1);
+                const int ly1 = clamp_i(static_cast<int>(std::floor((oy + 0.5f) * (static_cast<float>(ch) / static_cast<float>(dev_h)))), 0, ch - 1);
                 const int16_t* det_row = p.mfsr_detail_y_q14 + static_cast<size_t>(my) * p.mfsr_w;
                 const uint8_t* gate_row = p.mfsr_gate_u8 + static_cast<size_t>(my) * p.mfsr_w;
                 const float* up_row = up_pad_rgb.data() + static_cast<size_t>(oy - oy_pad0) * dev_w * 3;
@@ -2008,12 +2019,21 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                 const float* h3 = y_blur_h.data() + static_cast<size_t>(clamp_i(oy + 1 - oy_pad0, 0, opad_h - 1)) * dev_w;
                 const float* h4 = y_blur_h.data() + static_cast<size_t>(clamp_i(oy + 2 - oy_pad0, 0, opad_h - 1)) * dev_w;
 
+                const float inv_dev_w_cw = static_cast<float>(cw) / static_cast<float>(dev_w);
                 for (int ox = 0; ox < dev_w; ++ox) {
                     const float y_lp = ((h0[ox] + h4[ox]) + 4.0f * (h1[ox] + h3[ox]) + 6.0f * h2[ox]) * 0.0625f;
                     const float y_base = yc_row[ox];
                     const float det_base = y_base - y_lp;
                     const int mx = clamp_i(mfsr_cx0 + ox, 0, p.mfsr_w - 1);
-                    const float det_mfsr = static_cast<float>(det_row[mx]) * (1.0f / 16384.0f);
+                    float lr = 1.0f, lg = 1.0f, lb = 1.0f;
+                    if (has_lsc) {
+                        const int lx1 = clamp_i(static_cast<int>(std::floor((ox + 0.5f) * inv_dev_w_cw)), 0, cw - 1);
+                        sample_rgb_lsc_gains(p, cy0 + ly1, cx0 + lx1, inv_wm1, inv_hm1, lr, lg, lb);
+                    }
+                    const float mfsr_scale = 0.2126f * (lr * mfsr_wb_ratio_r) +
+                                             0.7152f * (lg * mfsr_wb_ratio_g) +
+                                             0.0722f * (lb * mfsr_wb_ratio_b);
+                    const float det_mfsr = static_cast<float>(det_row[mx]) * (1.0f / 16384.0f) * mfsr_scale;
                     const float gate = static_cast<float>(gate_row[mx]) * (1.0f / 255.0f);
                     const float max_d = 0.35f * y_base + 0.01f;
                     const float delta = clampf(gate * (det_mfsr - det_base), -max_d, max_d);

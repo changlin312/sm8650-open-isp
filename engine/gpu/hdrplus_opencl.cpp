@@ -1897,6 +1897,9 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.inv_wb_g);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.inv_wb_b);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.hl_pre_thresh);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.mfsr_wb_ratio_r);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.mfsr_wb_ratio_g);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.mfsr_wb_ratio_b);
     for (int i = 0; i < 9; ++i) {
         cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.ccm9[i]);
     }

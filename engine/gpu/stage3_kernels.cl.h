@@ -152,6 +152,9 @@ __kernel void s3_develop_hncs_hdr(
     float inv_wb_g,
     float inv_wb_b,
     float hl_pre_thresh,
+    float mfsr_wb_ratio_r,
+    float mfsr_wb_ratio_g,
+    float mfsr_wb_ratio_b,
     float ccm0, float ccm1, float ccm2,
     float ccm3, float ccm4, float ccm5,
     float ccm6, float ccm7, float ccm8,
@@ -277,7 +280,22 @@ __kernel void s3_develop_hncs_hdr(
         float gw = rgb4.y;
         float bw = rgb4.z;
 
+        int lx1 = use_mfsr ? clamp((int)floor(((float)ox + 0.5f) * ((float)cw / (float)dev_w)), 0, cw - 1) : ox;
+        int ly1 = use_mfsr ? clamp((int)floor(((float)oy + 0.5f) * ((float)ch / (float)dev_h)), 0, ch - 1) : oy;
+        float lr = 1.0f, lg = 1.0f, lb = 1.0f;
+        int lsc_sampled = 0;
+
         if (use_mfsr) {
+            if (lsc_w >= 2 && lsc_h >= 2) {
+                float u = (float)(cx0 + lx1) / (float)max(1, W - 1);
+                float v = (float)(cy0 + ly1) / (float)max(1, H - 1);
+                lr = max(0.25f, s3_sample_lsc(lsc_map, lsc_w, lsc_h, u, v, 0));
+                float lg1 = s3_sample_lsc(lsc_map, lsc_w, lsc_h, u, v, 1);
+                float lg2 = s3_sample_lsc(lsc_map, lsc_w, lsc_h, u, v, 2);
+                lg = max(0.25f, 0.5f * (lg1 + lg2));
+                lb = max(0.25f, s3_sample_lsc(lsc_map, lsc_w, lsc_h, u, v, 3));
+                lsc_sampled = 1;
+            }
             float y_lp = ((y_hmem[ly + 0][lx] + y_hmem[ly + 4][lx]) +
                           4.0f * (y_hmem[ly + 1][lx] + y_hmem[ly + 3][lx]) +
                           6.0f * y_hmem[ly + 2][lx]) * 0.0625f;
@@ -286,7 +304,10 @@ __kernel void s3_develop_hncs_hdr(
             int mx = clamp(mfsr_cx0 + ox, 0, mfsr_w - 1);
             int my = clamp(mfsr_cy0 + oy, 0, mfsr_h - 1);
             size_t midx = (size_t)my * (size_t)mfsr_w + (size_t)mx;
-            float det_mfsr = (float)mfsr_detail_i16[midx] * (1.0f / 16384.0f);
+            float mfsr_scale = 0.2126f * (lr * mfsr_wb_ratio_r) +
+                               0.7152f * (lg * mfsr_wb_ratio_g) +
+                               0.0722f * (lb * mfsr_wb_ratio_b);
+            float det_mfsr = (float)mfsr_detail_i16[midx] * (1.0f / 16384.0f) * mfsr_scale;
             float gate = (float)mfsr_gate_u8[midx] * (1.0f / 255.0f);
             float max_d = 0.35f * y_base + 0.01f;
             float delta = clamp(gate * (det_mfsr - det_base), -max_d, max_d);
@@ -296,13 +317,9 @@ __kernel void s3_develop_hncs_hdr(
             bw *= ratio;
         }
 
-        int lx1 = use_mfsr ? clamp((int)floor(((float)ox + 0.5f) * ((float)cw / (float)dev_w)), 0, cw - 1) : ox;
-        int ly1 = use_mfsr ? clamp((int)floor(((float)oy + 0.5f) * ((float)ch / (float)dev_h)), 0, ch - 1) : oy;
-
-        // Highlight recovery
+        // Highlight recovery (reuses lsc_map sample when use_mfsr already sampled it)
         if (rw * inv_wb_r >= hl_pre_thresh || gw * inv_wb_g >= hl_pre_thresh || bw * inv_wb_b >= hl_pre_thresh) {
-            float lr = 1.0f, lg = 1.0f, lb = 1.0f;
-            if (lsc_w >= 2 && lsc_h >= 2) {
+            if (!lsc_sampled && lsc_w >= 2 && lsc_h >= 2) {
                 float u = (float)(cx0 + lx1) / (float)max(1, W - 1);
                 float v = (float)(cy0 + ly1) / (float)max(1, H - 1);
                 lr = max(0.25f, s3_sample_lsc(lsc_map, lsc_w, lsc_h, u, v, 0));
