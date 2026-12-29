@@ -100,6 +100,7 @@ struct RawPipeHandle {
     std::vector<float> scratch_final_bayer;
     std::vector<float> scratch_acc;
     std::vector<float> scratch_wsum;
+    std::vector<float> scratch_jdd_rgb;
     std::thread prealloc_thread;
 };
 
@@ -350,7 +351,10 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                             : ((active_slot == 1) ? "2.0x_isz" : "1.0x"));
     const bool use_isz_model = (use_isz && handle->npu.has_model(1));
     handle->npu.set_active_model(use_isz_model ? 1 : 0);
-    const char* npu_model_tag = use_isz_model ? "isz_v1" : "eld_v1";
+    const bool is_jdd_model = (handle->npu.output_spec().num_elements == 3u * 512u * 512u);
+    const char* npu_model_tag = is_jdd_model
+        ? (use_isz_model ? "jdd_v2_isz" : "jdd_v2")
+        : (use_isz_model ? "isz_v1" : "eld_v1");
     const sm8650::HP3NoiseProfile& src_prof = handle->profiles[active_slot];
     // Anchor matches the active NPU model's training domain:
     // - isz_v1 -> 2.0x ISZ @ ISO 1600 (src_prof)
@@ -440,6 +444,11 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
     const size_t n_px = static_cast<size_t>(img_h) * img_w;
     std::vector<float>& final_bayer = handle->scratch_final_bayer;
     final_bayer.resize(n_px);
+    std::vector<float>& jdd_rgb = handle->scratch_jdd_rgb;
+    bool jdd_rgb_ready = false;
+    if (is_jdd_model) {
+        jdd_rgb.resize(n_px * 3);
+    }
     double npu_ms = 0.0;
     size_t s2_active_tiles = 0;
     size_t s2_total_tiles = 0;
@@ -503,10 +512,10 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
             HtpPowerBurstGuard pwr_guard(handle->npu);
             std::vector<float>& acc = handle->scratch_acc;
             std::vector<float>& wsum = handle->scratch_wsum;
-            acc.resize(pad_px);
+            acc.resize(is_jdd_model ? (pad_px * 3) : pad_px);
             wsum.resize(pad_px);
             {
-                // Parallel 4-thread zero-init of ~118 MB acc+wsum buffers
+                // Parallel 4-thread zero-init of acc+wsum buffers
                 constexpr int kZThreads = 4;
                 std::thread zt[kZThreads];
                 for (int t = 0; t < kZThreads; ++t) {
@@ -516,7 +525,11 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
 #ifdef __ANDROID__
                         setpriority(PRIO_PROCESS, 0, 2);
 #endif
-                        std::memset(acc.data() + s0, 0, (s1 - s0) * sizeof(float));
+                        if (is_jdd_model) {
+                            std::memset(acc.data() + s0 * 3, 0, (s1 - s0) * 3 * sizeof(float));
+                        } else {
+                            std::memset(acc.data() + s0, 0, (s1 - s0) * sizeof(float));
+                        }
                         std::memset(wsum.data() + s0, 0, (s1 - s0) * sizeof(float));
                     });
                 }
@@ -534,9 +547,15 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                         return -3;
                     }
                     npu_ms += ex;
-                    sm8650::unpack_nchw_u16_and_accumulate(handle->npu.output_buffer(0), grid, active_tiles[0], cfa, active_ks[0],
-                                                           handle->npu.output_spec().scale, handle->npu.output_spec().offset,
-                                                           acc, wsum);
+                    if (is_jdd_model) {
+                        sm8650::unpack_jdd_nchw_u16_and_accumulate(handle->npu.output_buffer(0), grid, active_tiles[0], cfa, active_ks[0],
+                                                                   handle->npu.output_spec().scale, handle->npu.output_spec().offset,
+                                                                   acc, wsum);
+                    } else {
+                        sm8650::unpack_nchw_u16_and_accumulate(handle->npu.output_buffer(0), grid, active_tiles[0], cfa, active_ks[0],
+                                                               handle->npu.output_spec().scale, handle->npu.output_spec().offset,
+                                                               acc, wsum);
+                    }
                 } else {
                     sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, active_tiles[0], grid.tile_size,
                                                   active_ks[0], handle->npu.input_spec().scale, handle->npu.input_spec().offset,
@@ -563,9 +582,15 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                             }
                             const int other = (i & 1) ^ 1;
                             if (i > 0) {
-                                sm8650::unpack_nchw_u16_and_accumulate(
-                                    handle->npu.output_buffer(other), grid, active_tiles[i - 1], cfa, active_ks[i - 1],
-                                    handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
+                                if (is_jdd_model) {
+                                    sm8650::unpack_jdd_nchw_u16_and_accumulate(
+                                        handle->npu.output_buffer(other), grid, active_tiles[i - 1], cfa, active_ks[i - 1],
+                                        handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
+                                } else {
+                                    sm8650::unpack_nchw_u16_and_accumulate(
+                                        handle->npu.output_buffer(other), grid, active_tiles[i - 1], cfa, active_ks[i - 1],
+                                        handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
+                                }
                             }
                             if (static_cast<size_t>(i + 1) < s2_active_tiles) {
                                 sm8650::pack_tile_to_nchw_u16(
@@ -614,10 +639,17 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                         return -3;
                     }
                     const int last_slot = static_cast<int>((s2_active_tiles - 1) & 1);
-                    sm8650::unpack_nchw_u16_and_accumulate(
-                        handle->npu.output_buffer(last_slot), grid, active_tiles[s2_active_tiles - 1], cfa,
-                        active_ks[s2_active_tiles - 1],
-                        handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
+                    if (is_jdd_model) {
+                        sm8650::unpack_jdd_nchw_u16_and_accumulate(
+                            handle->npu.output_buffer(last_slot), grid, active_tiles[s2_active_tiles - 1], cfa,
+                            active_ks[s2_active_tiles - 1],
+                            handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
+                    } else {
+                        sm8650::unpack_nchw_u16_and_accumulate(
+                            handle->npu.output_buffer(last_slot), grid, active_tiles[s2_active_tiles - 1], cfa,
+                            active_ks[s2_active_tiles - 1],
+                            handle->npu.output_spec().scale, handle->npu.output_spec().offset, acc, wsum);
+                    }
                 }
             }
 
@@ -629,9 +661,17 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                                   ((cfg->hdr_headroom_stops > 0.01f) ? 1.0f : 0.45f);
             const sm8650::SnrBlendConfig snr_cfg = sm8650::make_snr_blend_config(
                 src_prof, iso, neff_map.valid() ? &neff_map : nullptr, n_eff, sh_bias);
-            sm8650::finalize_and_blend_bayer(grid, acc, wsum, merged_bayer.data(),
-                                             a_sh, a_hi, 0.04f, 0.35f, final_bayer.data(),
-                                             &ks_safe, &snr_cfg);
+            if (is_jdd_model) {
+                sm8650::finalize_and_blend_jdd_rgb(grid, acc, wsum, merged_bayer.data(), cfa,
+                                                   a_sh, a_hi, 0.04f, 0.35f, jdd_rgb.data(),
+                                                   &ks_safe, &snr_cfg);
+                jdd_rgb_ready = true;
+                std::memcpy(final_bayer.data(), merged_bayer.data(), n_px * sizeof(float));
+            } else {
+                sm8650::finalize_and_blend_bayer(grid, acc, wsum, merged_bayer.data(),
+                                                 a_sh, a_hi, 0.04f, 0.35f, final_bayer.data(),
+                                                 &ks_safe, &snr_cfg);
+            }
         }
     }
     const double stage2_wall_ms = ms_since(t_s2_0);
@@ -747,6 +787,7 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
             : 0.50f;
         hp.vibrance = std::min(1.0f, std::max(0.0f, cfg->vibrance));
         hp.yuv420_out = want_yuv;
+        hp.pre_demosaiced_rgb_01 = jdd_rgb_ready ? jdd_rgb.data() : nullptr;
         hp.iso = static_cast<float>(iso);
         hp.digital_zoom = eff_dz;
         if (use_isz || eff_dz >= 1.5f) {

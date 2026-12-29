@@ -11,8 +11,10 @@ import java.io.InputStream;
 
 public final class AssetExtractor {
     private static final String TAG = "OpenISP";
-    public static final String MODEL_NAME = "pmrid_hp3_v2_w8a16_v75.bin";
-    public static final String MODEL_ISZ_NAME = "pmrid_hp3_isz_v2_w8a16_v75.bin";
+    // Default: JDD-HP3-v2 (single-stage Bayer -> Linear RGB on HTP v75)
+    // Fallback: switch back to "pmrid_hp3_v2_w8a16_v75.bin" / "pmrid_hp3_isz_v2_w8a16_v75.bin"
+    public static final String MODEL_NAME = "jdd_hp3_v2_w8a16_v75.bin";
+    public static final String MODEL_ISZ_NAME = "jdd_hp3_v2_isz_w8a16_v75.bin";
     public static final String NOISE_PROFILE_NAME = "hp3_eld_noise_profile_1.0x.json";
     public static final String NOISE_PROFILE_ISZ_NAME = "hp3_eld_noise_profile_2.0x.json";
     public static final String NOISE_PROFILE_UW_NAME = "uw_eld_noise_profile_0.7x.json";

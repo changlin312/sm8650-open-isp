@@ -499,7 +499,7 @@ def main() -> int:
             conds = sample_iso_neff(clean_rgb.shape[0])
             inp_k_list = []
             for b, (iso, n_eff) in enumerate(conds):
-                n_b = synth.add_noise(clean_rggb[b : b + 1], iso=iso, n_eff=n_eff)
+                n_b = synth.add_noise(clean_rggb[b : b + 1], iso=iso, n_eff=n_eff, jitter_corr=synth.use_spatial_corr)
                 inp_k_list.append(synth.ksigma_transform(n_b, iso=iso, n_eff=n_eff, inverse=False) * 256.0)
             inp_k = torch.cat(inp_k_list, dim=0)
 

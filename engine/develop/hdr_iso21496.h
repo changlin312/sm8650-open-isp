@@ -91,6 +91,7 @@ struct HdrDevelopParams {
     int mfsr_h = 0;
     bool mfsr_on_gpu_only = false;              // true when MFSR buffers stay resident on GPU (zero 81MB readback)
     bool yuv420_out = false;                    // true = request GPU planar YUV420 + 1/4-res GainMap output
+    const float* pre_demosaiced_rgb_01 = nullptr; // optional [H * W * 3] linear camera RGB from JDD NPU (skips RCD)
     Stage3PostRcdGpuFn gpu_post_rcd_fn = nullptr;
     void* gpu_post_rcd_ctx = nullptr;
 };

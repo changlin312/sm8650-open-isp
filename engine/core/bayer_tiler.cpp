@@ -825,4 +825,236 @@ void residual_blend_bayer(const float* merged_01,
     }
 }
 
+void unpack_jdd_nchw_u16_and_accumulate(const uint16_t* in_nchw_u16,
+                                        const TileGrid& grid,
+                                        const TileCoord& coord,
+                                        const std::string& cfa,
+                                        const KSigmaAffine& ksigma,
+                                        double q_out_scale,
+                                        int32_t q_out_offset,
+                                        std::vector<float>& acc_rgb,
+                                        std::vector<float>& wsum) {
+    const int T = grid.tile_size;
+    const int pad_w = grid.padded_w;
+    const size_t plane_sz = static_cast<size_t>(T) * static_cast<size_t>(T);
+
+    const uint16_t* pR = in_nchw_u16;
+    const uint16_t* pG = in_nchw_u16 + plane_sz;
+    const uint16_t* pB = in_nchw_u16 + plane_sz * 2;
+
+    const float deq_mul = static_cast<float>(q_out_scale) * ksigma.inv_mul;
+    const float deq_add = static_cast<float>(q_out_scale * static_cast<double>(q_out_offset)) * ksigma.inv_mul + ksigma.inv_add;
+    auto deq_inv = [&](uint16_t u) -> float {
+        const float v = static_cast<float>(u) * deq_mul + deq_add;
+        return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    };
+
+    const bool flip_y = (cfa == "GBRG" || cfa == "BGGR");
+    const bool flip_x = (cfa == "GRBG" || cfa == "BGGR");
+
+    for (int sy = 0; sy < T; ++sy) {
+        const int dy = flip_y ? (T - 1 - sy) : sy;
+        const size_t src_row = static_cast<size_t>(sy) * T;
+        const size_t dst_row = static_cast<size_t>(coord.y + dy) * pad_w + static_cast<size_t>(coord.x);
+        const float* win_row = grid.window_2d.data() + static_cast<size_t>(dy) * T;
+        float* a_ptr = acc_rgb.data() + dst_row * 3;
+        float* w_ptr = wsum.data() + dst_row;
+
+        if (!flip_x) {
+            for (int sx = 0; sx < T; ++sx) {
+                const float w = win_row[sx];
+                const float r = deq_inv(pR[src_row + sx]);
+                const float g = deq_inv(pG[src_row + sx]);
+                const float b = deq_inv(pB[src_row + sx]);
+                const size_t o = static_cast<size_t>(sx) * 3;
+                a_ptr[o]     += r * w;
+                a_ptr[o + 1] += g * w;
+                a_ptr[o + 2] += b * w;
+                w_ptr[sx]    += w;
+            }
+        } else {
+            for (int sx = 0; sx < T; ++sx) {
+                const int dx = T - 1 - sx;
+                const float w = win_row[dx];
+                const float r = deq_inv(pR[src_row + sx]);
+                const float g = deq_inv(pG[src_row + sx]);
+                const float b = deq_inv(pB[src_row + sx]);
+                const size_t o = static_cast<size_t>(dx) * 3;
+                a_ptr[o]     += r * w;
+                a_ptr[o + 1] += g * w;
+                a_ptr[o + 2] += b * w;
+                w_ptr[dx]    += w;
+            }
+        }
+    }
+}
+
+namespace {
+
+inline int cfa_color_id(int y, int x, int cfa_id) {
+    // Returns 0=R, 1=G, 2=B
+    const int idx = ((y & 1) << 1) | (x & 1);
+    static const int kLut[4][4] = {
+        {1, 2, 0, 1},  // 0: GBRG
+        {0, 1, 1, 2},  // 1: RGGB
+        {1, 0, 2, 1},  // 2: GRBG
+        {2, 1, 1, 0},  // 3: BGGR
+    };
+    return kLut[cfa_id & 3][idx];
+}
+
+inline int cfa_str_to_id(const std::string& cfa) {
+    if (cfa == "RGGB") return 1;
+    if (cfa == "GRBG") return 2;
+    if (cfa == "BGGR") return 3;
+    return 0;  // GBRG
+}
+
+inline void bilinear_bayer_rgb_at(const float* bayer, int H, int W, int cfa_id,
+                                  int y, int x, float& out_r, float& out_g, float& out_b) {
+    auto s = [&](int yy, int xx) -> float {
+        return bayer[static_cast<size_t>(clampi_bt(yy, 0, H - 1)) * W + clampi_bt(xx, 0, W - 1)];
+    };
+    const int col = cfa_color_id(y, x, cfa_id);
+    const float c = s(y, x);
+    if (col == 0) {  // R site
+        out_r = c;
+        out_g = 0.25f * (s(y - 1, x) + s(y + 1, x) + s(y, x - 1) + s(y, x + 1));
+        out_b = 0.25f * (s(y - 1, x - 1) + s(y - 1, x + 1) + s(y + 1, x - 1) + s(y + 1, x + 1));
+    } else if (col == 2) {  // B site
+        out_b = c;
+        out_g = 0.25f * (s(y - 1, x) + s(y + 1, x) + s(y, x - 1) + s(y, x + 1));
+        out_r = 0.25f * (s(y - 1, x - 1) + s(y - 1, x + 1) + s(y + 1, x - 1) + s(y + 1, x + 1));
+    } else {  // G site
+        out_g = c;
+        const int left_col = cfa_color_id(y, x - 1, cfa_id);
+        const float h_avg = 0.5f * (s(y, x - 1) + s(y, x + 1));
+        const float v_avg = 0.5f * (s(y - 1, x) + s(y + 1, x));
+        if (left_col == 0) {
+            out_r = h_avg;
+            out_b = v_avg;
+        } else {
+            out_r = v_avg;
+            out_b = h_avg;
+        }
+    }
+}
+
+}  // namespace
+
+void finalize_and_blend_jdd_rgb(const TileGrid& grid,
+                                const std::vector<float>& acc_rgb,
+                                const std::vector<float>& wsum,
+                                const float* merged_01,
+                                const std::string& cfa,
+                                float alpha_shadow,
+                                float alpha_highlight,
+                                float luma_low,
+                                float luma_high,
+                                float* out_rgb_01,
+                                const KSigmaSafeRange* safe_range,
+                                const SnrBlendConfig* snr_cfg) {
+    const int H = grid.img_h;
+    const int W = grid.img_w;
+    const int pad_w = grid.padded_w;
+    const int h2 = H / 2;
+    const int w2 = W / 2;
+    const int cfa_id = cfa_str_to_id(cfa);
+    const bool const_alpha = (alpha_shadow == alpha_highlight);
+    const bool use_snr = (snr_cfg != nullptr && snr_cfg->enabled && !const_alpha);
+    const bool use_guard = (safe_range != nullptr && safe_range->enabled);
+    const float inv_range = 1.0f / std::max(1e-5f, luma_high - luma_low);
+
+    std::vector<float> buf0, buf1, buf2;
+    float *row_prev = nullptr, *row_curr = nullptr, *row_next = nullptr;
+    if (use_snr) {
+        buf0.resize(static_cast<size_t>(w2));
+        buf1.resize(static_cast<size_t>(w2));
+        buf2.resize(static_cast<size_t>(w2));
+        row_prev = buf0.data();
+        row_curr = buf1.data();
+        row_next = buf2.data();
+        fill_quad_luma_row(merged_01, W, H, 0, row_prev);
+        fill_quad_luma_row(merged_01, W, H, 0, row_curr);
+    }
+
+    for (int y2 = 0; y2 < h2; ++y2) {
+        if (use_snr) {
+            fill_quad_luma_row(merged_01, W, H, y2 + 1, row_next);
+        }
+        const int y = y2 * 2;
+        const size_t mr0 = static_cast<size_t>(y) * W;
+        const size_t mr1 = static_cast<size_t>(y + 1) * W;
+        for (int x2 = 0; x2 < w2; ++x2) {
+            const int x = x2 * 2;
+            const float m00 = merged_01[mr0 + x];
+            const float m01 = merged_01[mr0 + x + 1];
+            const float m10 = merged_01[mr1 + x];
+            const float m11 = merged_01[mr1 + x + 1];
+            float a = alpha_shadow;
+            if (use_snr) {
+                const int xm = (x2 > 0) ? (x2 - 1) : 0;
+                const int xp = (x2 + 1 < w2) ? (x2 + 1) : (w2 - 1);
+                const float luma_lp = (row_prev[xm] + row_prev[x2] + row_prev[xp] +
+                                       row_curr[xm] + row_curr[x2] + row_curr[xp] +
+                                       row_next[xm] + row_next[x2] + row_next[xp]) * (1.0f / 9.0f);
+                const float ne = (snr_cfg->neff_map && snr_cfg->neff_map->valid())
+                                 ? sample_spatial_neff(*snr_cfg->neff_map, y2, x2)
+                                 : snr_cfg->scalar_n_eff;
+                a = compute_snr_adaptive_alpha(luma_lp, ne, *snr_cfg);
+            } else if (!const_alpha) {
+                const float luma = 0.25f * (m00 + m01 + m10 + m11);
+                const float t = std::min(1.0f, std::max(0.0f, (luma - luma_low) * inv_range));
+                a = alpha_shadow + (alpha_highlight - alpha_shadow) * t;
+            }
+            if (use_guard) {
+                const float q_max = std::max(std::max(m00, m01), std::max(m10, m11));
+                a = apply_ksigma_safe_guard(a, q_max, safe_range);
+            }
+            const float ia = 1.0f - a;
+
+            for (int dy = 0; dy < 2; ++dy) {
+                const int yy = y + dy;
+                const size_t prow = static_cast<size_t>(yy) * pad_w + static_cast<size_t>(x);
+                const size_t orow = (static_cast<size_t>(yy) * W + static_cast<size_t>(x)) * 3;
+                for (int dx = 0; dx < 2; ++dx) {
+                    const float ws = wsum[prow + dx];
+                    float jr = 0.0f, jg = 0.0f, jb = 0.0f;
+                    if (ws > 1e-6f && a > 1e-4f) {
+                        const float inv_w = 1.0f / ws;
+                        const size_t aidx = (prow + dx) * 3;
+                        jr = clampf_bt(acc_rgb[aidx]     * inv_w, 0.0f, 1.0f);
+                        jg = clampf_bt(acc_rgb[aidx + 1] * inv_w, 0.0f, 1.0f);
+                        jb = clampf_bt(acc_rgb[aidx + 2] * inv_w, 0.0f, 1.0f);
+                    }
+                    const size_t oidx = orow + static_cast<size_t>(dx) * 3;
+                    if (a >= 0.999f && ws > 1e-6f) {
+                        out_rgb_01[oidx]     = jr;
+                        out_rgb_01[oidx + 1] = jg;
+                        out_rgb_01[oidx + 2] = jb;
+                    } else {
+                        float br = 0.0f, bg = 0.0f, bb = 0.0f;
+                        bilinear_bayer_rgb_at(merged_01, H, W, cfa_id, yy, x + dx, br, bg, bb);
+                        if (ws <= 1e-6f) {
+                            out_rgb_01[oidx]     = br;
+                            out_rgb_01[oidx + 1] = bg;
+                            out_rgb_01[oidx + 2] = bb;
+                        } else {
+                            out_rgb_01[oidx]     = clampf_bt(ia * br + a * jr, 0.0f, 1.0f);
+                            out_rgb_01[oidx + 1] = clampf_bt(ia * bg + a * jg, 0.0f, 1.0f);
+                            out_rgb_01[oidx + 2] = clampf_bt(ia * bb + a * jb, 0.0f, 1.0f);
+                        }
+                    }
+                }
+            }
+        }
+        if (use_snr) {
+            float* tmp_ptr = row_prev;
+            row_prev = row_curr;
+            row_curr = row_next;
+            row_next = tmp_ptr;
+        }
+    }
+}
+
 }  // namespace sm8650

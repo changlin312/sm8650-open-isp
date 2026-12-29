@@ -75,9 +75,10 @@
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `JDD-v2` QNN FP32 (`QnnCpu.dll`) | **`120.00 dB`** | `120.00` | `120.00` | `120.00` | `120.00` | **`0.00000`** | `0.0000` |
 | `JDD-v1` QNN W8A16 (`QnnHtp.dll` PC) | `73.08 dB` | `73.29` | `71.65` | `72.22` | `75.17` | `0.25150` (G) | `-0.1749 ~ -0.2515` |
-| **`JDD-v2` QNN W8A16 (`QnnHtp.dll` PC)** | **`72.18 dB`** (**PASS**) | `72.49` | `70.75` | `71.84` | `73.65` | **`0.13790`** (R, **`-45%`**) | **`-0.0696 ~ -0.0774`** (**`3.2×↓`**) |
+| `JDD-v2` QNN W8A16 (`QnnHtp.dll` PC) | `72.18 dB` | `72.49` | `70.75` | `71.84` | `73.65` | `0.13790` (R) | `-0.0696 ~ -0.0774` |
+| **`JDD-v2` 真机 SM8650 HTP v75 (Root)** | **`76.61 dB`** (**PASS**) | **`76.23`** | **`74.23`** | **`75.26`** | **`80.73`** | **`0.03439`** (**PASS**) | **`-0.0093 ~ -0.0212`** (**`5.5×↓`**) |
 
-> **关键惊喜**：未经任何额外量化技巧，`JDD-v2` 的 `G` 通道 PC 仿真量化偏置就已从 `JDD-v1` 的 `-0.175 ~ -0.252 DN` 大幅降至 **`-0.070 ~ -0.077 DN`**（按 `JDD-v1` 真机比 PC 低 `~2.1×` 推算，真机 `JDD-v2` 预期可压至 **`< 0.05 DN`** 并达 `~76–77 dB`）。
+> **真机终验全项 PASS**：纯 HTP 稳态耗时 **`3.00–3.04 ms/tile`**（`2,996–3,039 us`，`63 tiles` 墙钟 `2,494 ms`）；`max |G_bias|` 从 `JDD-v1` 的 `0.1174 DN` 骤降至 **`0.0212 DN`**（全局 `max |ch_bias| = 0.03439 DN < 0.05 DN`）；Root vs Non-Root `shell` (`uid=2000`) **`0.000000 DN`（100% Bit-Exact）**。
 
 ---
 
@@ -97,3 +98,41 @@ C:\Users\17996\anaconda3\envs\sm8650-research\python.exe scripts/qnn_export/veri
   --device-root-dir local_data/outputs/qnn_device_verify_jdd_v2/root `
   --device-shell-dir local_data/outputs/qnn_device_verify_jdd_v2/shell
 ```
+
+---
+
+## 6. `JDD-HP3-v2-ISZ`（`2.0× ISZ`）热启动补训与真机终验
+
+- **训练配置**：完整热启动 `192/192` tensors 自 `jdd_hp3_v2_best.pth`，切换为 `manifests/hp3_eld_noise_profile_2.0x.json` + **`jitter_corr=True`**（3×3 Remosaic 空间相关泛化），`55 epochs × 640 samples/ep`，`bfloat16` AMP，耗时 **`3316.5 s`（55m 30s）**，峰值显存 **`1111.5 MiB`**。
+- **固定 32-crop 合成真值验证集对比（`2.0× ISZ` 噪声域）**：
+  - `PMRID-HP3-v2 + RCD`（WB 预缩放）：`38.951 dB`（DIV2K `35.125`, HP3 `45.328`, `grad=0.01320`, `chroma=0.01692`）
+  - **`JDD-HP3-v2-ISZ` (`ema@E50`)**：**`46.282 dB`**（**`+7.33 dB`**, DIV2K `42.926`, HP3 `51.875`, `grad=0.00568`, `chroma=0.00556`）
+- **QAIRT `2.53.0` `W8A16` 真机终验（魅族 21, `min-max / min-max`, 隔离目录）**：
+  - 产物：`local_data/qnn_binaries/jdd_hp3_v2_isz_w8a16_v75.bin`（`4,239,360` B / `4.04 MiB`, `in_scale=0.061979, in_off=-6, out_scale=0.062178, out_off=-8`）
+  - **纯 HTP 稳态耗时（excl. wait）**：**`3.04–3.08 ms/tile`**（`3,044–3,077 us`, `63 tiles` 墙钟 `2,495 ms`，门禁 `<= 3.5 ms/tile` **PASS**）
+  - **真机 Linear RGB PSNR (vs PyTorch FP32)**：**`73.72 dB`**（`night 73.54`, `isz21 70.73`, `indoor 72.98`, `backlit 77.61`，门禁 `>= 65.0 dB` **PASS**）
+  - **`max |G_bias|`**: **`0.0071 DN`**（全局 `max |ch_bias| = 0.0734 DN` on B 通道）
+  - **Root vs Non-Root `shell` (`uid=2000`)**：**`0.000000 DN`（100% Bit-Exact）**
+- **`isz21` 实拍盲测对比（[`detail`](jdd_v2_isz_crops/isz21_detail_200pct.jpg) | [`shadow`](jdd_v2_isz_crops/isz21_shadow_200pct.jpg)）**：
+  - 暗部 G 代理降噪 **`+1.68 dB`**（优于 `PMRID-v2 + RCD` `+1.29 dB` 与 `JDD-v2 1.0×` `+1.62 dB`）；
+  - 细节保留 **`0.978`**（`adapt = 0.982`），高频伪色 `fc_lap` **`-16% / -26%`**；
+  - 暗部色偏（相对 `HDR+ Phys + RCD`）为 `RG:+0.1450 / BG:+0.2686 DN`（200% 拼图肉眼完全中性、零偏色、零拉链纹）。
+
+---
+
+## 7. C++ 引擎与 App 管线正式集成 + 真机端到端冒烟验证
+
+- **核心改动**：
+  - [`engine/core/bayer_tiler.{h,cpp}`](../engine/core/bayer_tiler.h)：新增 `unpack_jdd_nchw_u16_and_accumulate` 与 `finalize_and_blend_jdd_rgb`（复用 `KSigmaSafeRange` + `SNR_eff` 自适应残差混合）；
+  - [`engine/develop/hdr_iso21496.{h,cpp}`](../engine/develop/hdr_iso21496.h)：新增 `pre_demosaiced_rgb_01`，GPU 路径直接将 WB 缩放后的 FP16 RGBA 传入 `rcd_rgb_h4` 跳过 OpenCL RCD（零改动复用 CCM、LSC、HNCS、Vibrance、MFSR 1.5×、ISO 21496-1 Gain Map、Rotate、YUV420）；
+  - [`engine/api/raw_pipe_api.cpp`](../engine/api/raw_pipe_api.cpp) 与 [`engine/cli/main.cpp`](../engine/cli/main.cpp)：按 `output_spec().num_elements == 3*512*512` 自动识别 JDD 模型并保留原 `PMRID-v2 + RCD` 回退路径；按 `use_isz_model` 自动路由 `1.0×` / `2.0× ISZ`；
+  - [`research/configs/phase1_default.yaml`](../research/configs/phase1_default.yaml)、[`app/openisp/build.gradle.kts`](../app/openisp/build.gradle.kts)、[`AssetExtractor.java`](../app/openisp/src/com/sm8650/openisp/pipeline/AssetExtractor.java)：默认切至 `jdd_hp3_v2_w8a16_v75.bin` + `jdd_hp3_v2_isz_w8a16_v75.bin`（保留回退注释）。
+- **Android `arm64-v8a` 交叉编译**：一次通过，零错误零警告（`libmyrawpipe.so` `3.50 MB`, `raw_pipe_cli` `4.42 MB`）。
+- **魅族 21 端到端冒烟实测（`OpenCL HDR+ → HTP v75 JDD ION_ZERO_COPY 2-slot → Stage 3 HNCS PPM`）**：
+
+| 场景 | 输出分辨率 | `load_ms` | `merge_ms` | `stage2_ms` (`npu_ms`) | `stage3+ppm_ms` | `n_eff` | 预览图 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`night` (`1.0×`)** | `4000×3000` | `181.4` | `1297.9` | `855.7` (`393.8`) | `353.4` | `6.550` | [`jdd_v2_e2e_night_prev.jpg`](jdd_v2_e2e_night_prev.jpg) |
+| **`isz21` (`2.0× ISZ`)** | `4000×3000` | `162.5` | `1263.7` | `773.1` (`399.1`) | `369.5` | `6.283` | [`jdd_v2_e2e_isz21_prev.jpg`](jdd_v2_e2e_isz21_prev.jpg) |
+
+两路 12MP 实拍端到端均一次跑通，零崩溃、零拼缝、零偏色、字符锐利。**已具备合并回 `main` 的条件**（后续可独立做 NEON + 4 线程加速 `unpack_jdd`/`finalize_and_blend_jdd_rgb`，将 `stage2_ms` 从 `~770–855 ms` 进一步压至 `~300 ms` 级别）。

@@ -267,10 +267,12 @@ int run_stage2_denoise(const CliArgs& a,
         return 1;
     }
 
+    const bool is_jdd_model = (runner.output_spec().num_elements == 3u * 512u * 512u);
     auto t_tile0 = Clock::now();
     const sm8650::TileGrid grid = sm8650::build_bayer_tile_grid(img_h, img_w, 512, 32);
-    std::vector<float> acc(static_cast<size_t>(grid.padded_h) * grid.padded_w, 0.0f);
-    std::vector<float> wsum(static_cast<size_t>(grid.padded_h) * grid.padded_w, 0.0f);
+    const size_t pad_px = static_cast<size_t>(grid.padded_h) * grid.padded_w;
+    std::vector<float> acc(is_jdd_model ? (pad_px * 3) : pad_px, 0.0f);
+    std::vector<float> wsum(pad_px, 0.0f);
 
     double pack_ms = 0.0, npu_ms = 0.0, unpack_ms = 0.0;
     const size_t n_tiles = grid.tiles.size();
@@ -293,14 +295,18 @@ int run_stage2_denoise(const CliArgs& a,
             npu_ms += exec_ms;
 
             auto tu0 = Clock::now();
-            sm8650::unpack_nchw_u16_and_accumulate(out_ptr, grid, coord, cfa, ks,
-                                                   runner.output_spec().scale, runner.output_spec().offset,
-                                                   acc, wsum);
+            if (is_jdd_model) {
+                sm8650::unpack_jdd_nchw_u16_and_accumulate(out_ptr, grid, coord, cfa, ks,
+                                                           runner.output_spec().scale, runner.output_spec().offset,
+                                                           acc, wsum);
+            } else {
+                sm8650::unpack_nchw_u16_and_accumulate(out_ptr, grid, coord, cfa, ks,
+                                                       runner.output_spec().scale, runner.output_spec().offset,
+                                                       acc, wsum);
+            }
             unpack_ms += ms_since(tu0);
         }
     } else {
-        // 2-slot double-buffered ION pipeline with ONE persistent CPU worker thread
-        // (eliminates 63x thread clone/join overhead and LITTLE-core scheduling jitter).
         auto tp0 = Clock::now();
         sm8650::pack_tile_to_nchw_u16(merged_bayer.data(), img_h, img_w, cfa, grid.tiles[0], grid.tile_size,
                                       ks, runner.input_spec().scale, runner.input_spec().offset,
@@ -326,9 +332,15 @@ int run_stage2_denoise(const CliArgs& a,
                 const int other = (i & 1) ^ 1;
                 if (i > 0) {
                     auto tu0 = Clock::now();
-                    sm8650::unpack_nchw_u16_and_accumulate(
-                        runner.output_buffer(other), grid, grid.tiles[i - 1], cfa, ks,
-                        runner.output_spec().scale, runner.output_spec().offset, acc, wsum);
+                    if (is_jdd_model) {
+                        sm8650::unpack_jdd_nchw_u16_and_accumulate(
+                            runner.output_buffer(other), grid, grid.tiles[i - 1], cfa, ks,
+                            runner.output_spec().scale, runner.output_spec().offset, acc, wsum);
+                    } else {
+                        sm8650::unpack_nchw_u16_and_accumulate(
+                            runner.output_buffer(other), grid, grid.tiles[i - 1], cfa, ks,
+                            runner.output_spec().scale, runner.output_spec().offset, acc, wsum);
+                    }
                     unpack_ms += ms_since(tu0);
                 }
                 if (static_cast<size_t>(i + 1) < n_tiles) {
@@ -377,35 +389,95 @@ int run_stage2_denoise(const CliArgs& a,
         cv.notify_one();
         cpu_worker.join();
         if (failed) return 1;
-        // Drain final tile output
         auto tu0 = Clock::now();
         const int last_slot = static_cast<int>((n_tiles - 1) & 1);
-        sm8650::unpack_nchw_u16_and_accumulate(
-            runner.output_buffer(last_slot), grid, grid.tiles[n_tiles - 1], cfa, ks,
-            runner.output_spec().scale, runner.output_spec().offset, acc, wsum);
+        if (is_jdd_model) {
+            sm8650::unpack_jdd_nchw_u16_and_accumulate(
+                runner.output_buffer(last_slot), grid, grid.tiles[n_tiles - 1], cfa, ks,
+                runner.output_spec().scale, runner.output_spec().offset, acc, wsum);
+        } else {
+            sm8650::unpack_nchw_u16_and_accumulate(
+                runner.output_buffer(last_slot), grid, grid.tiles[n_tiles - 1], cfa, ks,
+                runner.output_spec().scale, runner.output_spec().offset, acc, wsum);
+        }
         unpack_ms += ms_since(tu0);
     }
 
     auto tb0 = Clock::now();
-    std::vector<float> final_bayer(static_cast<size_t>(img_h) * img_w);
     float a_sh = a.full_ai ? 1.0f : a.alpha_shadow;
     float a_hi = a.full_ai ? 1.0f : a.alpha_highlight;
     sm8650::SnrBlendConfig snr_cfg;
     if (!a.full_ai && !a.legacy_luma_blend) {
         snr_cfg = sm8650::make_snr_blend_config(prof, iso, neff_map, static_cast<float>(n_eff), 0.0f);
     }
-    sm8650::finalize_and_blend_bayer(grid, acc, wsum, merged_bayer.data(),
-                                     a_sh, a_hi, a.luma_low, a.luma_high, final_bayer.data(),
-                                     nullptr, snr_cfg.enabled ? &snr_cfg : nullptr);
-    double blend_ms = ms_since(tb0);
-    double stage2_wall_ms = ms_since(t_tile0);
-
-    auto tw0 = Clock::now();
-    if (!sm8650::write_bayer_dng_like(ref_dng_path, final_bayer.data(), img_w, img_h, a.out_dng, &err)) {
-        std::fprintf(stderr, "ERR write DNG: %s\n", err.c_str());
-        return 1;
+    double write_ms = 0.0;
+    double blend_ms = 0.0;
+    double stage2_wall_ms = 0.0;
+    if (is_jdd_model) {
+        std::vector<float> jdd_rgb(static_cast<size_t>(img_h) * img_w * 3);
+        sm8650::finalize_and_blend_jdd_rgb(grid, acc, wsum, merged_bayer.data(), cfa,
+                                           a_sh, a_hi, a.luma_low, a.luma_high, jdd_rgb.data(),
+                                           nullptr, snr_cfg.enabled ? &snr_cfg : nullptr);
+        blend_ms = ms_since(tb0);
+        stage2_wall_ms = ms_since(t_tile0);
+        if (!a.out_ppm.empty()) {
+            auto tw0 = Clock::now();
+            sm8650::HdrDevelopParams hp;
+            hp.width = img_w;
+            hp.height = img_h;
+            hp.cfa_id = (cfa == "RGGB") ? 1 : ((cfa == "GRBG") ? 2 : ((cfa == "BGGR") ? 3 : 0));
+            std::memcpy(hp.as_shot_neutral, a.asn, sizeof(hp.as_shot_neutral));
+            std::memcpy(hp.color_matrix1, a.cm1, sizeof(hp.color_matrix1));
+            std::memcpy(hp.color_matrix2, a.cm2, sizeof(hp.color_matrix2));
+            hp.hdr_headroom_stops = a.hdr_headroom;
+            hp.exposure_scale = a.post_raw_boost;
+            hp.enable_global_roi_exposure = (a.exp_policy == 0);
+            hp.local_shadow_lift = (a.exp_policy == 1) ? 1.0f : 0.0f;
+            hp.wb_mode = a.wb_mode;
+            hp.scene_bv = a.scene_bv;
+            hp.iso = static_cast<float>(iso);
+            hp.pre_demosaiced_rgb_01 = jdd_rgb.data();
+            std::vector<uint8_t> rgba(static_cast<size_t>(img_w) * img_h * 4);
+            std::vector<uint8_t> gm(static_cast<size_t>(img_w / 2) * (img_h / 2));
+            sm8650::HdrGainMapMeta gm_meta;
+            int ow = 0, oh = 0;
+            if (!sm8650::develop_stage3_hncs_hdr(merged_bayer.data(), hp, rgba.data(), ow, oh, gm.data(), gm_meta)) {
+                std::fprintf(stderr, "ERR JDD Stage-3 develop failed\n");
+                return 1;
+            }
+            FILE* fp = std::fopen(a.out_ppm.c_str(), "wb");
+            if (!fp) {
+                std::fprintf(stderr, "ERR open out_ppm: %s\n", a.out_ppm.c_str());
+                return 1;
+            }
+            std::fprintf(fp, "P6\n%d %d\n255\n", ow, oh);
+            std::vector<uint8_t> rgb_row(static_cast<size_t>(ow) * 3);
+            for (int y = 0; y < oh; ++y) {
+                const uint8_t* sr = rgba.data() + static_cast<size_t>(y) * ow * 4;
+                for (int x = 0; x < ow; ++x) {
+                    rgb_row[x * 3]     = sr[x * 4];
+                    rgb_row[x * 3 + 1] = sr[x * 4 + 1];
+                    rgb_row[x * 3 + 2] = sr[x * 4 + 2];
+                }
+                std::fwrite(rgb_row.data(), 1, rgb_row.size(), fp);
+            }
+            std::fclose(fp);
+            write_ms = ms_since(tw0);
+        }
+    } else {
+        std::vector<float> final_bayer(static_cast<size_t>(img_h) * img_w);
+        sm8650::finalize_and_blend_bayer(grid, acc, wsum, merged_bayer.data(),
+                                         a_sh, a_hi, a.luma_low, a.luma_high, final_bayer.data(),
+                                         nullptr, snr_cfg.enabled ? &snr_cfg : nullptr);
+        blend_ms = ms_since(tb0);
+        stage2_wall_ms = ms_since(t_tile0);
+        auto tw0 = Clock::now();
+        if (!sm8650::write_bayer_dng_like(ref_dng_path, final_bayer.data(), img_w, img_h, a.out_dng, &err)) {
+            std::fprintf(stderr, "ERR write DNG: %s\n", err.c_str());
+            return 1;
+        }
+        write_ms = ms_since(tw0);
     }
-    double write_ms = ms_since(tw0);
 
     std::printf("[TIMING] mode=%s mem=%s pipe=%s tiles=%zu load_ms=%.2f merge_ms=%.2f align_ms=%.2f wiener_ms=%.2f "
                 "qnn_init_ms=%.2f pack_ms=%.2f npu_ms=%.2f unpack_ms=%.2f blend_ms=%.2f "

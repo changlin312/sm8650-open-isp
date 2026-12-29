@@ -1,4 +1,15 @@
-# Phase 1 PC Offline Blind-Test Configuration
+# Phase 1 PC Offline Blind-Test & Default Stage-2 Pipeline Configuration
+# pipeline_mode: "jdd_v2" (default, single-stage Bayer -> Linear RGB on HTP v75)
+#                "pmrid_v2_rcd" (fallback two-stage PMRID-HP3-v2 + RCD)
+pipeline_mode: "jdd_v2"
+
+jdd_v2:
+  enabled: true
+  ckpt_1x: "local_data/checkpoints/jdd_hp3_v2/jdd_hp3_v2_best.pth"
+  ckpt_2x_isz: "local_data/checkpoints/jdd_hp3_v2_isz/jdd_hp3_v2_isz_best.pth"
+  qnn_bin_1x: "local_data/qnn_binaries/jdd_hp3_v2_w8a16_v75.bin"
+  qnn_bin_2x_isz: "local_data/qnn_binaries/jdd_hp3_v2_isz_w8a16_v75.bin"
+
 paths:
   raw_datasets_dir: "local_data/raw_datasets"
   agc_reference_dir: "local_data/raw_datasets/agc_reference"

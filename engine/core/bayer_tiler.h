@@ -175,4 +175,35 @@ void residual_blend_bayer(const float* merged_01,
                           const KSigmaSafeRange* safe_range = nullptr,
                           const SnrBlendConfig* snr_cfg = nullptr);
 
+// --- JDD (Joint Denoise + Demosaic, [1, 3, T, T] NCHW uFxp_16 Linear Camera RGB) ---
+
+// Dequantize QNN uFxp_16 [3, tile_size, tile_size] NCHW Linear Camera RGB,
+// apply HP3 KSigma inverse + clamp [0, 1], flip RGGB -> target CFA, and
+// accumulate into acc_rgb [pad_h * pad_w * 3] + wsum [pad_h * pad_w].
+void unpack_jdd_nchw_u16_and_accumulate(const uint16_t* in_nchw_u16,
+                                        const TileGrid& grid,
+                                        const TileCoord& coord,
+                                        const std::string& cfa,
+                                        const KSigmaAffine& ksigma,
+                                        double q_out_scale,
+                                        int32_t q_out_offset,
+                                        std::vector<float>& acc_rgb,
+                                        std::vector<float>& wsum);
+
+// Normalize JDD acc_rgb / wsum and blend with fast bilinear demosaic of merged_01
+// using the exact same SNR_eff / KSigmaSafeRange alpha schedule as Bayer mode.
+// Output: out_rgb_01 [img_h * img_w * 3] interleaved RGB in linear camera [0, 1].
+void finalize_and_blend_jdd_rgb(const TileGrid& grid,
+                                const std::vector<float>& acc_rgb,
+                                const std::vector<float>& wsum,
+                                const float* merged_01,
+                                const std::string& cfa,
+                                float alpha_shadow,
+                                float alpha_highlight,
+                                float luma_low,
+                                float luma_high,
+                                float* out_rgb_01,
+                                const KSigmaSafeRange* safe_range = nullptr,
+                                const SnrBlendConfig* snr_cfg = nullptr);
+
 }  // namespace sm8650

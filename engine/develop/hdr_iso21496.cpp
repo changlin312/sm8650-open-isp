@@ -1349,12 +1349,43 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
     }
 
     // Fast Full-GPU Stage-3 path (Adreno 750 OpenCL):
-    // Uploads 48MB LSC-applied linear Bayer -> OpenCL executes 12MP RCD + Defringe + FCS +
-    // 1.5x Catmull-Rom + 5x5 MFSR Detail + HNCS Display P3 + GainMap + Rotate with zero CPU RCD!
+    // When p.pre_demosaiced_rgb_01 is provided (JDD-HP3-v2 NPU direct RGB output), pack
+    // WB-scaled FP16 RGBA directly into gargs.rcd_rgb_h4 and skip GPU RCD completely!
+    // Otherwise upload linear Bayer -> OpenCL executes full RCD + FCS + Defringe + Develop.
     if (p.gpu_post_rcd_fn != nullptr) {
+        std::vector<uint16_t> jdd_rgb_h4;
         Stage3PostRcdGpuArgs gargs;
-        gargs.bayer_01 = src;
-        gargs.rcd_rgb_h4 = nullptr;
+        if (p.pre_demosaiced_rgb_01 != nullptr) {
+            jdd_rgb_h4.resize(static_cast<size_t>(ch) * static_cast<size_t>(cw) * 4);
+            auto f32_to_f16 = [](float f) -> uint16_t {
+                uint32_t x;
+                std::memcpy(&x, &f, sizeof(x));
+                uint32_t sign = (x >> 16) & 0x8000u;
+                int32_t exp = static_cast<int32_t>((x >> 23) & 0xffu) - 127 + 15;
+                uint32_t mant = x & 0x007fffffu;
+                if (exp <= 0) return static_cast<uint16_t>(sign);
+                if (exp >= 31) return static_cast<uint16_t>(sign | 0x7bffu);
+                return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+            };
+            for (int ly = 0; ly < ch; ++ly) {
+                const float* srow = p.pre_demosaiced_rgb_01 + (static_cast<size_t>(cy0 + ly) * W + cx0) * 3;
+                uint16_t* drow = jdd_rgb_h4.data() + static_cast<size_t>(ly) * cw * 4;
+                for (int lx = 0; lx < cw; ++lx) {
+                    const float rw = std::max(0.0f, srow[lx * 3]     * wb_r);
+                    const float gw = std::max(0.0f, srow[lx * 3 + 1] * wb_g);
+                    const float bw = std::max(0.0f, srow[lx * 3 + 2] * wb_b);
+                    drow[lx * 4]     = f32_to_f16(rw);
+                    drow[lx * 4 + 1] = f32_to_f16(gw);
+                    drow[lx * 4 + 2] = f32_to_f16(bw);
+                    drow[lx * 4 + 3] = 0;
+                }
+            }
+            gargs.bayer_01 = nullptr;
+            gargs.rcd_rgb_h4 = jdd_rgb_h4.data();
+        } else {
+            gargs.bayer_01 = src;
+            gargs.rcd_rgb_h4 = nullptr;
+        }
         gargs.W = W; gargs.H = H; gargs.cfa_id = cfa_id;
         gargs.cx0 = cx0; gargs.cy0 = cy0; gargs.cw = cw; gargs.ch = ch;
         gargs.wb_r = wb_r; gargs.wb_g = wb_g; gargs.wb_b = wb_b;
@@ -1701,10 +1732,22 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
             for (int cy_blk = y_start; cy_blk < y_end; cy_blk += kChunkRows) {
                 const int cy_blk_end = std::min(y_end, cy_blk + kChunkRows);
                 const int chunk_h = cy_blk_end - cy_blk;
-                rcd_demosaic_wb_band(src, W, H, cfa_id, wb_r, wb_g, wb_b,
-                                     cy0 + cy_blk, cy0 + cy_blk_end, cx0, cx0 + cw,
-                                     chunk_rgb.data(),
-                                     p.fcs_strength, p.fcs_sigma_uv, p.defringe_strength);
+                if (p.pre_demosaiced_rgb_01 != nullptr) {
+                    for (int ly = 0; ly < chunk_h; ++ly) {
+                        const float* srow = p.pre_demosaiced_rgb_01 + (static_cast<size_t>(cy0 + cy_blk + ly) * W + cx0) * 3;
+                        float* drow = chunk_rgb.data() + static_cast<size_t>(ly) * cw * 3;
+                        for (int lx = 0; lx < cw; ++lx) {
+                            drow[lx * 3]     = std::max(0.0f, srow[lx * 3]     * wb_r);
+                            drow[lx * 3 + 1] = std::max(0.0f, srow[lx * 3 + 1] * wb_g);
+                            drow[lx * 3 + 2] = std::max(0.0f, srow[lx * 3 + 2] * wb_b);
+                        }
+                    }
+                } else {
+                    rcd_demosaic_wb_band(src, W, H, cfa_id, wb_r, wb_g, wb_b,
+                                         cy0 + cy_blk, cy0 + cy_blk_end, cx0, cx0 + cw,
+                                         chunk_rgb.data(),
+                                         p.fcs_strength, p.fcs_sigma_uv, p.defringe_strength);
+                }
                 write_chunk_rotated(cy_blk, chunk_h, chunk_rgb.data(), cw, false);
             }
             return;
