@@ -204,7 +204,8 @@ bool HdrPlusMerger::ensure_buffers(int n_frames, int img_h, int img_w, int hp, i
     const int alloc_frames = std::max(n_frames, buf_max_frames_);
     const int num_alts = alloc_frames - 1;
     const size_t plane = static_cast<size_t>(hp) * wp;
-    const size_t frame4_bytes = 4 * plane * sizeof(float);
+    const size_t frame4_bytes = 4 * plane * sizeof(uint16_t);  // FP16 half (2B/elem)
+    const size_t acc_bytes = 4 * plane * sizeof(float);        // FP32 accumulator
 
     auto mk = [&](cl_mem_flags flags, size_t bytes, void* host, const char* tag) -> cl_mem {
         cl_int rc = CL_SUCCESS;
@@ -222,7 +223,7 @@ bool HdrPlusMerger::ensure_buffers(int n_frames, int img_h, int img_w, int hp, i
     d_bayer_in_[1] = mk(uma_rw, req_bayer_bytes, nullptr, "bayer_in1");
     d_ref_4ch_ = mk(CL_MEM_READ_WRITE, frame4_bytes, nullptr, "ref_4ch");
     d_alt_stack_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * frame4_bytes, nullptr, "alt_stack");
-    d_acc_ = mk(CL_MEM_READ_WRITE, frame4_bytes, nullptr, "acc");
+    d_acc_ = mk(CL_MEM_READ_WRITE, acc_bytes, nullptr, "acc");
     d_wsum_ = mk(CL_MEM_READ_WRITE, plane * sizeof(float), nullptr, "wsum");
     d_win_ = mk(CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, win2d.size() * sizeof(float),
                 const_cast<float*>(win2d.data()), "win");
@@ -246,7 +247,7 @@ bool HdrPlusMerger::ensure_buffers(int n_frames, int img_h, int img_w, int hp, i
     for (int l = 0; l < pyramid_levels; ++l) {
         pyr_h_[l] = (l == 0) ? hp : (pyr_h_[l - 1] / 2);
         pyr_w_[l] = (l == 0) ? wp : (pyr_w_[l - 1] / 2);
-        size_t lb = static_cast<size_t>(pyr_h_[l]) * pyr_w_[l] * sizeof(float);
+        size_t lb = static_cast<size_t>(pyr_h_[l]) * pyr_w_[l] * sizeof(uint16_t);  // FP16 half
         ref_pyr_[l] = mk(CL_MEM_READ_WRITE, lb, nullptr, "ref_pyr");
         alt_pyr_[l] = mk(CL_MEM_READ_WRITE, lb, nullptr, "alt_pyr");
         if (!ref_pyr_[l] || !alt_pyr_[l]) { release_buffers(); return false; }
@@ -266,7 +267,8 @@ void HdrPlusMerger::shutdown_opencl() {
         if (k_pack_) cl_.clReleaseKernel(k_pack_);
         if (k_pack_u16_) cl_.clReleaseKernel(k_pack_u16_);
         if (k_down_) cl_.clReleaseKernel(k_down_);
-        if (k_align_) cl_.clReleaseKernel(k_align_);
+        if (k_align_coarse_) cl_.clReleaseKernel(k_align_coarse_);
+        if (k_align_fine_) cl_.clReleaseKernel(k_align_fine_);
         if (k_npow_) cl_.clReleaseKernel(k_npow_);
         if (k_wiener_) cl_.clReleaseKernel(k_wiener_);
         if (k_unpack_) cl_.clReleaseKernel(k_unpack_);
@@ -292,7 +294,7 @@ void HdrPlusMerger::shutdown_opencl() {
         if (ctx_) cl_.clReleaseContext(ctx_);
         cl_.unload();
     }
-    k_zero_ = k_pack_ = k_pack_u16_ = k_down_ = k_align_ = k_npow_ = k_wiener_ = k_unpack_ = nullptr;
+    k_zero_ = k_pack_ = k_pack_u16_ = k_down_ = k_align_coarse_ = k_align_fine_ = k_npow_ = k_wiener_ = k_unpack_ = nullptr;
     k_mfsr_tensor_ = k_mfsr_splat_ = k_mfsr_detail_ = nullptr;
     k_s3_catmull_ = k_s3_develop_ = nullptr;
     k_s3_rcd_wb_lsc_ = k_s3_rcd_lpf_vh_ = k_s3_rcd_vh_disc_ = k_s3_rcd_green_ = nullptr;
@@ -477,7 +479,8 @@ bool HdrPlusMerger::init_opencl(std::string* device_name,
     k_pack_ = cl_.clCreateKernel(program_, "pack_4ch_and_luma", &rc);
     k_pack_u16_ = cl_.clCreateKernel(program_, "pack_u16_4ch_and_luma", &rc);
     k_down_ = cl_.clCreateKernel(program_, "downsample_2x2", &rc);
-    k_align_ = cl_.clCreateKernel(program_, "align_pyramid_level_wg", &rc);
+    k_align_coarse_ = cl_.clCreateKernel(program_, "align_pyramid_coarse_wg", &rc);
+    k_align_fine_ = cl_.clCreateKernel(program_, "align_pyramid_fine_wg", &rc);
     k_npow_ = cl_.clCreateKernel(program_, "compute_tile_noise_pow", &rc);
     k_wiener_ = cl_.clCreateKernel(program_, "wiener_merge_32x32_fast", &rc);
     k_unpack_ = cl_.clCreateKernel(program_, "normalize_and_unpack_bayer", &rc);
@@ -498,7 +501,7 @@ bool HdrPlusMerger::init_opencl(std::string* device_name,
     k_s3_rcd_fcs_med_ = cl_.clCreateKernel(program_, "s3_rcd_fcs_med", &rc);
     k_s3_rcd_fcs_bilat_h_ = cl_.clCreateKernel(program_, "s3_rcd_fcs_bilat_h", &rc);
     k_s3_rcd_fcs_bilat_v_out_ = cl_.clCreateKernel(program_, "s3_rcd_fcs_bilat_v_out", &rc);
-    if (!k_zero_ || !k_pack_ || !k_pack_u16_ || !k_down_ || !k_align_ || !k_npow_ ||
+    if (!k_zero_ || !k_pack_ || !k_pack_u16_ || !k_down_ || !k_align_coarse_ || !k_align_fine_ || !k_npow_ ||
         !k_wiener_ || !k_unpack_ || !k_mfsr_tensor_ || !k_mfsr_splat_ || !k_mfsr_detail_ ||
         !k_s3_catmull_ || !k_s3_develop_ ||
         !k_s3_rcd_wb_lsc_ || !k_s3_rcd_lpf_vh_ || !k_s3_rcd_vh_disc_ || !k_s3_rcd_green_ ||
@@ -677,29 +680,30 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
             int t_lvl = std::max(8, T / scale);
             int rad = (l > 0) ? cfg.search_radius : 2;
             int is_coarsest = (l == cfg.pyramid_levels - 1) ? 1 : 0;
+            cl_kernel ka = (t_lvl <= 16) ? k_align_coarse_ : k_align_fine_;
             cl_uint arg = 0;
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &ref_pyr_[l]);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &alt_pyr_[l]);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_dy_);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_dx_);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_sub_dy_);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_sub_dx_);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &pyr_h_[l]);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &pyr_w_[l]);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &ny);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &nx);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &T);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &S);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &scale);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &t_lvl);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &rad);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &is_coarsest);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &k);
+            cl_.clSetKernelArg(ka, arg++, sizeof(cl_mem), &ref_pyr_[l]);
+            cl_.clSetKernelArg(ka, arg++, sizeof(cl_mem), &alt_pyr_[l]);
+            cl_.clSetKernelArg(ka, arg++, sizeof(cl_mem), &d_shifts_dy_);
+            cl_.clSetKernelArg(ka, arg++, sizeof(cl_mem), &d_shifts_dx_);
+            cl_.clSetKernelArg(ka, arg++, sizeof(cl_mem), &d_shifts_sub_dy_);
+            cl_.clSetKernelArg(ka, arg++, sizeof(cl_mem), &d_shifts_sub_dx_);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &pyr_h_[l]);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &pyr_w_[l]);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &ny);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &nx);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &T);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &S);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &scale);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &t_lvl);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &rad);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &is_coarsest);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &k);
             size_t ls[2] = {64, 1};
             size_t gs[2] = {static_cast<size_t>(nx) * 64, static_cast<size_t>(ny)};
-            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_align_, 2, nullptr, gs, ls, 0, nullptr, prof_slot(align_name(l)));
+            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, ka, 2, nullptr, gs, ls, 0, nullptr, prof_slot(align_name(l)));
             if (rc != CL_SUCCESS) {
-                if (err) *err = "align_pyramid_level_wg failed (rc=" + std::to_string(rc) + ")";
+                if (err) *err = "align_pyramid kernel failed (rc=" + std::to_string(rc) + ")";
                 return false;
             }
         }
@@ -1078,29 +1082,30 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
             int t_lvl = std::max(8, T / scale);
             int rad = (l > 0) ? cfg.search_radius : 2;
             int is_coarsest = (l == cfg.pyramid_levels - 1) ? 1 : 0;
+            cl_kernel ka = (t_lvl <= 16) ? k_align_coarse_ : k_align_fine_;
             cl_uint arg = 0;
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &ref_pyr_[l]);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &alt_pyr_[l]);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_dy_);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_dx_);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_sub_dy_);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(cl_mem), &d_shifts_sub_dx_);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &pyr_h_[l]);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &pyr_w_[l]);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &ny);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &nx);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &T);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &S);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &scale);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &t_lvl);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &rad);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &is_coarsest);
-            cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &k);
+            cl_.clSetKernelArg(ka, arg++, sizeof(cl_mem), &ref_pyr_[l]);
+            cl_.clSetKernelArg(ka, arg++, sizeof(cl_mem), &alt_pyr_[l]);
+            cl_.clSetKernelArg(ka, arg++, sizeof(cl_mem), &d_shifts_dy_);
+            cl_.clSetKernelArg(ka, arg++, sizeof(cl_mem), &d_shifts_dx_);
+            cl_.clSetKernelArg(ka, arg++, sizeof(cl_mem), &d_shifts_sub_dy_);
+            cl_.clSetKernelArg(ka, arg++, sizeof(cl_mem), &d_shifts_sub_dx_);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &pyr_h_[l]);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &pyr_w_[l]);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &ny);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &nx);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &T);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &S);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &scale);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &t_lvl);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &rad);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &is_coarsest);
+            cl_.clSetKernelArg(ka, arg++, sizeof(int), &k);
             size_t ls[2] = {64, 1};
             size_t gs[2] = {static_cast<size_t>(nx) * 64, static_cast<size_t>(ny)};
-            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_align_, 2, nullptr, gs, ls, 0, nullptr, nullptr);
+            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, ka, 2, nullptr, gs, ls, 0, nullptr, nullptr);
             if (rc != CL_SUCCESS) {
-                if (err) *err = "align_pyramid_level_wg failed (rc=" + std::to_string(rc) + ")";
+                if (err) *err = "align_pyramid kernel failed (rc=" + std::to_string(rc) + ")";
                 return false;
             }
         }

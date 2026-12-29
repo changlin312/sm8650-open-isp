@@ -138,7 +138,8 @@ private:
     cl_kernel k_pack_ = nullptr;
     cl_kernel k_pack_u16_ = nullptr;
     cl_kernel k_down_ = nullptr;
-    cl_kernel k_align_ = nullptr;
+    cl_kernel k_align_coarse_ = nullptr;
+    cl_kernel k_align_fine_ = nullptr;
     cl_kernel k_npow_ = nullptr;
     cl_kernel k_wiener_ = nullptr;
     cl_kernel k_unpack_ = nullptr;
