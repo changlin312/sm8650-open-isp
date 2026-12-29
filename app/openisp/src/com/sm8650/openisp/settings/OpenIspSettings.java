@@ -23,6 +23,7 @@ public final class OpenIspSettings {
     public static final String KEY_SHOW_LEVEL      = "show_level";
     public static final String KEY_VIDEO_BITRATE   = "video_bitrate_mbps";
     public static final String KEY_VIDEO_EIS       = "video_eis";
+    public static final String KEY_VIDEO_NPU_DENOISE = "video_npu_denoise";
     public static final String KEY_GALLERY_APP     = "gallery_app";
 
     public static final int GALLERY_GOOGLE_PHOTOS  = 0;
@@ -43,6 +44,7 @@ public final class OpenIspSettings {
     public static final boolean DEFAULT_SHOW_LEVEL    = true;
     public static final int     DEFAULT_VIDEO_BITRATE = 180;   // Mbps [20..240]
     public static final boolean DEFAULT_VIDEO_EIS     = false; // false=Pure OIS (zero crop), true=OIS+EIS
+    public static final boolean DEFAULT_VIDEO_NPU_DENOISE = true;
     public static final int     DEFAULT_GALLERY_APP   = GALLERY_GOOGLE_PHOTOS; // 0=Google Photos, 1=System Gallery
 
     private OpenIspSettings() {}
@@ -176,6 +178,14 @@ public final class OpenIspSettings {
 
     public static void setVideoEis(Context ctx, boolean v) {
         prefs(ctx).edit().putBoolean(KEY_VIDEO_EIS, v).apply();
+    }
+
+    public static boolean getVideoNpuDenoise(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_VIDEO_NPU_DENOISE, DEFAULT_VIDEO_NPU_DENOISE);
+    }
+
+    public static void setVideoNpuDenoise(Context ctx, boolean v) {
+        prefs(ctx).edit().putBoolean(KEY_VIDEO_NPU_DENOISE, v).apply();
     }
 
     public static int getGalleryApp(Context ctx) {

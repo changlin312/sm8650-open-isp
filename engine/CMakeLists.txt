@@ -55,7 +55,8 @@ endif()
 # Shared library for Android APK / JNI integration
 set(OPENISP_JNI_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../app/openisp/jni/openisp_jni.cpp")
 if(ANDROID AND EXISTS "${OPENISP_JNI_SRC}")
-    add_library(myrawpipe SHARED $<TARGET_OBJECTS:myrawpipe_obj> "${OPENISP_JNI_SRC}")
+    add_library(myrawpipe SHARED $<TARGET_OBJECTS:myrawpipe_obj> "${OPENISP_JNI_SRC}" npu/video_denoise_runner.cpp)
+    target_compile_definitions(myrawpipe PRIVATE ENABLE_VIDEO_GL_NPU=1)
     target_compile_options(myrawpipe PRIVATE -O3 -march=armv8.2-a+fp16+dotprod -ffunction-sections -fdata-sections -Wall -Wextra)
 else()
     add_library(myrawpipe SHARED $<TARGET_OBJECTS:myrawpipe_obj>)
@@ -101,7 +102,7 @@ endif()
 
 if(ANDROID)
     target_link_options(myrawpipe PRIVATE -Wl,--gc-sections -Wl,--strip-debug)
-    target_link_libraries(myrawpipe PUBLIC dl log)
+    target_link_libraries(myrawpipe PUBLIC dl log EGL GLESv3 android)
     target_link_libraries(myrawpipe_static PUBLIC dl log)
 endif()
 

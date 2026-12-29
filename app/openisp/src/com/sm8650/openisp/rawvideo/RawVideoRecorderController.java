@@ -51,7 +51,10 @@ import android.view.View;
 import android.widget.FrameLayout;
 
 import com.sm8650.openisp.camera.ExposureControlState;
+import com.sm8650.openisp.pipeline.AssetExtractor;
+import com.sm8650.openisp.settings.OpenIspSettings;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
@@ -383,6 +386,7 @@ public final class RawVideoRecorderController {
         float snapped = (z >= 1.5f) ? 2.0f : 1.0f;
         if (Math.abs(snapped - this.currentZoom) < 0.01f) return;
         this.currentZoom = snapped;
+        if (glPipeline != null) glPipeline.resetNpuTemporal();
         Log.i(TAG, "OPENISP_RAWVIDEO_ZOOM zoom=" + snapped + " isz=" + (snapped >= 1.99f));
         if (camHandler != null) camHandler.post(this::updateRepeatingRequest);
     }
@@ -796,6 +800,15 @@ public final class RawVideoRecorderController {
                 throw new IllegalStateException("RawVideoGlPipeline init failed");
             }
             glPipeline.setVibrance(vibrance);
+            if (OpenIspSettings.getVideoNpuDenoise(context)) {
+                try {
+                    File vdModel = AssetExtractor.extractModelAsset(context, AssetExtractor.VIDEO_DENOISE_MODEL_NAME);
+                    String libDir = context.getApplicationInfo().nativeLibraryDir;
+                    glPipeline.enableVideoNpuDenoise(libDir, vdModel.getAbsolutePath(), 1.0f);
+                } catch (Exception ne) {
+                    Log.w(TAG, "RawVideo NPU denoise enable failed: " + ne.getMessage());
+                }
+            }
 
             rawReader = ImageReader.newInstance(rawW, rawH, rawFormat, 10);
             rawReader.setOnImageAvailableListener(this::onRawImageAvailable, rawImgHandler);
@@ -1047,9 +1060,11 @@ public final class RawVideoRecorderController {
 
                 if (liveFrameCount == 1 || liveFrameCount % 60 == 0) {
                     double gpuMs = glPipeline != null ? glPipeline.getLastGpuMs() : 0.0;
+                    double npuMs = glPipeline != null ? glPipeline.getLastNpuMs() : 0.0;
+                    String npuMode = glPipeline != null ? glPipeline.getNpuMemInfo() : "DISABLED";
                     Log.i(TAG, String.format(Locale.US,
-                            "OPENISP_RAW_VIDEO_FRAME #%d fps=%.2f gpu=%.2fms drop=%d iso=%d exp=%.2fms cct=%.0fK->%.0fK matSrc=%d enc=%d",
-                            liveFrameCount, liveMeasuredFps, gpuMs, droppedFrames, curIso, curExp / 1e6,
+                            "OPENISP_RAW_VIDEO_FRAME #%d fps=%.2f gpu=%.2fms npu=%.2fms[%s] drop=%d iso=%d exp=%.2fms cct=%.0fK->%.0fK matSrc=%d enc=%d",
+                            liveFrameCount, liveMeasuredFps, gpuMs, npuMs, npuMode, droppedFrames, curIso, curExp / 1e6,
                             colorParams.awbCctK, colorParams.finalCctK, colorParams.matrixSource, encodedFrameCount));
                 }
             }

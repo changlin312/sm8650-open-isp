@@ -14,6 +14,8 @@ import android.os.Process;
 import android.util.Log;
 import android.view.Surface;
 
+import com.sm8650.openisp.video.VideoNpuDenoiserStage;
+
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
@@ -465,6 +467,9 @@ public final class RawVideoGlPipeline {
     private volatile float vibrance = 0.0f;
     private volatile long renderedFrames = 0;
     private volatile double lastGpuMs = 0.0;
+    private VideoNpuDenoiserStage npuStage;
+    private volatile float npuAlpha = 1.0f;
+    private volatile boolean npuEnabled = false;
 
     public RawVideoGlPipeline(int outW, int outH, int rawW, int rawH,
                               boolean isRaw10, int cfaId,
@@ -507,6 +512,33 @@ public final class RawVideoGlPipeline {
     public boolean isTenBitActive() { return isTenBitConfig; }
     public boolean hasHlgColorspace() { return hasHlgColorspaceExt; }
     public double getLastGpuMs() { return lastGpuMs; }
+    public double getLastNpuMs() { return npuStage != null ? npuStage.getLastNpuMs() : 0.0; }
+    public String getNpuMemInfo() { return npuStage != null ? npuStage.getMemInfo() : "DISABLED"; }
+    public void resetNpuTemporal() {
+        if (glHandler != null) glHandler.post(() -> { if (npuStage != null) npuStage.resetTemporal(); });
+    }
+    public void enableVideoNpuDenoise(String nativeLibDir, String modelBinPath, float alpha) {
+        this.npuAlpha = Math.max(0.0f, Math.min(1.0f, alpha));
+        if (glHandler == null) return;
+        glHandler.post(() -> {
+            if (eglDisplay == EGL14.EGL_NO_DISPLAY || eglContext == EGL14.EGL_NO_CONTEXT) return;
+            EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext);
+            if (fboHlg == 0) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, hlgOutTex);
+                setTexLinearClamp();
+                GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGB10_A2,
+                        outW, outH, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_INT_2_10_10_10_REV, null);
+                int[] fb = new int[1];
+                GLES30.glGenFramebuffers(1, fb, 0);
+                fboHlg = fb[0];
+                attachFbo(fboHlg, hlgOutTex, "fboHlg(RGB10_A2)");
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+            }
+            if (npuStage == null) npuStage = new VideoNpuDenoiserStage();
+            npuEnabled = npuStage.init(nativeLibDir, modelBinPath);
+            Log.i(TAG, "RAW_GL_NPU enabled=" + npuEnabled + " info=" + npuStage.getMemInfo());
+        });
+    }
     public long getRenderedFrames() { return renderedFrames; }
     public boolean isBusy() { return inFlight.get() >= MAX_IN_FLIGHT; }
     public void setVibrance(float v) { this.vibrance = Math.max(0.0f, Math.min(1.0f, v)); }
@@ -632,6 +664,7 @@ public final class RawVideoGlPipeline {
         CountDownLatch latch = new CountDownLatch(1);
         glHandler.post(() -> {
             try {
+                if (npuStage != null) { npuStage.release(); npuStage = null; npuEnabled = false; }
                 int[] texs = {rawTex, lscTex, bayerLinTex, rgbLinTex, hlgOutTex};
                 GLES30.glDeleteTextures(texs.length, texs, 0);
                 int[] fbos = {fboBayer, fboRgb, fboHlg};
@@ -918,22 +951,45 @@ public final class RawVideoGlPipeline {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
         renderedFrames++;
 
+        // Optional HTP v75 zero-copy residual denoiser path (additive delta preserves native 4K/OG detail)
+        boolean npuRan = false;
+        if (npuEnabled && npuStage != null && npuStage.isReady() && fboHlg != 0) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboHlg);
+            GLES30.glViewport(0, 0, outW, outH);
+            GLES30.glUseProgram(progPass2);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rgbLinTex);
+            GLES30.glUniform1i(p2LinTex, 0);
+            GLES30.glUniformMatrix4fv(p2Mvp, 1, false, identityMvp, 0);
+            GLES30.glUniform2f(p2TexelSize, 1.0f / outW, 1.0f / outH);
+            GLES30.glUniform1f(p2ExpGain, exposureGain);
+            GLES30.glUniform1f(p2ChromaNr, 0.0f);
+            GLES30.glUniform1f(p2SatScale, satScale);
+            GLES30.glUniform1f(p2Vibrance, vibrance);
+            drawQuad(texFlipBuf);
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+            npuRan = npuStage.processFrame(hlgOutTex, npuAlpha);
+        }
+
         // Pass 2A: Chroma-only NR + HNCS Soft-Shoulder + HLG OETF directly to MediaCodec HEVC Main10 surface
-        // (Eliminates redundant 3840x2880 fboHlg write + Pass 3A read = 88.4 MB/frame saved, bit-exact output)
         if (recordingActive && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
             if (EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) {
                 GLES30.glViewport(0, 0, outW, outH);
-                GLES30.glUseProgram(progPass2);
-                GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rgbLinTex);
-                GLES30.glUniform1i(p2LinTex, 0);
-                GLES30.glUniformMatrix4fv(p2Mvp, 1, false, identityMvp, 0);
-                GLES30.glUniform2f(p2TexelSize, 1.0f / outW, 1.0f / outH);
-                GLES30.glUniform1f(p2ExpGain, exposureGain);
-                GLES30.glUniform1f(p2ChromaNr, chromaNr);
-                GLES30.glUniform1f(p2SatScale, satScale);
-                GLES30.glUniform1f(p2Vibrance, vibrance);
-                drawQuad(texFlipBuf);
+                if (npuRan) {
+                    npuStage.blitDenoisedToCurrentSurface(hlgOutTex, identityMvp, texUnitBuf, npuAlpha);
+                } else {
+                    GLES30.glUseProgram(progPass2);
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rgbLinTex);
+                    GLES30.glUniform1i(p2LinTex, 0);
+                    GLES30.glUniformMatrix4fv(p2Mvp, 1, false, identityMvp, 0);
+                    GLES30.glUniform2f(p2TexelSize, 1.0f / outW, 1.0f / outH);
+                    GLES30.glUniform1f(p2ExpGain, exposureGain);
+                    GLES30.glUniform1f(p2ChromaNr, chromaNr);
+                    GLES30.glUniform1f(p2SatScale, satScale);
+                    GLES30.glUniform1f(p2Vibrance, vibrance);
+                    drawQuad(texFlipBuf);
+                }
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, tsNs);
                 EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface);
             }
@@ -963,17 +1019,21 @@ public final class RawVideoGlPipeline {
                     Matrix.rotateM(prevMvp, 0, -sensorOrientationDeg, 0f, 0f, 1f);
                 }
 
-                GLES30.glUseProgram(progPass2);
-                GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rgbLinTex);
-                GLES30.glUniform1i(p2LinTex, 0);
-                GLES30.glUniformMatrix4fv(p2Mvp, 1, false, prevMvp, 0);
-                GLES30.glUniform2f(p2TexelSize, 1.0f / outW, 1.0f / outH);
-                GLES30.glUniform1f(p2ExpGain, exposureGain);
-                GLES30.glUniform1f(p2ChromaNr, 0.0f); // preview is 3.5x downsampled; skip 5-tap NR on preview only
-                GLES30.glUniform1f(p2SatScale, satScale);
-                GLES30.glUniform1f(p2Vibrance, vibrance);
-                drawQuad(texFlipBuf);
+                if (npuRan) {
+                    npuStage.blitDenoisedToCurrentSurface(hlgOutTex, prevMvp, texUnitBuf, npuAlpha);
+                } else {
+                    GLES30.glUseProgram(progPass2);
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rgbLinTex);
+                    GLES30.glUniform1i(p2LinTex, 0);
+                    GLES30.glUniformMatrix4fv(p2Mvp, 1, false, prevMvp, 0);
+                    GLES30.glUniform2f(p2TexelSize, 1.0f / outW, 1.0f / outH);
+                    GLES30.glUniform1f(p2ExpGain, exposureGain);
+                    GLES30.glUniform1f(p2ChromaNr, 0.0f); // preview is 3.5x downsampled; skip 5-tap NR on preview only
+                    GLES30.glUniform1f(p2SatScale, satScale);
+                    GLES30.glUniform1f(p2Vibrance, vibrance);
+                    drawQuad(texFlipBuf);
+                }
                 EGL14.eglSwapBuffers(eglDisplay, previewEglSurface);
             }
         }
