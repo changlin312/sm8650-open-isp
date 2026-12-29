@@ -69,6 +69,7 @@ struct CliArgs {
     bool no_ion = false;
     bool no_pipeline = false;
     bool cpu_merge = false;
+    bool cl_profile = false;
     bool no_burst = false;
 
     // Mode 4: Offline Stage-3 DNG develop for A/B evaluation
@@ -129,6 +130,7 @@ bool parse_args(int argc, char** argv, CliArgs& a) {
         else if (k == "--no-ion") a.no_ion = true;
         else if (k == "--no-pipeline") a.no_pipeline = true;
         else if (k == "--cpu-merge") a.cpu_merge = true;
+        else if (k == "--cl-profile") a.cl_profile = true;
         else if (k == "--no-burst") a.no_burst = true;
         else if (k == "--develop-dng") a.develop_dng = next();
         else if (k == "--out-ppm") a.out_ppm = next();
@@ -271,8 +273,25 @@ int run_stage2_denoise(const CliArgs& a,
     auto t_tile0 = Clock::now();
     const sm8650::TileGrid grid = sm8650::build_bayer_tile_grid(img_h, img_w, 512, 32);
     const size_t pad_px = static_cast<size_t>(grid.padded_h) * grid.padded_w;
-    std::vector<float> acc(is_jdd_model ? (pad_px * 3) : pad_px, 0.0f);
-    std::vector<float> wsum(pad_px, 0.0f);
+    std::vector<float> acc(is_jdd_model ? (pad_px * 3) : pad_px);
+    std::vector<float> wsum(pad_px);
+    {
+        constexpr int kZThreads = 4;
+        std::thread zt[kZThreads];
+        for (int t = 0; t < kZThreads; ++t) {
+            const size_t s0 = (pad_px * static_cast<size_t>(t)) / kZThreads;
+            const size_t s1 = (pad_px * static_cast<size_t>(t + 1)) / kZThreads;
+            zt[t] = std::thread([&, s0, s1]() {
+                if (is_jdd_model) {
+                    std::memset(acc.data() + s0 * 3, 0, (s1 - s0) * 3 * sizeof(float));
+                } else {
+                    std::memset(acc.data() + s0, 0, (s1 - s0) * sizeof(float));
+                }
+                std::memset(wsum.data() + s0, 0, (s1 - s0) * sizeof(float));
+            });
+        }
+        for (int t = 0; t < kZThreads; ++t) zt[t].join();
+    }
 
     double pack_ms = 0.0, npu_ms = 0.0, unpack_ms = 0.0;
     const size_t n_tiles = grid.tiles.size();
@@ -548,7 +567,8 @@ int main(int argc, char** argv) {
         if (!a.cpu_merge) {
             sm8650::HdrPlusMerger merger;
             std::string dev_name;
-            if (merger.init_opencl(&dev_name, &err)) {
+            hcfg.enable_cl_profiling = a.cl_profile;
+            if (merger.init_opencl(&dev_name, &err, "", a.cl_profile)) {
                 std::printf("[OPENCL] device=%s\n", dev_name.c_str());
                 ok = merger.merge_opencl(frames, hcfg, merged_bayer, n_eff, mt, &err, &neff_map);
             } else {

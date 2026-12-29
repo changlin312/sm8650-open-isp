@@ -22,6 +22,7 @@ struct HdrPlusConfig {
     bool enable_mfsr_1_5x = false;     // 1.5x (27MP, 6000x4500) SNR-gated MFSR detail output
     bool mfsr_keep_on_gpu = false;     // Skip 81MB GPU->CPU readback when Stage-3 Post-RCD runs on OpenCL
     bool mfsr_async = false;           // Overlap GPU MFSR 1.5x with Stage-2 NPU (caller must call finish_mfsr_async)
+    bool enable_cl_profiling = false;  // Collect per-kernel/transfer GPU timings when queue supports profiling
     float mfsr_asn[3] = {0.5f, 1.0f, 0.6f};
 };
 
@@ -66,7 +67,8 @@ public:
     // Initialize dynamic OpenCL backend & compile HDR+ + Stage-3 kernels (with optional binary disk cache).
     bool init_opencl(std::string* device_name = nullptr,
                      std::string* err = nullptr,
-                     const std::string& binary_cache_path = "");
+                     const std::string& binary_cache_path = "",
+                     bool enable_profiling = false);
     void shutdown_opencl();
     bool is_opencl_ready() const { return cl_ready_; }
 
@@ -136,7 +138,8 @@ private:
     cl_kernel k_pack_ = nullptr;
     cl_kernel k_pack_u16_ = nullptr;
     cl_kernel k_down_ = nullptr;
-    cl_kernel k_align_ = nullptr;
+    cl_kernel k_align_coarse_ = nullptr;
+    cl_kernel k_align_fine_ = nullptr;
     cl_kernel k_npow_ = nullptr;
     cl_kernel k_wiener_ = nullptr;
     cl_kernel k_unpack_ = nullptr;
@@ -158,6 +161,7 @@ private:
     cl_kernel k_s3_rcd_fcs_bilat_h_ = nullptr;
     cl_kernel k_s3_rcd_fcs_bilat_v_out_ = nullptr;
     bool cl_ready_ = false;
+    bool cl_profiling_enabled_ = false;
     bool mfsr_async_pending_ = false;
     std::string device_name_;
 
@@ -165,7 +169,7 @@ private:
     int buf_max_frames_ = 0, buf_h_ = 0, buf_w_ = 0, buf_hp_ = 0, buf_wp_ = 0;
     int buf_ny_ = 0, buf_nx_ = 0, buf_levels_ = 0;
     size_t buf_bayer_in_bytes_ = 0;
-    cl_mem d_bayer_in_ = nullptr;
+    cl_mem d_bayer_in_[2] = {nullptr, nullptr};
     cl_mem d_ref_4ch_ = nullptr;
     cl_mem d_alt_stack_ = nullptr;
     cl_mem d_acc_ = nullptr;

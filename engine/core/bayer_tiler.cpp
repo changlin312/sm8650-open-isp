@@ -1,12 +1,17 @@
 #include "bayer_tiler.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #ifdef __ANDROID__
+#include <cstdio>
+#include <sched.h>
 #include <sys/resource.h>
 #endif
 
@@ -825,6 +830,339 @@ void residual_blend_bayer(const float* merged_01,
     }
 }
 
+namespace {
+
+inline void cpu_yield_hint() {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
+#ifdef __ANDROID__
+inline bool read_top4_big_cores(cpu_set_t& out_set) {
+    struct CpuCap { int cap; int cpu; };
+    std::vector<CpuCap> caps;
+    caps.reserve(16);
+    for (int i = 0; i < 16; ++i) {
+        char path[64];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+        FILE* fp = std::fopen(path, "r");
+        if (!fp) continue;
+        int cap = 0;
+        if (std::fscanf(fp, "%d", &cap) == 1 && cap > 0) {
+            caps.push_back({cap, i});
+        }
+        std::fclose(fp);
+    }
+    if (caps.size() < 4) return false;
+    std::sort(caps.begin(), caps.end(), [](const CpuCap& a, const CpuCap& b) {
+        return (a.cap != b.cap) ? (a.cap > b.cap) : (a.cpu > b.cpu);
+    });
+    CPU_ZERO(&out_set);
+    for (int i = 0; i < 4; ++i) {
+        CPU_SET(caps[i].cpu, &out_set);
+    }
+    return true;
+}
+#endif
+
+class TilerThreadPool {
+public:
+    static constexpr int kNumWorkers = 3;  // 3 workers + calling thread = 4 threads total
+    static constexpr int kSpinIters = 2000;
+
+    static TilerThreadPool& instance() {
+        static TilerThreadPool pool;
+        return pool;
+    }
+
+    using TaskFn = void (*)(void*, int tid, int nthreads);
+
+    void parallel_for(int n_threads, TaskFn fn, void* ctx) {
+        if (n_threads <= 1 || !run_mtx_.try_lock()) {
+            fn(ctx, 0, 1);
+            return;
+        }
+        const int nt = std::min(n_threads, kNumWorkers + 1);
+        fn_ = fn;
+        ctx_ = ctx;
+        nthreads_ = nt;
+        active_workers_.store(nt - 1, std::memory_order_release);
+        const uint64_t next_gen = gen_.load(std::memory_order_relaxed) + 1;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            gen_.store(next_gen, std::memory_order_release);
+        }
+        cv_work_.notify_all();
+
+        fn(ctx, 0, nt);
+
+        while (active_workers_.load(std::memory_order_acquire) > 0) {
+            cpu_yield_hint();
+        }
+        fn_ = nullptr;
+        ctx_ = nullptr;
+        run_mtx_.unlock();
+    }
+
+    ~TilerThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stop_.store(true, std::memory_order_release);
+        }
+        cv_work_.notify_all();
+        for (int i = 0; i < kNumWorkers; ++i) {
+            if (workers_[i].joinable()) workers_[i].join();
+        }
+    }
+
+private:
+    TilerThreadPool() {
+#ifdef __ANDROID__
+        cpu_set_t big_set;
+        const bool has_big = read_top4_big_cores(big_set);
+#endif
+        for (int i = 0; i < kNumWorkers; ++i) {
+            const int tid = i + 1;
+            workers_[i] = std::thread([this, tid
+#ifdef __ANDROID__
+                                       , has_big, big_set
+#endif
+            ]() {
+#ifdef __ANDROID__
+                if (has_big) {
+                    sched_setaffinity(0, sizeof(cpu_set_t), &big_set);
+                }
+#endif
+                uint64_t local_gen = 0;
+                while (true) {
+                    bool woke = false;
+                    for (int s = 0; s < kSpinIters; ++s) {
+                        if (stop_.load(std::memory_order_acquire)) return;
+                        if (gen_.load(std::memory_order_acquire) != local_gen) {
+                            woke = true;
+                            break;
+                        }
+                        cpu_yield_hint();
+                    }
+                    if (!woke) {
+                        std::unique_lock<std::mutex> lk(mtx_);
+                        cv_work_.wait(lk, [this, local_gen]() {
+                            return stop_.load(std::memory_order_acquire) ||
+                                   gen_.load(std::memory_order_acquire) != local_gen;
+                        });
+                        if (stop_.load(std::memory_order_acquire)) return;
+                    }
+                    local_gen = gen_.load(std::memory_order_acquire);
+                    if (tid < nthreads_ && fn_) {
+                        fn_(ctx_, tid, nthreads_);
+                    }
+                    active_workers_.fetch_sub(1, std::memory_order_release);
+                }
+            });
+        }
+    }
+
+    std::mutex run_mtx_;
+    std::mutex mtx_;
+    std::condition_variable cv_work_;
+    TaskFn fn_ = nullptr;
+    void* ctx_ = nullptr;
+    int nthreads_ = 1;
+    std::atomic<int> active_workers_{0};
+    std::atomic<uint64_t> gen_{0};
+    std::atomic<bool> stop_{false};
+    std::thread workers_[kNumWorkers];
+};
+
+#if TILER_USE_NEON
+inline float32x4_t neon_rev4_f32(float32x4_t v) {
+    return vcombine_f32(vrev64_f32(vget_high_f32(v)), vrev64_f32(vget_low_f32(v)));
+}
+
+inline float32x4_t neon_deq_clamp_u32(uint32x4_t u32,
+                                      float32x4_t v_dmul,
+                                      float32x4_t v_dadd,
+                                      float32x4_t v_zero,
+                                      float32x4_t v_one) {
+    const float32x4_t v = vfmaq_f32(v_dadd, vcvtq_f32_u32(u32), v_dmul);
+    return vminq_f32(v_one, vmaxq_f32(v_zero, v));
+}
+
+inline void neon_accum_jdd_4px(float* a_ptr,
+                               float* w_ptr,
+                               float32x4_t r,
+                               float32x4_t g,
+                               float32x4_t b,
+                               float32x4_t w) {
+    float32x4x3_t acc3 = vld3q_f32(a_ptr);
+    acc3.val[0] = vfmaq_f32(acc3.val[0], r, w);
+    acc3.val[1] = vfmaq_f32(acc3.val[1], g, w);
+    acc3.val[2] = vfmaq_f32(acc3.val[2], b, w);
+    vst3q_f32(a_ptr, acc3);
+    vst1q_f32(w_ptr, vaddq_f32(vld1q_f32(w_ptr), w));
+}
+
+inline void neon_blend_jdd_4px(const float* acc_ptr,
+                               const float* wsum_ptr,
+                               float32x4_t br,
+                               float32x4_t bg,
+                               float32x4_t bb,
+                               float32x4_t va,
+                               float* out_ptr) {
+    const float32x4_t v_zero = vdupq_n_f32(0.0f);
+    const float32x4_t v_one = vdupq_n_f32(1.0f);
+    const float32x4_t v_eps = vdupq_n_f32(1e-6f);
+    const float32x4_t v_amin = vdupq_n_f32(1e-4f);
+    const float32x4_t v_asnap = vdupq_n_f32(0.999f);
+
+    const float32x4_t w = vld1q_f32(wsum_ptr);
+    const uint32x4_t has_w = vcgtq_f32(w, v_eps);
+    const uint32x4_t active_j = vcgtq_f32(va, v_amin);
+    const float32x4_t inv_w = vdivq_f32(v_one, vmaxq_f32(w, v_eps));
+
+    const float32x4x3_t acc3 = vld3q_f32(acc_ptr);
+    float32x4_t jr = vminq_f32(v_one, vmaxq_f32(v_zero, vmulq_f32(acc3.val[0], inv_w)));
+    float32x4_t jg = vminq_f32(v_one, vmaxq_f32(v_zero, vmulq_f32(acc3.val[1], inv_w)));
+    float32x4_t jb = vminq_f32(v_one, vmaxq_f32(v_zero, vmulq_f32(acc3.val[2], inv_w)));
+    jr = vbslq_f32(active_j, jr, v_zero);
+    jg = vbslq_f32(active_j, jg, v_zero);
+    jb = vbslq_f32(active_j, jb, v_zero);
+
+    float32x4_t ea = vbslq_f32(vcgeq_f32(va, v_asnap), v_one, va);
+    ea = vbslq_f32(has_w, ea, v_zero);
+    const float32x4_t eia = vsubq_f32(v_one, ea);
+
+    float32x4x3_t out3;
+    out3.val[0] = vbslq_f32(has_w, vminq_f32(v_one, vmaxq_f32(v_zero, vfmaq_f32(vmulq_f32(eia, br), ea, jr))), br);
+    out3.val[1] = vbslq_f32(has_w, vminq_f32(v_one, vmaxq_f32(v_zero, vfmaq_f32(vmulq_f32(eia, bg), ea, jg))), bg);
+    out3.val[2] = vbslq_f32(has_w, vminq_f32(v_one, vmaxq_f32(v_zero, vfmaq_f32(vmulq_f32(eia, bb), ea, jb))), bb);
+    vst3q_f32(out_ptr, out3);
+}
+#endif
+
+struct UnpackJddCtx {
+    const uint16_t* pR;
+    const uint16_t* pG;
+    const uint16_t* pB;
+    const float* window_2d;
+    float* acc_rgb;
+    float* wsum;
+    int T;
+    int pad_w;
+    int coord_y;
+    int coord_x;
+    float deq_mul;
+    float deq_add;
+    bool flip_y;
+    bool flip_x;
+};
+
+void unpack_jdd_worker(void* raw_ctx, int tid, int nthreads) {
+    const auto* c = static_cast<const UnpackJddCtx*>(raw_ctx);
+    const int T = c->T;
+    const int sy_start = (T * tid) / nthreads;
+    const int sy_end = (T * (tid + 1)) / nthreads;
+    const int pad_w = c->pad_w;
+    const float deq_mul = c->deq_mul;
+    const float deq_add = c->deq_add;
+    const bool flip_y = c->flip_y;
+    const bool flip_x = c->flip_x;
+
+    auto deq_inv = [&](uint16_t u) -> float {
+        const float v = static_cast<float>(u) * deq_mul + deq_add;
+        return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    };
+
+#if TILER_USE_NEON
+    const float32x4_t v_zero = vdupq_n_f32(0.0f);
+    const float32x4_t v_one = vdupq_n_f32(1.0f);
+    const float32x4_t v_dmul = vdupq_n_f32(deq_mul);
+    const float32x4_t v_dadd = vdupq_n_f32(deq_add);
+#endif
+
+    for (int sy = sy_start; sy < sy_end; ++sy) {
+        const int dy = flip_y ? (T - 1 - sy) : sy;
+        const size_t src_row = static_cast<size_t>(sy) * T;
+        const size_t dst_row = static_cast<size_t>(c->coord_y + dy) * pad_w + static_cast<size_t>(c->coord_x);
+        const float* win_row = c->window_2d + static_cast<size_t>(dy) * T;
+        float* a_ptr = c->acc_rgb + dst_row * 3;
+        float* w_ptr = c->wsum + dst_row;
+
+        int sx = 0;
+        if (!flip_x) {
+#if TILER_USE_NEON
+            for (; sx + 8 <= T; sx += 8) {
+                const uint16x8_t ur = vld1q_u16(c->pR + src_row + sx);
+                const uint16x8_t ug = vld1q_u16(c->pG + src_row + sx);
+                const uint16x8_t ub = vld1q_u16(c->pB + src_row + sx);
+
+                const float32x4_t r0 = neon_deq_clamp_u32(vmovl_u16(vget_low_u16(ur)), v_dmul, v_dadd, v_zero, v_one);
+                const float32x4_t g0 = neon_deq_clamp_u32(vmovl_u16(vget_low_u16(ug)), v_dmul, v_dadd, v_zero, v_one);
+                const float32x4_t b0 = neon_deq_clamp_u32(vmovl_u16(vget_low_u16(ub)), v_dmul, v_dadd, v_zero, v_one);
+                neon_accum_jdd_4px(a_ptr + static_cast<size_t>(sx) * 3, w_ptr + sx,
+                                   r0, g0, b0, vld1q_f32(win_row + sx));
+
+                const float32x4_t r1 = neon_deq_clamp_u32(vmovl_high_u16(ur), v_dmul, v_dadd, v_zero, v_one);
+                const float32x4_t g1 = neon_deq_clamp_u32(vmovl_high_u16(ug), v_dmul, v_dadd, v_zero, v_one);
+                const float32x4_t b1 = neon_deq_clamp_u32(vmovl_high_u16(ub), v_dmul, v_dadd, v_zero, v_one);
+                neon_accum_jdd_4px(a_ptr + static_cast<size_t>(sx + 4) * 3, w_ptr + sx + 4,
+                                   r1, g1, b1, vld1q_f32(win_row + sx + 4));
+            }
+#endif
+            for (; sx < T; ++sx) {
+                const float w = win_row[sx];
+                const float r = deq_inv(c->pR[src_row + sx]);
+                const float g = deq_inv(c->pG[src_row + sx]);
+                const float b = deq_inv(c->pB[src_row + sx]);
+                const size_t o = static_cast<size_t>(sx) * 3;
+                a_ptr[o]     += r * w;
+                a_ptr[o + 1] += g * w;
+                a_ptr[o + 2] += b * w;
+                w_ptr[sx]    += w;
+            }
+        } else {
+#if TILER_USE_NEON
+            for (; sx + 8 <= T; sx += 8) {
+                const uint16x8_t ur = vld1q_u16(c->pR + src_row + sx);
+                const uint16x8_t ug = vld1q_u16(c->pG + src_row + sx);
+                const uint16x8_t ub = vld1q_u16(c->pB + src_row + sx);
+
+                const int dx0 = T - 4 - sx;
+                const float32x4_t r0 = neon_rev4_f32(neon_deq_clamp_u32(vmovl_u16(vget_low_u16(ur)), v_dmul, v_dadd, v_zero, v_one));
+                const float32x4_t g0 = neon_rev4_f32(neon_deq_clamp_u32(vmovl_u16(vget_low_u16(ug)), v_dmul, v_dadd, v_zero, v_one));
+                const float32x4_t b0 = neon_rev4_f32(neon_deq_clamp_u32(vmovl_u16(vget_low_u16(ub)), v_dmul, v_dadd, v_zero, v_one));
+                neon_accum_jdd_4px(a_ptr + static_cast<size_t>(dx0) * 3, w_ptr + dx0,
+                                   r0, g0, b0, vld1q_f32(win_row + dx0));
+
+                const int dx1 = T - 8 - sx;
+                const float32x4_t r1 = neon_rev4_f32(neon_deq_clamp_u32(vmovl_high_u16(ur), v_dmul, v_dadd, v_zero, v_one));
+                const float32x4_t g1 = neon_rev4_f32(neon_deq_clamp_u32(vmovl_high_u16(ug), v_dmul, v_dadd, v_zero, v_one));
+                const float32x4_t b1 = neon_rev4_f32(neon_deq_clamp_u32(vmovl_high_u16(ub), v_dmul, v_dadd, v_zero, v_one));
+                neon_accum_jdd_4px(a_ptr + static_cast<size_t>(dx1) * 3, w_ptr + dx1,
+                                   r1, g1, b1, vld1q_f32(win_row + dx1));
+            }
+#endif
+            for (; sx < T; ++sx) {
+                const int dx = T - 1 - sx;
+                const float w = win_row[dx];
+                const float r = deq_inv(c->pR[src_row + sx]);
+                const float g = deq_inv(c->pG[src_row + sx]);
+                const float b = deq_inv(c->pB[src_row + sx]);
+                const size_t o = static_cast<size_t>(dx) * 3;
+                a_ptr[o]     += r * w;
+                a_ptr[o + 1] += g * w;
+                a_ptr[o + 2] += b * w;
+                w_ptr[dx]    += w;
+            }
+        }
+    }
+}
+
+}  // namespace
+
 void unpack_jdd_nchw_u16_and_accumulate(const uint16_t* in_nchw_u16,
                                         const TileGrid& grid,
                                         const TileCoord& coord,
@@ -835,58 +1173,26 @@ void unpack_jdd_nchw_u16_and_accumulate(const uint16_t* in_nchw_u16,
                                         std::vector<float>& acc_rgb,
                                         std::vector<float>& wsum) {
     const int T = grid.tile_size;
-    const int pad_w = grid.padded_w;
     const size_t plane_sz = static_cast<size_t>(T) * static_cast<size_t>(T);
 
-    const uint16_t* pR = in_nchw_u16;
-    const uint16_t* pG = in_nchw_u16 + plane_sz;
-    const uint16_t* pB = in_nchw_u16 + plane_sz * 2;
+    UnpackJddCtx ctx;
+    ctx.pR = in_nchw_u16;
+    ctx.pG = in_nchw_u16 + plane_sz;
+    ctx.pB = in_nchw_u16 + plane_sz * 2;
+    ctx.window_2d = grid.window_2d.data();
+    ctx.acc_rgb = acc_rgb.data();
+    ctx.wsum = wsum.data();
+    ctx.T = T;
+    ctx.pad_w = grid.padded_w;
+    ctx.coord_y = coord.y;
+    ctx.coord_x = coord.x;
+    ctx.deq_mul = static_cast<float>(q_out_scale) * ksigma.inv_mul;
+    ctx.deq_add = static_cast<float>(q_out_scale * static_cast<double>(q_out_offset)) * ksigma.inv_mul + ksigma.inv_add;
+    ctx.flip_y = (cfa == "GBRG" || cfa == "BGGR");
+    ctx.flip_x = (cfa == "GRBG" || cfa == "BGGR");
 
-    const float deq_mul = static_cast<float>(q_out_scale) * ksigma.inv_mul;
-    const float deq_add = static_cast<float>(q_out_scale * static_cast<double>(q_out_offset)) * ksigma.inv_mul + ksigma.inv_add;
-    auto deq_inv = [&](uint16_t u) -> float {
-        const float v = static_cast<float>(u) * deq_mul + deq_add;
-        return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
-    };
-
-    const bool flip_y = (cfa == "GBRG" || cfa == "BGGR");
-    const bool flip_x = (cfa == "GRBG" || cfa == "BGGR");
-
-    for (int sy = 0; sy < T; ++sy) {
-        const int dy = flip_y ? (T - 1 - sy) : sy;
-        const size_t src_row = static_cast<size_t>(sy) * T;
-        const size_t dst_row = static_cast<size_t>(coord.y + dy) * pad_w + static_cast<size_t>(coord.x);
-        const float* win_row = grid.window_2d.data() + static_cast<size_t>(dy) * T;
-        float* a_ptr = acc_rgb.data() + dst_row * 3;
-        float* w_ptr = wsum.data() + dst_row;
-
-        if (!flip_x) {
-            for (int sx = 0; sx < T; ++sx) {
-                const float w = win_row[sx];
-                const float r = deq_inv(pR[src_row + sx]);
-                const float g = deq_inv(pG[src_row + sx]);
-                const float b = deq_inv(pB[src_row + sx]);
-                const size_t o = static_cast<size_t>(sx) * 3;
-                a_ptr[o]     += r * w;
-                a_ptr[o + 1] += g * w;
-                a_ptr[o + 2] += b * w;
-                w_ptr[sx]    += w;
-            }
-        } else {
-            for (int sx = 0; sx < T; ++sx) {
-                const int dx = T - 1 - sx;
-                const float w = win_row[dx];
-                const float r = deq_inv(pR[src_row + sx]);
-                const float g = deq_inv(pG[src_row + sx]);
-                const float b = deq_inv(pB[src_row + sx]);
-                const size_t o = static_cast<size_t>(dx) * 3;
-                a_ptr[o]     += r * w;
-                a_ptr[o + 1] += g * w;
-                a_ptr[o + 2] += b * w;
-                w_ptr[dx]    += w;
-            }
-        }
-    }
+    const int n_threads = (T >= 64) ? 4 : 1;
+    TilerThreadPool::instance().parallel_for(n_threads, unpack_jdd_worker, &ctx);
 }
 
 namespace {
@@ -940,77 +1246,158 @@ inline void bilinear_bayer_rgb_at(const float* bayer, int H, int W, int cfa_id,
     }
 }
 
-}  // namespace
+struct FinalizeJddCtx {
+    const float* acc_rgb;
+    const float* wsum;
+    const float* merged_01;
+    float* out_rgb_01;
+    const KSigmaSafeRange* safe_range;
+    const SnrBlendConfig* snr_cfg;
+    const SpatialNeffMap* nmap;
+    int H;
+    int W;
+    int pad_w;
+    int h2;
+    int w2;
+    int cfa_id;
+    float alpha_shadow;
+    float alpha_highlight;
+    float luma_low;
+    float inv_range;
+    bool const_alpha;
+    bool use_snr;
+    bool use_guard;
+};
 
-void finalize_and_blend_jdd_rgb(const TileGrid& grid,
-                                const std::vector<float>& acc_rgb,
-                                const std::vector<float>& wsum,
-                                const float* merged_01,
-                                const std::string& cfa,
-                                float alpha_shadow,
-                                float alpha_highlight,
-                                float luma_low,
-                                float luma_high,
-                                float* out_rgb_01,
-                                const KSigmaSafeRange* safe_range,
-                                const SnrBlendConfig* snr_cfg) {
-    const int H = grid.img_h;
-    const int W = grid.img_w;
-    const int pad_w = grid.padded_w;
-    const int h2 = H / 2;
-    const int w2 = W / 2;
-    const int cfa_id = cfa_str_to_id(cfa);
-    const bool const_alpha = (alpha_shadow == alpha_highlight);
-    const bool use_snr = (snr_cfg != nullptr && snr_cfg->enabled && !const_alpha);
-    const bool use_guard = (safe_range != nullptr && safe_range->enabled);
-    const float inv_range = 1.0f / std::max(1e-5f, luma_high - luma_low);
+void finalize_jdd_worker(void* raw_ctx, int tid, int nthreads) {
+    const auto* c = static_cast<const FinalizeJddCtx*>(raw_ctx);
+    const int H = c->H;
+    const int W = c->W;
+    const int pad_w = c->pad_w;
+    const int h2 = c->h2;
+    const int w2 = c->w2;
+    const int cfa_id = c->cfa_id;
+    const float* merged_01 = c->merged_01;
+    const float* acc_rgb = c->acc_rgb;
+    const float* wsum = c->wsum;
+    float* out_rgb_01 = c->out_rgb_01;
+    const bool const_alpha = c->const_alpha;
+    const bool use_snr = c->use_snr;
+    const bool use_guard = c->use_guard;
+    const SpatialNeffMap* nmap = c->nmap;
+    const float nmap_inv_s = nmap ? (1.0f / static_cast<float>(std::max(1, nmap->tile_stride))) : 0.0f;
+    const float nmap_half_t = nmap ? (0.5f * static_cast<float>(nmap->tile_size)) : 0.0f;
 
-    std::vector<float> buf0, buf1, buf2;
+    // Hoist SNR LUT & constants out of the inner pixel loop
+    const SnrLuts& snr_luts = get_snr_luts();
+    const float snr_a_min = use_snr ? clampf_bt(c->snr_cfg->alpha_min, 0.0f, 1.0f) : 0.0f;
+    const float snr_a_max = use_snr ? clampf_bt(c->snr_cfg->alpha_max, snr_a_min, 1.0f) : 0.0f;
+    const float snr_a_span = snr_a_max - snr_a_min;
+    const float snr_k_shot = use_snr ? c->snr_cfg->k_shot : 0.0f;
+    const float snr_var_read = use_snr ? c->snr_cfg->var_read : 0.0f;
+    const float snr_mid = use_snr ? (c->snr_cfg->log2_snr_mid + 0.30f * clampf_bt(c->snr_cfg->shadow_lift_bias, 0.0f, 1.0f)) : 0.0f;
+    const float snr_slope = use_snr ? c->snr_cfg->sigmoid_slope : 0.0f;
+    const float snr_scalar_neff = use_snr ? c->snr_cfg->scalar_n_eff : 1.0f;
+
+    auto eval_snr_fast = [&](float luma_01, float n_eff) -> float {
+        const float I = luma_01 > 0.0f ? luma_01 : 0.0f;
+        const float ne = n_eff > 1.0f ? n_eff : 1.0f;
+        const float denom = snr_k_shot * I + snr_var_read;
+        const float var1 = denom > 1e-12f ? denom : 1e-12f;
+        const float snr2 = (I * I * ne) / var1;
+        if (snr2 <= 1e-12f) return snr_a_max;
+        uint32_t bits = 0;
+        std::memcpy(&bits, &snr2, sizeof(bits));
+        const int exp2 = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+        const uint32_t mant = bits & 0x7FFFFFu;
+        const uint32_t m_idx = mant >> 13;
+        const float m_frac = static_cast<float>(mant & 0x1FFFu) * (1.0f / 8192.0f);
+        const float log2_snr2 = static_cast<float>(exp2) +
+                                snr_luts.log2_mant[m_idx] +
+                                (snr_luts.log2_mant[m_idx + 1] - snr_luts.log2_mant[m_idx]) * m_frac;
+        const float z = clampf_bt(snr_slope * (0.5f * log2_snr2 - snr_mid), -12.0f, 12.0f);
+        const float sf = (z + 12.0f) * (1024.0f / 24.0f);
+        const int s_idx = std::min(1023, std::max(0, static_cast<int>(sf)));
+        const float s_frac = sf - static_cast<float>(s_idx);
+        const float w = snr_luts.sig[s_idx] + (snr_luts.sig[s_idx + 1] - snr_luts.sig[s_idx]) * s_frac;
+        return snr_a_min + snr_a_span * w;
+    };
+
+    const int y2_start = (h2 * tid) / nthreads;
+    const int y2_end = (h2 * (tid + 1)) / nthreads;
+    if (y2_start >= y2_end) return;
+
+    std::vector<float> luma_ring;
     float *row_prev = nullptr, *row_curr = nullptr, *row_next = nullptr;
     if (use_snr) {
-        buf0.resize(static_cast<size_t>(w2));
-        buf1.resize(static_cast<size_t>(w2));
-        buf2.resize(static_cast<size_t>(w2));
-        row_prev = buf0.data();
-        row_curr = buf1.data();
-        row_next = buf2.data();
-        fill_quad_luma_row(merged_01, W, H, 0, row_prev);
-        fill_quad_luma_row(merged_01, W, H, 0, row_curr);
+        luma_ring.resize(static_cast<size_t>(3) * w2);
+        row_prev = luma_ring.data();
+        row_curr = luma_ring.data() + w2;
+        row_next = luma_ring.data() + static_cast<size_t>(2) * w2;
+        fill_quad_luma_row(merged_01, W, H, y2_start - 1, row_prev);
+        fill_quad_luma_row(merged_01, W, H, y2_start, row_curr);
     }
 
-    for (int y2 = 0; y2 < h2; ++y2) {
+    for (int y2 = y2_start; y2 < y2_end; ++y2) {
         if (use_snr) {
             fill_quad_luma_row(merged_01, W, H, y2 + 1, row_next);
         }
         const int y = y2 * 2;
         const size_t mr0 = static_cast<size_t>(y) * W;
         const size_t mr1 = static_cast<size_t>(y + 1) * W;
-        for (int x2 = 0; x2 < w2; ++x2) {
-            const int x = x2 * 2;
-            const float m00 = merged_01[mr0 + x];
-            const float m01 = merged_01[mr0 + x + 1];
-            const float m10 = merged_01[mr1 + x];
-            const float m11 = merged_01[mr1 + x + 1];
-            float a = alpha_shadow;
+
+        const float* nr0 = nullptr;
+        const float* nr1 = nullptr;
+        float nwy = 0.0f;
+        if (nmap) {
+            const float fy = clampf_bt((static_cast<float>(y2) + 0.5f - nmap_half_t) * nmap_inv_s,
+                                       0.0f, static_cast<float>(nmap->ny - 1));
+            const int r0 = static_cast<int>(fy);
+            const int r1 = std::min(r0 + 1, nmap->ny - 1);
+            nwy = fy - static_cast<float>(r0);
+            nr0 = nmap->grid.data() + static_cast<size_t>(r0) * nmap->nx;
+            nr1 = nmap->grid.data() + static_cast<size_t>(r1) * nmap->nx;
+        }
+
+        auto eval_quad_alpha = [&](int x2, float m00, float m01, float m10, float m11) -> float {
+            float a = c->alpha_shadow;
             if (use_snr) {
                 const int xm = (x2 > 0) ? (x2 - 1) : 0;
                 const int xp = (x2 + 1 < w2) ? (x2 + 1) : (w2 - 1);
                 const float luma_lp = (row_prev[xm] + row_prev[x2] + row_prev[xp] +
                                        row_curr[xm] + row_curr[x2] + row_curr[xp] +
                                        row_next[xm] + row_next[x2] + row_next[xp]) * (1.0f / 9.0f);
-                const float ne = (snr_cfg->neff_map && snr_cfg->neff_map->valid())
-                                 ? sample_spatial_neff(*snr_cfg->neff_map, y2, x2)
-                                 : snr_cfg->scalar_n_eff;
-                a = compute_snr_adaptive_alpha(luma_lp, ne, *snr_cfg);
+                float ne = snr_scalar_neff;
+                if (nmap) {
+                    const float fx = clampf_bt((static_cast<float>(x2) + 0.5f - nmap_half_t) * nmap_inv_s,
+                                               0.0f, static_cast<float>(nmap->nx - 1));
+                    const int c0 = static_cast<int>(fx);
+                    const int c1 = std::min(c0 + 1, nmap->nx - 1);
+                    const float nwx = fx - static_cast<float>(c0);
+                    const float top = nr0[c0] + (nr0[c1] - nr0[c0]) * nwx;
+                    const float bot = nr1[c0] + (nr1[c1] - nr1[c0]) * nwx;
+                    ne = top + (bot - top) * nwy;
+                }
+                a = eval_snr_fast(luma_lp, ne);
             } else if (!const_alpha) {
                 const float luma = 0.25f * (m00 + m01 + m10 + m11);
-                const float t = std::min(1.0f, std::max(0.0f, (luma - luma_low) * inv_range));
-                a = alpha_shadow + (alpha_highlight - alpha_shadow) * t;
+                const float t = std::min(1.0f, std::max(0.0f, (luma - c->luma_low) * c->inv_range));
+                a = c->alpha_shadow + (c->alpha_highlight - c->alpha_shadow) * t;
             }
             if (use_guard) {
                 const float q_max = std::max(std::max(m00, m01), std::max(m10, m11));
-                a = apply_ksigma_safe_guard(a, q_max, safe_range);
+                a = apply_ksigma_safe_guard(a, q_max, c->safe_range);
             }
+            return a;
+        };
+
+        auto do_scalar_quad = [&](int x2) {
+            const int x = x2 * 2;
+            const float m00 = merged_01[mr0 + x];
+            const float m01 = merged_01[mr0 + x + 1];
+            const float m10 = merged_01[mr1 + x];
+            const float m11 = merged_01[mr1 + x + 1];
+            const float a = eval_quad_alpha(x2, m00, m01, m10, m11);
             const float ia = 1.0f - a;
 
             for (int dy = 0; dy < 2; ++dy) {
@@ -1047,7 +1434,153 @@ void finalize_and_blend_jdd_rgb(const TileGrid& grid,
                     }
                 }
             }
+        };
+
+#if TILER_USE_NEON
+        if (y2 > 0 && y2 + 1 < h2 && w2 >= 6) {
+            do_scalar_quad(0);
+            const float* rm1 = merged_01 + static_cast<size_t>(y - 1) * W;
+            const float* r0  = merged_01 + mr0;
+            const float* r1  = merged_01 + mr1;
+            const float* r2  = merged_01 + static_cast<size_t>(y + 2) * W;
+            const size_t prow0 = static_cast<size_t>(y) * pad_w;
+            const size_t prow1 = static_cast<size_t>(y + 1) * pad_w;
+            const float32x4_t v_half = vdupq_n_f32(0.5f);
+            const float32x4_t v_qtr  = vdupq_n_f32(0.25f);
+
+            int x2 = 1;
+            for (; x2 + 4 <= w2 - 1; x2 += 4) {
+                const int x = x2 * 2;
+                float a_quad[4];
+                for (int k = 0; k < 4; ++k) {
+                    const int kx = x + k * 2;
+                    a_quad[k] = eval_quad_alpha(x2 + k, r0[kx], r0[kx + 1], r1[kx], r1[kx + 1]);
+                }
+                const float32x4_t va_q = vld1q_f32(a_quad);
+                const float32x4x2_t va_px = vzipq_f32(va_q, va_q);
+
+                const float32x4x2_t pm1 = vld2q_f32(rm1 + x);
+                const float32x4x2_t p0  = vld2q_f32(r0  + x);
+                const float32x4x2_t p1  = vld2q_f32(r1  + x);
+                const float32x4x2_t p2  = vld2q_f32(r2  + x);
+
+                const float32x4_t em1 = pm1.val[0], om1 = pm1.val[1];
+                const float32x4_t e0  = p0.val[0],  o0  = p0.val[1];
+                const float32x4_t e1  = p1.val[0],  o1  = p1.val[1];
+                const float32x4_t e2  = p2.val[0],  o2  = p2.val[1];
+
+                float32x4_t br_tl, bg_tl, bb_tl;
+                float32x4_t br_tr, bg_tr, bb_tr;
+                float32x4_t br_bl, bg_bl, bb_bl;
+                float32x4_t br_br, bg_br, bb_br;
+
+                if (cfa_id == 0 || cfa_id == 2) {
+                    // GBRG (0) or GRBG (2, swap R/B)
+                    const float32x4_t o0_prev  = vextq_f32(vdupq_n_f32(r0[x - 1]), o0, 3);
+                    const float32x4_t o1_prev  = vextq_f32(vdupq_n_f32(r1[x - 1]), o1, 3);
+                    const float32x4_t o2_prev  = vextq_f32(vdupq_n_f32(r2[x - 1]), o2, 3);
+                    const float32x4_t em1_next = vextq_f32(em1, vdupq_n_f32(rm1[x + 8]), 1);
+                    const float32x4_t e0_next  = vextq_f32(e0,  vdupq_n_f32(r0[x + 8]),  1);
+                    const float32x4_t e1_next  = vextq_f32(e1,  vdupq_n_f32(r1[x + 8]),  1);
+
+                    const float32x4_t tl_c0 = vmulq_f32(vaddq_f32(em1, e1), v_half);
+                    const float32x4_t tl_g  = e0;
+                    const float32x4_t tl_c2 = vmulq_f32(vaddq_f32(o0_prev, o0), v_half);
+
+                    const float32x4_t tr_c0 = vmulq_f32(vaddq_f32(vaddq_f32(em1, em1_next), vaddq_f32(e1, e1_next)), v_qtr);
+                    const float32x4_t tr_g  = vmulq_f32(vaddq_f32(vaddq_f32(om1, o1), vaddq_f32(e0, e0_next)), v_qtr);
+                    const float32x4_t tr_c2 = o0;
+
+                    const float32x4_t bl_c0 = e1;
+                    const float32x4_t bl_g  = vmulq_f32(vaddq_f32(vaddq_f32(e0, e2), vaddq_f32(o1_prev, o1)), v_qtr);
+                    const float32x4_t bl_c2 = vmulq_f32(vaddq_f32(vaddq_f32(o0_prev, o0), vaddq_f32(o2_prev, o2)), v_qtr);
+
+                    const float32x4_t br_c0 = vmulq_f32(vaddq_f32(e1, e1_next), v_half);
+                    const float32x4_t br_g  = o1;
+                    const float32x4_t br_c2 = vmulq_f32(vaddq_f32(o0, o2), v_half);
+
+                    if (cfa_id == 0) {
+                        br_tl = tl_c0; bg_tl = tl_g; bb_tl = tl_c2;
+                        br_tr = tr_c0; bg_tr = tr_g; bb_tr = tr_c2;
+                        br_bl = bl_c0; bg_bl = bl_g; bb_bl = bl_c2;
+                        br_br = br_c0; bg_br = br_g; bb_br = br_c2;
+                    } else {
+                        br_tl = tl_c2; bg_tl = tl_g; bb_tl = tl_c0;
+                        br_tr = tr_c2; bg_tr = tr_g; bb_tr = tr_c0;
+                        br_bl = bl_c2; bg_bl = bl_g; bb_bl = bl_c0;
+                        br_br = br_c2; bg_br = br_g; bb_br = br_c0;
+                    }
+                } else {
+                    // RGGB (1) or BGGR (3, swap R/B)
+                    const float32x4_t om1_prev = vextq_f32(vdupq_n_f32(rm1[x - 1]), om1, 3);
+                    const float32x4_t o0_prev  = vextq_f32(vdupq_n_f32(r0[x - 1]),  o0,  3);
+                    const float32x4_t o1_prev  = vextq_f32(vdupq_n_f32(r1[x - 1]),  o1,  3);
+                    const float32x4_t e0_next  = vextq_f32(e0, vdupq_n_f32(r0[x + 8]), 1);
+                    const float32x4_t e1_next  = vextq_f32(e1, vdupq_n_f32(r1[x + 8]), 1);
+                    const float32x4_t e2_next  = vextq_f32(e2, vdupq_n_f32(r2[x + 8]), 1);
+
+                    const float32x4_t tl_c0 = e0;
+                    const float32x4_t tl_g  = vmulq_f32(vaddq_f32(vaddq_f32(em1, e1), vaddq_f32(o0_prev, o0)), v_qtr);
+                    const float32x4_t tl_c2 = vmulq_f32(vaddq_f32(vaddq_f32(om1_prev, om1), vaddq_f32(o1_prev, o1)), v_qtr);
+
+                    const float32x4_t tr_c0 = vmulq_f32(vaddq_f32(e0, e0_next), v_half);
+                    const float32x4_t tr_g  = o0;
+                    const float32x4_t tr_c2 = vmulq_f32(vaddq_f32(om1, o1), v_half);
+
+                    const float32x4_t bl_c0 = vmulq_f32(vaddq_f32(e0, e2), v_half);
+                    const float32x4_t bl_g  = e1;
+                    const float32x4_t bl_c2 = vmulq_f32(vaddq_f32(o1_prev, o1), v_half);
+
+                    const float32x4_t br_c0 = vmulq_f32(vaddq_f32(vaddq_f32(e0, e0_next), vaddq_f32(e2, e2_next)), v_qtr);
+                    const float32x4_t br_g  = vmulq_f32(vaddq_f32(vaddq_f32(o0, o2), vaddq_f32(e1, e1_next)), v_qtr);
+                    const float32x4_t br_c2 = o1;
+
+                    if (cfa_id == 1) {
+                        br_tl = tl_c0; bg_tl = tl_g; bb_tl = tl_c2;
+                        br_tr = tr_c0; bg_tr = tr_g; bb_tr = tr_c2;
+                        br_bl = bl_c0; bg_bl = bl_g; bb_bl = bl_c2;
+                        br_br = br_c0; bg_br = br_g; bb_br = br_c2;
+                    } else {
+                        br_tl = tl_c2; bg_tl = tl_g; bb_tl = tl_c0;
+                        br_tr = tr_c2; bg_tr = tr_g; bb_tr = tr_c0;
+                        br_bl = bl_c2; bg_bl = bl_g; bb_bl = bl_c0;
+                        br_br = br_c2; bg_br = br_g; bb_br = br_c0;
+                    }
+                }
+
+                const float32x4x2_t top_r = vzipq_f32(br_tl, br_tr);
+                const float32x4x2_t top_g = vzipq_f32(bg_tl, bg_tr);
+                const float32x4x2_t top_b = vzipq_f32(bb_tl, bb_tr);
+                const float32x4x2_t bot_r = vzipq_f32(br_bl, br_br);
+                const float32x4x2_t bot_g = vzipq_f32(bg_bl, bg_br);
+                const float32x4x2_t bot_b = vzipq_f32(bb_bl, bb_br);
+
+                const size_t px0 = static_cast<size_t>(x);
+                const size_t px1 = px0 + 4;
+                neon_blend_jdd_4px(acc_rgb + (prow0 + px0) * 3, wsum + prow0 + px0,
+                                   top_r.val[0], top_g.val[0], top_b.val[0], va_px.val[0],
+                                   out_rgb_01 + (mr0 + px0) * 3);
+                neon_blend_jdd_4px(acc_rgb + (prow0 + px1) * 3, wsum + prow0 + px1,
+                                   top_r.val[1], top_g.val[1], top_b.val[1], va_px.val[1],
+                                   out_rgb_01 + (mr0 + px1) * 3);
+                neon_blend_jdd_4px(acc_rgb + (prow1 + px0) * 3, wsum + prow1 + px0,
+                                   bot_r.val[0], bot_g.val[0], bot_b.val[0], va_px.val[0],
+                                   out_rgb_01 + (mr1 + px0) * 3);
+                neon_blend_jdd_4px(acc_rgb + (prow1 + px1) * 3, wsum + prow1 + px1,
+                                   bot_r.val[1], bot_g.val[1], bot_b.val[1], va_px.val[1],
+                                   out_rgb_01 + (mr1 + px1) * 3);
+            }
+            for (; x2 < w2; ++x2) {
+                do_scalar_quad(x2);
+            }
+        } else
+#endif
+        {
+            for (int x2 = 0; x2 < w2; ++x2) {
+                do_scalar_quad(x2);
+            }
         }
+
         if (use_snr) {
             float* tmp_ptr = row_prev;
             row_prev = row_curr;
@@ -1055,6 +1588,53 @@ void finalize_and_blend_jdd_rgb(const TileGrid& grid,
             row_next = tmp_ptr;
         }
     }
+}
+
+}  // namespace
+
+void finalize_and_blend_jdd_rgb(const TileGrid& grid,
+                                const std::vector<float>& acc_rgb,
+                                const std::vector<float>& wsum,
+                                const float* merged_01,
+                                const std::string& cfa,
+                                float alpha_shadow,
+                                float alpha_highlight,
+                                float luma_low,
+                                float luma_high,
+                                float* out_rgb_01,
+                                const KSigmaSafeRange* safe_range,
+                                const SnrBlendConfig* snr_cfg) {
+    const int H = grid.img_h;
+    const int W = grid.img_w;
+    const int h2 = H / 2;
+    const int w2 = W / 2;
+    const bool const_alpha = (alpha_shadow == alpha_highlight);
+    const bool use_snr = (snr_cfg != nullptr && snr_cfg->enabled && !const_alpha);
+
+    FinalizeJddCtx ctx;
+    ctx.acc_rgb = acc_rgb.data();
+    ctx.wsum = wsum.data();
+    ctx.merged_01 = merged_01;
+    ctx.out_rgb_01 = out_rgb_01;
+    ctx.safe_range = safe_range;
+    ctx.snr_cfg = snr_cfg;
+    ctx.nmap = (use_snr && snr_cfg->neff_map && snr_cfg->neff_map->valid()) ? snr_cfg->neff_map : nullptr;
+    ctx.H = H;
+    ctx.W = W;
+    ctx.pad_w = grid.padded_w;
+    ctx.h2 = h2;
+    ctx.w2 = w2;
+    ctx.cfa_id = cfa_str_to_id(cfa);
+    ctx.alpha_shadow = alpha_shadow;
+    ctx.alpha_highlight = alpha_highlight;
+    ctx.luma_low = luma_low;
+    ctx.inv_range = 1.0f / std::max(1e-5f, luma_high - luma_low);
+    ctx.const_alpha = const_alpha;
+    ctx.use_snr = use_snr;
+    ctx.use_guard = (safe_range != nullptr && safe_range->enabled);
+
+    const int n_threads = (h2 >= 32) ? 4 : 1;
+    TilerThreadPool::instance().parallel_for(n_threads, finalize_jdd_worker, &ctx);
 }
 
 }  // namespace sm8650
