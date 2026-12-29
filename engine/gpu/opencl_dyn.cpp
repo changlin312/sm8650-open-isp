@@ -41,6 +41,10 @@ bool OpenCLApi::load(std::string* err) {
     clReleaseMemObject = reinterpret_cast<decltype(clReleaseMemObject)>(sym("clReleaseMemObject"));
     clEnqueueWriteBuffer = reinterpret_cast<decltype(clEnqueueWriteBuffer)>(sym("clEnqueueWriteBuffer"));
     clEnqueueReadBuffer = reinterpret_cast<decltype(clEnqueueReadBuffer)>(sym("clEnqueueReadBuffer"));
+    clEnqueueMapBuffer = reinterpret_cast<decltype(clEnqueueMapBuffer)>(sym("clEnqueueMapBuffer"));
+    clEnqueueUnmapMemObject = reinterpret_cast<decltype(clEnqueueUnmapMemObject)>(sym("clEnqueueUnmapMemObject"));
+    clGetEventProfilingInfo = reinterpret_cast<decltype(clGetEventProfilingInfo)>(sym("clGetEventProfilingInfo"));
+    clReleaseEvent = reinterpret_cast<decltype(clReleaseEvent)>(sym("clReleaseEvent"));
     clCreateProgramWithSource = reinterpret_cast<decltype(clCreateProgramWithSource)>(sym("clCreateProgramWithSource"));
     clCreateProgramWithBinary = reinterpret_cast<decltype(clCreateProgramWithBinary)>(sym("clCreateProgramWithBinary"));
     clGetProgramInfo = reinterpret_cast<decltype(clGetProgramInfo)>(sym("clGetProgramInfo"));

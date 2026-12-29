@@ -162,7 +162,7 @@ HdrPlusMerger::~HdrPlusMerger() {
 void HdrPlusMerger::release_buffers() {
     if (cl_.is_loaded()) {
         auto rel = [&](cl_mem& m) { if (m) { cl_.clReleaseMemObject(m); m = nullptr; } };
-        rel(d_bayer_in_); rel(d_ref_4ch_); rel(d_alt_stack_);
+        rel(d_bayer_in_[0]); rel(d_bayer_in_[1]); rel(d_ref_4ch_); rel(d_alt_stack_);
         rel(d_acc_); rel(d_wsum_); rel(d_win_);
         rel(d_noise_pow_); rel(d_ch_neff_);
         rel(d_shifts_dy_); rel(d_shifts_dx_);
@@ -194,7 +194,7 @@ bool HdrPlusMerger::ensure_buffers(int n_frames, int img_h, int img_w, int hp, i
     const size_t req_bayer_bytes = std::max(
         static_cast<size_t>(img_h) * img_w * sizeof(float),
         min_bayer_in_bytes);
-    if (d_bayer_in_ && buf_max_frames_ >= n_frames && buf_h_ == img_h && buf_w_ == img_w &&
+    if (d_bayer_in_[0] && d_bayer_in_[1] && buf_max_frames_ >= n_frames && buf_h_ == img_h && buf_w_ == img_w &&
         buf_hp_ == hp && buf_wp_ == wp && buf_ny_ == ny && buf_nx_ == nx &&
         buf_levels_ == pyramid_levels && buf_bayer_in_bytes_ >= req_bayer_bytes) {
         return true;
@@ -216,7 +216,10 @@ bool HdrPlusMerger::ensure_buffers(int n_frames, int img_h, int img_w, int hp, i
         return m;
     };
 
-    d_bayer_in_ = mk(CL_MEM_READ_WRITE, req_bayer_bytes, nullptr, "bayer_in");
+    const cl_mem_flags uma_rw = cl_.clEnqueueMapBuffer ? (CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR) : CL_MEM_READ_WRITE;
+    const cl_mem_flags uma_wo = cl_.clEnqueueMapBuffer ? (CL_MEM_WRITE_ONLY | CL_MEM_ALLOC_HOST_PTR) : CL_MEM_WRITE_ONLY;
+    d_bayer_in_[0] = mk(uma_rw, req_bayer_bytes, nullptr, "bayer_in0");
+    d_bayer_in_[1] = mk(uma_rw, req_bayer_bytes, nullptr, "bayer_in1");
     d_ref_4ch_ = mk(CL_MEM_READ_WRITE, frame4_bytes, nullptr, "ref_4ch");
     d_alt_stack_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * frame4_bytes, nullptr, "alt_stack");
     d_acc_ = mk(CL_MEM_READ_WRITE, frame4_bytes, nullptr, "acc");
@@ -224,12 +227,12 @@ bool HdrPlusMerger::ensure_buffers(int n_frames, int img_h, int img_w, int hp, i
     d_win_ = mk(CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, win2d.size() * sizeof(float),
                 const_cast<float*>(win2d.data()), "win");
     d_noise_pow_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(ny) * nx * sizeof(float), nullptr, "noise_pow");
-    d_ch_neff_ = mk(CL_MEM_WRITE_ONLY, static_cast<size_t>(ny) * nx * 4 * sizeof(float), nullptr, "ch_neff");
+    d_ch_neff_ = mk(uma_wo, static_cast<size_t>(ny) * nx * 4 * sizeof(float), nullptr, "ch_neff");
     d_shifts_dy_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(int), nullptr, "shifts_dy");
     d_shifts_dx_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(int), nullptr, "shifts_dx");
     d_shifts_sub_dy_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(float), nullptr, "shifts_sub_dy");
     d_shifts_sub_dx_ = mk(CL_MEM_READ_WRITE, static_cast<size_t>(num_alts) * ny * nx * sizeof(float), nullptr, "shifts_sub_dx");
-    if (!d_bayer_in_ || !d_ref_4ch_ || !d_alt_stack_ || !d_acc_ || !d_wsum_ ||
+    if (!d_bayer_in_[0] || !d_bayer_in_[1] || !d_ref_4ch_ || !d_alt_stack_ || !d_acc_ || !d_wsum_ ||
         !d_win_ || !d_noise_pow_ || !d_ch_neff_ || !d_shifts_dy_ || !d_shifts_dx_ ||
         !d_shifts_sub_dy_ || !d_shifts_sub_dx_) {
         release_buffers();
@@ -301,11 +304,13 @@ void HdrPlusMerger::shutdown_opencl() {
     ctx_ = nullptr;
     device_ = nullptr;
     cl_ready_ = false;
+    cl_profiling_enabled_ = false;
 }
 
 bool HdrPlusMerger::init_opencl(std::string* device_name,
                                 std::string* err,
-                                const std::string& binary_cache_path) {
+                                const std::string& binary_cache_path,
+                                bool enable_profiling) {
     if (cl_ready_) {
         if (device_name) *device_name = device_name_;
         return true;
@@ -358,12 +363,14 @@ bool HdrPlusMerger::init_opencl(std::string* device_name,
         shutdown_opencl();
         return false;
     }
-    queue_ = cl_.clCreateCommandQueue(ctx_, device_, 0, &rc);
+    cl_command_queue_properties qprops = enable_profiling ? CL_QUEUE_PROFILING_ENABLE : 0;
+    queue_ = cl_.clCreateCommandQueue(ctx_, device_, qprops, &rc);
     if (rc != CL_SUCCESS || !queue_) {
         if (err) *err = "clCreateCommandQueue failed (rc=" + std::to_string(rc) + ")";
         shutdown_opencl();
         return false;
     }
+    cl_profiling_enabled_ = (enable_profiling && cl_.clGetEventProfilingInfo && cl_.clReleaseEvent);
 
     const char* src_ptrs[3] = {kHdrPlusOpenCLKernels, kHdrPlusOpenCLMfsrKernels, kStage3PostRcdOpenCLKernels};
     const size_t src_lens[3] = {
@@ -572,6 +579,21 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
     timings.alloc_ms = ms_since(t_alloc0);
 
     auto t_up0 = Clock::now();
+    const bool do_prof = (cfg.enable_cl_profiling && cl_profiling_enabled_ &&
+                          cl_.clGetEventProfilingInfo && cl_.clReleaseEvent);
+    struct ClProfEntry { const char* name; cl_event ev; };
+    std::vector<ClProfEntry> prof_events;
+    if (do_prof) prof_events.reserve(128);
+    auto prof_slot = [&](const char* name) -> cl_event* {
+        if (!do_prof) return nullptr;
+        prof_events.push_back({name, nullptr});
+        return &prof_events.back().ev;
+    };
+    static const char* kAlignNames[4] = {"align_L0", "align_L1", "align_L2", "align_L3"};
+    auto align_name = [&](int l) -> const char* {
+        return (l >= 0 && l < 4) ? kAlignNames[l] : "align_LX";
+    };
+
     // Zero acc & wsum directly on GPU (eliminates 48 MB CPU alloc & upload)
     auto gpu_zero = [&](cl_mem buf, size_t n_floats) {
         int cnt = static_cast<int>(n_floats);
@@ -579,18 +601,29 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
         cl_.clSetKernelArg(k_zero_, 1, sizeof(int), &cnt);
         size_t zgs = ((n_floats + 255) / 256) * 256;
         size_t zls = 256;
-        cl_.clEnqueueNDRangeKernel(queue_, k_zero_, 1, nullptr, &zgs, &zls, 0, nullptr, nullptr);
+        cl_.clEnqueueNDRangeKernel(queue_, k_zero_, 1, nullptr, &zgs, &zls, 0, nullptr, prof_slot("zero"));
     };
     gpu_zero(d_acc_, 4 * plane);
     gpu_zero(d_wsum_, plane);
 
-    auto run_pack_and_pyr = [&](const RawImage& img, cl_mem d_out_base, int frame_slot,
+    auto upload_uma = [&](cl_mem buf, const void* src, size_t bytes, const char* tag) -> bool {
+        if (cl_.clEnqueueMapBuffer && cl_.clEnqueueUnmapMemObject) {
+            cl_int rc = CL_SUCCESS;
+            void* mapped = cl_.clEnqueueMapBuffer(queue_, buf, CL_TRUE, CL_MAP_WRITE_INVALIDATE_REGION,
+                                                  0, bytes, 0, nullptr, prof_slot(tag), &rc);
+            if (rc == CL_SUCCESS && mapped) {
+                std::memcpy(mapped, src, bytes);
+                return cl_.clEnqueueUnmapMemObject(queue_, buf, mapped, 0, nullptr, prof_slot("unmap_w")) == CL_SUCCESS;
+            }
+        }
+        return cl_.clEnqueueWriteBuffer(queue_, buf, CL_FALSE, 0, bytes, src, 0, nullptr, prof_slot("write_bayer")) == CL_SUCCESS;
+    };
+
+    auto run_pack_and_pyr = [&](const RawImage& img, cl_mem d_in, cl_mem d_out_base, int frame_slot,
                                 std::vector<cl_mem>& pyr) -> bool {
-        cl_int rc = cl_.clEnqueueWriteBuffer(queue_, d_bayer_in_, CL_FALSE, 0, bayer_bytes,
-                                             img.bayer.data(), 0, nullptr, nullptr);
-        if (rc != CL_SUCCESS) return false;
+        if (!upload_uma(d_in, img.bayer.data(), bayer_bytes, "map_write")) return false;
         cl_uint arg = 0;
-        cl_.clSetKernelArg(k_pack_, arg++, sizeof(cl_mem), &d_bayer_in_);
+        cl_.clSetKernelArg(k_pack_, arg++, sizeof(cl_mem), &d_in);
         cl_.clSetKernelArg(k_pack_, arg++, sizeof(cl_mem), &d_out_base);
         cl_.clSetKernelArg(k_pack_, arg++, sizeof(cl_mem), &pyr[0]);
         cl_.clSetKernelArg(k_pack_, arg++, sizeof(int), &img_h);
@@ -604,7 +637,7 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
         int dpc_flag = cfg.enable_dpc ? 1 : 0;
         cl_.clSetKernelArg(k_pack_, arg++, sizeof(int), &dpc_flag);
         size_t gs[2] = {static_cast<size_t>(wp), static_cast<size_t>(hp)};
-        rc = cl_.clEnqueueNDRangeKernel(queue_, k_pack_, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+        cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_pack_, 2, nullptr, gs, nullptr, 0, nullptr, prof_slot("pack_4ch"));
         if (rc != CL_SUCCESS) return false;
 
         for (int l = 1; l < cfg.pyramid_levels; ++l) {
@@ -616,23 +649,25 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
             cl_.clSetKernelArg(k_down_, arg++, sizeof(int), &pyr_h_[l]);
             cl_.clSetKernelArg(k_down_, arg++, sizeof(int), &pyr_w_[l]);
             size_t dgs[2] = {static_cast<size_t>(pyr_w_[l]), static_cast<size_t>(pyr_h_[l])};
-            rc = cl_.clEnqueueNDRangeKernel(queue_, k_down_, 2, nullptr, dgs, nullptr, 0, nullptr, nullptr);
+            rc = cl_.clEnqueueNDRangeKernel(queue_, k_down_, 2, nullptr, dgs, nullptr, 0, nullptr, prof_slot("downsample"));
             if (rc != CL_SUCCESS) return false;
         }
         return true;
     };
 
-    // Pack ref frame (slot 0 of d_ref_4ch_) and build reference pyramid (no mid-stream sync!)
-    if (!run_pack_and_pyr(frames[0], d_ref_4ch_, 0, ref_pyr_)) {
+    // Pack ref frame into ping-pong slot 0 and build reference pyramid (flush immediately for async overlap)
+    if (!run_pack_and_pyr(frames[0], d_bayer_in_[0], d_ref_4ch_, 0, ref_pyr_)) {
         if (err) *err = "Failed packing reference frame on OpenCL";
         return false;
     }
+    if (cl_.clFlush) cl_.clFlush(queue_);
     timings.upload_ms = ms_since(t_up0);
 
-    // Pack each alt frame directly into d_alt_stack_ slot k & run 64-thread work-group alignment
+    // Pack each alt frame using ping-pong UMA slots & run 64-thread work-group alignment (no mid-stream clFinish!)
     auto t_al0 = Clock::now();
     for (int k = 0; k < num_alts; ++k) {
-        if (!run_pack_and_pyr(frames[k + 1], d_alt_stack_, k, alt_pyr_)) {
+        const cl_mem d_in = d_bayer_in_[(k + 1) & 1];
+        if (!run_pack_and_pyr(frames[k + 1], d_in, d_alt_stack_, k, alt_pyr_)) {
             if (err) *err = "Failed packing alt frame on OpenCL";
             return false;
         }
@@ -662,14 +697,14 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
             cl_.clSetKernelArg(k_align_, arg++, sizeof(int), &k);
             size_t ls[2] = {64, 1};
             size_t gs[2] = {static_cast<size_t>(nx) * 64, static_cast<size_t>(ny)};
-            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_align_, 2, nullptr, gs, ls, 0, nullptr, nullptr);
+            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_align_, 2, nullptr, gs, ls, 0, nullptr, prof_slot(align_name(l)));
             if (rc != CL_SUCCESS) {
                 if (err) *err = "align_pyramid_level_wg failed (rc=" + std::to_string(rc) + ")";
                 return false;
             }
         }
+        if (cl_.clFlush) cl_.clFlush(queue_);
     }
-    cl_.clFinish(queue_);
     timings.align_ms = ms_since(t_al0);
 
     // Pre-pass: compute per-tile Wiener noise power
@@ -689,7 +724,7 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
         cl_.clSetKernelArg(k_npow_, arg++, sizeof(float), &win_energy);
         size_t ls[2] = {64, 1};
         size_t gs[2] = {static_cast<size_t>(nx) * 64, static_cast<size_t>(ny)};
-        cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_npow_, 2, nullptr, gs, ls, 0, nullptr, nullptr);
+        cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_npow_, 2, nullptr, gs, ls, 0, nullptr, prof_slot("noise_pow"));
         if (rc != CL_SUCCESS) {
             if (err) *err = "compute_tile_noise_pow failed (rc=" + std::to_string(rc) + ")";
             return false;
@@ -729,7 +764,7 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
 
             size_t ls[3] = {16, 8, 1};
             size_t gs[3] = {static_cast<size_t>(nx_p) * 16, static_cast<size_t>(ny_p) * 8, 2};
-            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_wiener_, 3, nullptr, gs, ls, 0, nullptr, nullptr);
+            cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_wiener_, 3, nullptr, gs, ls, 0, nullptr, prof_slot("wiener_32x32"));
             if (rc != CL_SUCCESS) {
                 if (err) *err = "wiener_merge_32x32_fast failed (rc=" + std::to_string(rc) + ")";
                 return false;
@@ -742,7 +777,7 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_acc_);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_wsum_);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_ref_4ch_);
-    cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_bayer_in_);
+    cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_bayer_in_[0]);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &img_h);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &img_w);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &h2);
@@ -751,28 +786,103 @@ bool HdrPlusMerger::merge_opencl(const std::vector<RawImage>& frames,
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &wp);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &cfa_id);
     size_t ugs[2] = {static_cast<size_t>(w2), static_cast<size_t>(h2)};
-    cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_unpack_, 2, nullptr, ugs, nullptr, 0, nullptr, nullptr);
+    cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_unpack_, 2, nullptr, ugs, nullptr, 0, nullptr, prof_slot("unpack_bayer"));
     if (rc != CL_SUCCESS) {
         if (err) *err = "normalize_and_unpack_bayer failed (rc=" + std::to_string(rc) + ")";
         return false;
     }
-    cl_.clFinish(queue_);
+    if (cl_.clFlush) cl_.clFlush(queue_);
     timings.wiener_ms = ms_since(t_w0);
 
     auto t_dl0 = Clock::now();
     merged_bayer.resize(static_cast<size_t>(img_h) * img_w);
-    cl_.clEnqueueReadBuffer(queue_, d_bayer_in_, CL_TRUE, 0, bayer_bytes, merged_bayer.data(), 0, nullptr, nullptr);
+    if (cl_.clEnqueueMapBuffer && cl_.clEnqueueUnmapMemObject) {
+        cl_int mrc = CL_SUCCESS;
+        void* mb = cl_.clEnqueueMapBuffer(queue_, d_bayer_in_[0], CL_TRUE, CL_MAP_READ,
+                                          0, bayer_bytes, 0, nullptr, prof_slot("map_read"), &mrc);
+        if (mrc == CL_SUCCESS && mb) {
+            std::memcpy(merged_bayer.data(), mb, bayer_bytes);
+            cl_.clEnqueueUnmapMemObject(queue_, d_bayer_in_[0], mb, 0, nullptr, prof_slot("unmap_r"));
+        } else {
+            cl_.clEnqueueReadBuffer(queue_, d_bayer_in_[0], CL_TRUE, 0, bayer_bytes, merged_bayer.data(), 0, nullptr, prof_slot("read_bayer"));
+        }
+    } else {
+        cl_.clEnqueueReadBuffer(queue_, d_bayer_in_[0], CL_TRUE, 0, bayer_bytes, merged_bayer.data(), 0, nullptr, prof_slot("read_bayer"));
+    }
 
-    std::vector<float> ch_neff(static_cast<size_t>(ny) * nx * 4);
-    cl_.clEnqueueReadBuffer(queue_, d_ch_neff_, CL_TRUE, 0, ch_neff.size() * sizeof(float),
-                            ch_neff.data(), 0, nullptr, nullptr);
-    double sum_az = 0.0;
-    for (float v : ch_neff) sum_az += v;
-    out_n_eff = static_cast<float>(1.0 + sum_az / std::max<size_t>(1, ch_neff.size()));
-    if (out_neff_map) {
-        build_smoothed_neff_map(ch_neff.data(), ny, nx, T, S, n_frames, *out_neff_map);
+    const size_t neff_cnt = static_cast<size_t>(ny) * nx * 4;
+    const size_t neff_bytes = neff_cnt * sizeof(float);
+    if (cl_.clEnqueueMapBuffer && cl_.clEnqueueUnmapMemObject) {
+        cl_int mrc = CL_SUCCESS;
+        void* mn = cl_.clEnqueueMapBuffer(queue_, d_ch_neff_, CL_TRUE, CL_MAP_READ,
+                                          0, neff_bytes, 0, nullptr, prof_slot("map_neff"), &mrc);
+        if (mrc == CL_SUCCESS && mn) {
+            const float* ch_ptr = static_cast<const float*>(mn);
+            double sum_az = 0.0;
+            for (size_t i = 0; i < neff_cnt; ++i) sum_az += ch_ptr[i];
+            out_n_eff = static_cast<float>(1.0 + sum_az / std::max<size_t>(1, neff_cnt));
+            if (out_neff_map) {
+                build_smoothed_neff_map(ch_ptr, ny, nx, T, S, n_frames, *out_neff_map);
+            }
+            cl_.clEnqueueUnmapMemObject(queue_, d_ch_neff_, mn, 0, nullptr, prof_slot("unmap_n"));
+        } else {
+            std::vector<float> ch_neff(neff_cnt);
+            cl_.clEnqueueReadBuffer(queue_, d_ch_neff_, CL_TRUE, 0, neff_bytes, ch_neff.data(), 0, nullptr, prof_slot("read_neff"));
+            double sum_az = 0.0;
+            for (float v : ch_neff) sum_az += v;
+            out_n_eff = static_cast<float>(1.0 + sum_az / std::max<size_t>(1, neff_cnt));
+            if (out_neff_map) {
+                build_smoothed_neff_map(ch_neff.data(), ny, nx, T, S, n_frames, *out_neff_map);
+            }
+        }
+    } else {
+        std::vector<float> ch_neff(neff_cnt);
+        cl_.clEnqueueReadBuffer(queue_, d_ch_neff_, CL_TRUE, 0, neff_bytes, ch_neff.data(), 0, nullptr, prof_slot("read_neff"));
+        double sum_az = 0.0;
+        for (float v : ch_neff) sum_az += v;
+        out_n_eff = static_cast<float>(1.0 + sum_az / std::max<size_t>(1, neff_cnt));
+        if (out_neff_map) {
+            build_smoothed_neff_map(ch_neff.data(), ny, nx, T, S, n_frames, *out_neff_map);
+        }
     }
     timings.download_ms = ms_since(t_dl0);
+
+    if (do_prof && !prof_events.empty()) {
+        cl_.clFinish(queue_);
+        struct Agg { const char* name; int calls; double ms; };
+        std::vector<Agg> aggs;
+        double gpu_total = 0.0;
+        for (auto& e : prof_events) {
+            if (!e.ev) continue;
+            cl_ulong t0 = 0, t1 = 0;
+            if (cl_.clGetEventProfilingInfo(e.ev, CL_PROFILING_COMMAND_START, sizeof(t0), &t0, nullptr) == CL_SUCCESS &&
+                cl_.clGetEventProfilingInfo(e.ev, CL_PROFILING_COMMAND_END, sizeof(t1), &t1, nullptr) == CL_SUCCESS &&
+                t1 >= t0) {
+                double ms = static_cast<double>(t1 - t0) * 1e-6;
+                gpu_total += ms;
+                bool found = false;
+                for (auto& a : aggs) {
+                    if (std::strcmp(a.name, e.name) == 0) {
+                        a.calls++;
+                        a.ms += ms;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) aggs.push_back({e.name, 1, ms});
+            }
+            cl_.clReleaseEvent(e.ev);
+        }
+        std::printf("[CL_PROFILE] GPU total=%.2f ms (wall alloc=%.2f upload=%.2f align=%.2f wiener=%.2f dl=%.2f total=%.2f)\n",
+                    gpu_total, timings.alloc_ms, timings.upload_ms, timings.align_ms,
+                    timings.wiener_ms, timings.download_ms, ms_since(t_total0));
+        std::printf("[CL_PROFILE] %-14s %5s %9s %9s %7s\n", "kernel/op", "calls", "gpu_ms", "avg_ms", "pct");
+        for (const auto& a : aggs) {
+            double pct = (gpu_total > 1e-6) ? (100.0 * a.ms / gpu_total) : 0.0;
+            std::printf("[CL_PROFILE] %-14s %5d %9.2f %9.3f %6.1f%%\n",
+                        a.name, a.calls, a.ms, a.ms / std::max(1, a.calls), pct);
+        }
+    }
 
     timings.total_ms = ms_since(t_total0);
     return true;
@@ -889,18 +999,29 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
     gpu_zero(d_acc_, 4 * plane);
     gpu_zero(d_wsum_, plane);
 
-    auto run_pack_u16_and_pyr = [&](const RawU16FrameDesc& f, cl_mem d_out_base, int frame_slot,
+    auto upload_uma_u16 = [&](cl_mem buf, const void* src, size_t bytes) -> bool {
+        if (cl_.clEnqueueMapBuffer && cl_.clEnqueueUnmapMemObject) {
+            cl_int mrc = CL_SUCCESS;
+            void* mapped = cl_.clEnqueueMapBuffer(queue_, buf, CL_TRUE, CL_MAP_WRITE_INVALIDATE_REGION,
+                                                  0, bytes, 0, nullptr, nullptr, &mrc);
+            if (mrc == CL_SUCCESS && mapped) {
+                std::memcpy(mapped, src, bytes);
+                return cl_.clEnqueueUnmapMemObject(queue_, buf, mapped, 0, nullptr, nullptr) == CL_SUCCESS;
+            }
+        }
+        return cl_.clEnqueueWriteBuffer(queue_, buf, CL_FALSE, 0, bytes, src, 0, nullptr, nullptr) == CL_SUCCESS;
+    };
+
+    auto run_pack_u16_and_pyr = [&](const RawU16FrameDesc& f, cl_mem d_in, cl_mem d_out_base, int frame_slot,
                                     std::vector<cl_mem>& pyr) -> bool {
         const size_t upload_bytes = static_cast<size_t>(img_h) * static_cast<size_t>(f.row_stride_bytes);
-        cl_int rc = cl_.clEnqueueWriteBuffer(queue_, d_bayer_in_, CL_FALSE, 0, upload_bytes,
-                                             f.data, 0, nullptr, nullptr);
-        if (rc != CL_SUCCESS) return false;
+        if (!upload_uma_u16(d_in, f.data, upload_bytes)) return false;
         const int stride_u16 = f.row_stride_bytes / 2;
         const float bl_mean = 0.25f * (f.black_level[0] + f.black_level[1] +
                                        f.black_level[2] + f.black_level[3]);
         const float inv_denom = 1.0f / std::max(1.0f, f.white_level - bl_mean);
         cl_uint arg = 0;
-        cl_.clSetKernelArg(k_pack_u16_, arg++, sizeof(cl_mem), &d_bayer_in_);
+        cl_.clSetKernelArg(k_pack_u16_, arg++, sizeof(cl_mem), &d_in);
         cl_.clSetKernelArg(k_pack_u16_, arg++, sizeof(cl_mem), &d_out_base);
         cl_.clSetKernelArg(k_pack_u16_, arg++, sizeof(cl_mem), &pyr[0]);
         cl_.clSetKernelArg(k_pack_u16_, arg++, sizeof(int), &img_h);
@@ -920,7 +1041,7 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
         int dpc_flag = cfg.enable_dpc ? 1 : 0;
         cl_.clSetKernelArg(k_pack_u16_, arg++, sizeof(int), &dpc_flag);
         size_t gs[2] = {static_cast<size_t>(wp), static_cast<size_t>(hp)};
-        rc = cl_.clEnqueueNDRangeKernel(queue_, k_pack_u16_, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
+        cl_int rc = cl_.clEnqueueNDRangeKernel(queue_, k_pack_u16_, 2, nullptr, gs, nullptr, 0, nullptr, nullptr);
         if (rc != CL_SUCCESS) return false;
 
         for (int l = 1; l < cfg.pyramid_levels; ++l) {
@@ -938,15 +1059,17 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
         return true;
     };
 
-    if (!run_pack_u16_and_pyr(frames[0], d_ref_4ch_, 0, ref_pyr_)) {
+    if (!run_pack_u16_and_pyr(frames[0], d_bayer_in_[0], d_ref_4ch_, 0, ref_pyr_)) {
         if (err) *err = "Failed packing reference u16 frame on OpenCL";
         return false;
     }
+    if (cl_.clFlush) cl_.clFlush(queue_);
     timings.upload_ms = ms_since(t_up0);
 
     auto t_al0 = Clock::now();
     for (int k = 0; k < num_alts; ++k) {
-        if (!run_pack_u16_and_pyr(frames[k + 1], d_alt_stack_, k, alt_pyr_)) {
+        const cl_mem d_in = d_bayer_in_[(k + 1) & 1];
+        if (!run_pack_u16_and_pyr(frames[k + 1], d_in, d_alt_stack_, k, alt_pyr_)) {
             if (err) *err = "Failed packing alt u16 frame on OpenCL";
             return false;
         }
@@ -981,8 +1104,8 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
                 return false;
             }
         }
+        if (cl_.clFlush) cl_.clFlush(queue_);
     }
-    cl_.clFinish(queue_);
     timings.align_ms = ms_since(t_al0);
 
     auto t_w0 = Clock::now();
@@ -1052,7 +1175,7 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_acc_);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_wsum_);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_ref_4ch_);
-    cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_bayer_in_);
+    cl_.clSetKernelArg(k_unpack_, arg++, sizeof(cl_mem), &d_bayer_in_[0]);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &img_h);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &img_w);
     cl_.clSetKernelArg(k_unpack_, arg++, sizeof(int), &h2);
@@ -1066,21 +1189,59 @@ bool HdrPlusMerger::merge_opencl_u16(const RawU16FrameDesc* frames,
         if (err) *err = "normalize_and_unpack_bayer failed (rc=" + std::to_string(rc) + ")";
         return false;
     }
-    cl_.clFinish(queue_);
+    if (cl_.clFlush) cl_.clFlush(queue_);
     timings.wiener_ms = ms_since(t_w0);
 
     auto t_dl0 = Clock::now();
     merged_bayer.resize(static_cast<size_t>(img_h) * img_w);
-    cl_.clEnqueueReadBuffer(queue_, d_bayer_in_, CL_TRUE, 0, bayer_f32_bytes, merged_bayer.data(), 0, nullptr, nullptr);
+    if (cl_.clEnqueueMapBuffer && cl_.clEnqueueUnmapMemObject) {
+        cl_int mrc = CL_SUCCESS;
+        void* mb = cl_.clEnqueueMapBuffer(queue_, d_bayer_in_[0], CL_TRUE, CL_MAP_READ,
+                                          0, bayer_f32_bytes, 0, nullptr, nullptr, &mrc);
+        if (mrc == CL_SUCCESS && mb) {
+            std::memcpy(merged_bayer.data(), mb, bayer_f32_bytes);
+            cl_.clEnqueueUnmapMemObject(queue_, d_bayer_in_[0], mb, 0, nullptr, nullptr);
+        } else {
+            cl_.clEnqueueReadBuffer(queue_, d_bayer_in_[0], CL_TRUE, 0, bayer_f32_bytes, merged_bayer.data(), 0, nullptr, nullptr);
+        }
+    } else {
+        cl_.clEnqueueReadBuffer(queue_, d_bayer_in_[0], CL_TRUE, 0, bayer_f32_bytes, merged_bayer.data(), 0, nullptr, nullptr);
+    }
 
-    std::vector<float> ch_neff(static_cast<size_t>(ny) * nx * 4);
-    cl_.clEnqueueReadBuffer(queue_, d_ch_neff_, CL_TRUE, 0, ch_neff.size() * sizeof(float),
-                            ch_neff.data(), 0, nullptr, nullptr);
-    double sum_az = 0.0;
-    for (float v : ch_neff) sum_az += v;
-    out_n_eff = static_cast<float>(1.0 + sum_az / std::max<size_t>(1, ch_neff.size()));
-    if (out_neff_map) {
-        build_smoothed_neff_map(ch_neff.data(), ny, nx, T, S, n_frames, *out_neff_map);
+    const size_t neff_cnt_u16 = static_cast<size_t>(ny) * nx * 4;
+    const size_t neff_bytes_u16 = neff_cnt_u16 * sizeof(float);
+    if (cl_.clEnqueueMapBuffer && cl_.clEnqueueUnmapMemObject) {
+        cl_int mrc = CL_SUCCESS;
+        void* mn = cl_.clEnqueueMapBuffer(queue_, d_ch_neff_, CL_TRUE, CL_MAP_READ,
+                                          0, neff_bytes_u16, 0, nullptr, nullptr, &mrc);
+        if (mrc == CL_SUCCESS && mn) {
+            const float* ch_ptr = static_cast<const float*>(mn);
+            double sum_az = 0.0;
+            for (size_t i = 0; i < neff_cnt_u16; ++i) sum_az += ch_ptr[i];
+            out_n_eff = static_cast<float>(1.0 + sum_az / std::max<size_t>(1, neff_cnt_u16));
+            if (out_neff_map) {
+                build_smoothed_neff_map(ch_ptr, ny, nx, T, S, n_frames, *out_neff_map);
+            }
+            cl_.clEnqueueUnmapMemObject(queue_, d_ch_neff_, mn, 0, nullptr, nullptr);
+        } else {
+            std::vector<float> ch_neff(neff_cnt_u16);
+            cl_.clEnqueueReadBuffer(queue_, d_ch_neff_, CL_TRUE, 0, neff_bytes_u16, ch_neff.data(), 0, nullptr, nullptr);
+            double sum_az = 0.0;
+            for (float v : ch_neff) sum_az += v;
+            out_n_eff = static_cast<float>(1.0 + sum_az / std::max<size_t>(1, neff_cnt_u16));
+            if (out_neff_map) {
+                build_smoothed_neff_map(ch_neff.data(), ny, nx, T, S, n_frames, *out_neff_map);
+            }
+        }
+    } else {
+        std::vector<float> ch_neff(neff_cnt_u16);
+        cl_.clEnqueueReadBuffer(queue_, d_ch_neff_, CL_TRUE, 0, neff_bytes_u16, ch_neff.data(), 0, nullptr, nullptr);
+        double sum_az = 0.0;
+        for (float v : ch_neff) sum_az += v;
+        out_n_eff = static_cast<float>(1.0 + sum_az / std::max<size_t>(1, neff_cnt_u16));
+        if (out_neff_map) {
+            build_smoothed_neff_map(ch_neff.data(), ny, nx, T, S, n_frames, *out_neff_map);
+        }
     }
     timings.download_ms = ms_since(t_dl0);
 
@@ -1361,7 +1522,7 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
             if (sub_p6) { cl_.clReleaseMemObject(sub_p6); sub_p6 = nullptr; }
         };
 
-        cl_mem p_bayer = (d_bayer_in_ && buf_bayer_in_bytes_ >= full_bytes) ? d_bayer_in_ : nullptr;
+        cl_mem p_bayer = (d_bayer_in_[0] && buf_bayer_in_bytes_ >= full_bytes) ? d_bayer_in_[0] : nullptr;
         if (!p_bayer) {
             if (!ensure_buf(d_s3_tmp_[0], buf_s3_tmp_bytes_[0], full_bytes, CL_MEM_READ_WRITE, "s3_bayer")) return false;
             p_bayer = d_s3_tmp_[0];

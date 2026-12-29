@@ -21,6 +21,8 @@ typedef cl_uint cl_device_info;
 typedef cl_uint cl_program_info;
 typedef cl_uint cl_program_build_info;
 typedef cl_uint cl_buffer_create_type;
+typedef cl_uint cl_profiling_info;
+typedef cl_bitfield cl_map_flags;
 typedef intptr_t cl_context_properties;
 
 typedef struct _cl_buffer_region {
@@ -51,7 +53,17 @@ static constexpr cl_device_info CL_DEVICE_LOCAL_MEM_SIZE = 0x1023;
 static constexpr cl_mem_flags CL_MEM_READ_WRITE = (1ULL << 0);
 static constexpr cl_mem_flags CL_MEM_WRITE_ONLY = (1ULL << 1);
 static constexpr cl_mem_flags CL_MEM_READ_ONLY = (1ULL << 2);
+static constexpr cl_mem_flags CL_MEM_USE_HOST_PTR = (1ULL << 3);
+static constexpr cl_mem_flags CL_MEM_ALLOC_HOST_PTR = (1ULL << 4);
 static constexpr cl_mem_flags CL_MEM_COPY_HOST_PTR = (1ULL << 5);
+static constexpr cl_command_queue_properties CL_QUEUE_PROFILING_ENABLE = (1ULL << 1);
+static constexpr cl_map_flags CL_MAP_READ = (1ULL << 0);
+static constexpr cl_map_flags CL_MAP_WRITE = (1ULL << 1);
+static constexpr cl_map_flags CL_MAP_WRITE_INVALIDATE_REGION = (1ULL << 2);
+static constexpr cl_profiling_info CL_PROFILING_COMMAND_QUEUED = 0x1280;
+static constexpr cl_profiling_info CL_PROFILING_COMMAND_SUBMIT = 0x1281;
+static constexpr cl_profiling_info CL_PROFILING_COMMAND_START = 0x1282;
+static constexpr cl_profiling_info CL_PROFILING_COMMAND_END = 0x1283;
 static constexpr cl_program_info CL_PROGRAM_BINARY_SIZES = 0x1165;
 static constexpr cl_program_info CL_PROGRAM_BINARIES = 0x1166;
 static constexpr cl_program_build_info CL_PROGRAM_BUILD_LOG = 0x1183;
@@ -81,6 +93,12 @@ struct OpenCLApi {
                                    cl_uint, const cl_event*, cl_event*) = nullptr;
     cl_int (*clEnqueueReadBuffer)(cl_command_queue, cl_mem, cl_bool, size_t, size_t, void*,
                                   cl_uint, const cl_event*, cl_event*) = nullptr;
+    void* (*clEnqueueMapBuffer)(cl_command_queue, cl_mem, cl_bool, cl_map_flags, size_t, size_t,
+                                cl_uint, const cl_event*, cl_event*, cl_int*) = nullptr;
+    cl_int (*clEnqueueUnmapMemObject)(cl_command_queue, cl_mem, void*,
+                                      cl_uint, const cl_event*, cl_event*) = nullptr;
+    cl_int (*clGetEventProfilingInfo)(cl_event, cl_profiling_info, size_t, void*, size_t*) = nullptr;
+    cl_int (*clReleaseEvent)(cl_event) = nullptr;
     cl_program (*clCreateProgramWithSource)(cl_context, cl_uint, const char**, const size_t*, cl_int*) = nullptr;
     cl_program (*clCreateProgramWithBinary)(cl_context, cl_uint, const cl_device_id*, const size_t*,
                                             const unsigned char**, cl_int*, cl_int*) = nullptr;

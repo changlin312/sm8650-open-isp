@@ -69,6 +69,7 @@ struct CliArgs {
     bool no_ion = false;
     bool no_pipeline = false;
     bool cpu_merge = false;
+    bool cl_profile = false;
     bool no_burst = false;
 
     // Mode 4: Offline Stage-3 DNG develop for A/B evaluation
@@ -129,6 +130,7 @@ bool parse_args(int argc, char** argv, CliArgs& a) {
         else if (k == "--no-ion") a.no_ion = true;
         else if (k == "--no-pipeline") a.no_pipeline = true;
         else if (k == "--cpu-merge") a.cpu_merge = true;
+        else if (k == "--cl-profile") a.cl_profile = true;
         else if (k == "--no-burst") a.no_burst = true;
         else if (k == "--develop-dng") a.develop_dng = next();
         else if (k == "--out-ppm") a.out_ppm = next();
@@ -565,7 +567,8 @@ int main(int argc, char** argv) {
         if (!a.cpu_merge) {
             sm8650::HdrPlusMerger merger;
             std::string dev_name;
-            if (merger.init_opencl(&dev_name, &err)) {
+            hcfg.enable_cl_profiling = a.cl_profile;
+            if (merger.init_opencl(&dev_name, &err, "", a.cl_profile)) {
                 std::printf("[OPENCL] device=%s\n", dev_name.c_str());
                 ok = merger.merge_opencl(frames, hcfg, merged_bayer, n_eff, mt, &err, &neff_map);
             } else {
