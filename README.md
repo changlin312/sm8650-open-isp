@@ -29,7 +29,7 @@
    - **全局保色相自然饱和度（Vibrance `0.00–1.00`，步进 `0.05`）**：同步作用于拍照、实况与视频三模式，优先提振低饱和色彩、保护肤色，并在 Display P3 / BT.2020 色域边缘实施等比钳位确保 **0° 色相偏移**。
    - **v4.0 专项色彩校准**：浅黄木纹去微绿提纯 + 浅青蓝海水 `0.30` 定标青绿回正与通透明度微提；拍照/实况/视频三模式共享统一 **10-bit HLG10 HNCS** 取景预览与成片反差/饱和度对齐。
 3. **独立 App（`com.sm8650.openisp`，Gradle + Compose + `mochi-compose`）**：
-   - 哈苏 `#F26E22` 专业交互（`0.7× / 1× / 2× / 5×` 镜头切换、ISO/快门/EV 刻度拨盘、双轴水平仪、非遮挡机身状态 LED 指示灯、缩略图默认优先以 Google Photos 打开）与独立相机显影设置页。
+   - 哈苏 `#F26E22` 深色专业交互，主界面全量统一至 **`mochi-compose:0.7.0`** 深色组件（`MochiChip`、`MochiIconButton`、`MochiButton`、`MochiSegmentedControl`），配备**对齐档位中心的自由停靠连续变焦胶囊**（`0.7× / 1× / 2× / 5×` 轻点切档、滑动无级变焦且松手精确停留、顶部状态行实时焦段与右上角非预设倍率常驻显示）、ISO/快门/EV 刻度拨盘、双轴水平仪、非遮挡机身状态 LED 指示灯、缩略图默认优先以 Google Photos 打开与独立相机显影设置页。
 
 ---
 
@@ -45,13 +45,14 @@
 | **M6** | 4:3 Open Gate RAW 视频、10-bit HLG10 实况照片与 Color Science v4.0 | 4:3 Open Gate 10-bit HLG10 RAW-to-GPU 视频、Android Motion Photo v2 实况（12MP Ultra HDR + 2560×1920 HLG10 HEVC `<10 MB` + 30fps 零掉帧重叠连拍）、三模式统一 HLG10 预览、全局保色相 Vibrance 与 v4.0 木纹/青蓝定标 | 已完成（`v1.5.0`） |
 | **M7** | App & 引擎性能专项优化 | 全量 GPU OpenCL Stage-3（RCD+Defringe+FCS+MFSR+HNCS，27MP 8 帧引擎冷启动 `3.70s → 1.66s` / `2.2×`）、OpenCL 二进制缓存（`36 ms`）与异步预分配（`cl_alloc=0 ms`）、拍照半分辨率预览（4× 省带宽）、视频/实况 Pass 2 直出与独立起录线程（4:3 Open Gate 首秒 `31/30fps`、`GPU 4.9ms`、`0 drop`）、192MB 内存池修复与切模式异步化 | 已完成（`v1.6.0`） |
 | **M7+** | JDD-v2 + 端到端 1.0s 性能优化与取景框流畅度 | Stage-2 ARM64 NEON + 4T（绑核 `cpu2-5` 让出 `cpu7`）、OpenCL UMA 零拷贝 + Adreno 750 `half`/`half2`/`half4`（align `3.54×`、PSNR `82.40 dB`）、27MP 实拍 **`engine_total = 1007.1 ms`**；EGL 高优先级 + 8 帧连拍零拷贝喂 `previewGl` + `wiener_32x32` 8 分片（单次 `11.89 ms`，Bit-Exact） | 已完成（**当前 `main`**） |
-| **M8** | 实时视频降噪 / `SpectraLab` 胶片模拟 | SM8650 HTP v75 实时视频降噪（`exp/npu-video-denoise`）；Halation / Bloom + 3D `.cube` LUT + 颗粒 + 暗角 | 进行中 / 规划中 |
+| **M8** | 实时视频降噪（已止损结项） / `SpectraLab` 胶片模拟 | `exp/npu-video-denoise` 已完成 AHB 零拷贝链路验真并正式止损结项（默认关闭 NPU，保留 `CS_RGBA16F` Compute PASS0 Bayer DPC）；Halation / Bloom + 3D `.cube` LUT + 颗粒 + 暗角规划中 | 已结项 / 规划中 |
 
 ---
 
 ## 关键报告链接
 
 - 性能与取景框流畅度专项（P0 NEON+4T / P1-P2 OpenCL `half` / 8 分片防卡顿）：[reports/perf_stage2_neon_and_merge_ocl.md](reports/perf_stage2_neon_and_merge_ocl.md)
+- Open Gate 实时 NPU 视频降噪止损结项纪要：[reports/video_denoise_phase2_train.md](reports/video_denoise_phase2_train.md)
 - 基础画质专项（Q1–Q4、27MP、P0–P2 自适应精调 & 全局测光/自然白平衡）：
   - 全局主体锚定测光与人眼色适应自然白平衡：[reports/global_metering_atmosphere_wb.md](reports/global_metering_atmosphere_wb.md) · 规范：[docs/02-global-metering-atmosphere-wb.md](docs/02-global-metering-atmosphere-wb.md)
   - P0 空间 $N_{\text{eff}}(x,y)$ + ELD 信噪比统一驱动降噪：[reports/iq_p0_spatial_neff_snr_blend.md](reports/iq_p0_spatial_neff_snr_blend.md)

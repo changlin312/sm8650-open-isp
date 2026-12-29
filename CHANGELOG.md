@@ -4,6 +4,18 @@ All notable changes and milestone decisions in `sm8650-open-isp` are documented 
 
 ## [Unreleased]
 
+### Added & Fixed (Stage-3 MFSR Alignment, `CS_RGBA16F` & Mochi Camera UI)
+- **Stage-3 Engine & Develop Fixes (`6d196b4`, `6f6686d`, `71aa0e5`)**:
+  - Applied LSC on the JDD Stage-3 GPU/CPU path and optimized packing with precomputed `x_lut`, vertical row interpolation, and 4-thread parallelism ([hdr_iso21496.cpp](engine/develop/hdr_iso21496.cpp)).
+  - Corrected 1-tile X/Y offset in `neff_map` lookup ([raw_pipe_api.cpp](engine/api/raw_pipe_api.cpp)).
+  - Aligned `1.5× MFSR` detail amplitude with Stage-3 per-channel `LSC × WB` gains (`mfsr_wb_ratio_c = wb3_c / wb1_c`, Rec.709 weights `(0.2126, 0.7152, 0.0722)`) with zero Stage-1 contract changes and single `lsc_map` fetch reuse shared with highlight recovery ([hdr_iso21496.h](engine/develop/hdr_iso21496.h), [hdr_iso21496.cpp](engine/develop/hdr_iso21496.cpp), [hdrplus_opencl.cpp](engine/gpu/hdrplus_opencl.cpp), [stage3_kernels.cl.h](engine/gpu/stage3_kernels.cl.h)); verified on `461QYFDQ2247V` with `test_core_cpu` all PASS, `SELF_TEST=PASS`, warm `s3_dev=275.4 ms`, and clean 5-region 100% corner inspection.
+- **Live Photo & RAW Video Pipeline Hardening (`9f217c0`)**:
+  - Replaced invalid GLES 3.1 `r16f`/`r16ui` Compute PASS0 image qualifiers with core **`CS_RGBA16F`** 2×2 Bayer quad packing (`24 MB/frame`, zero compile errors, steady `30.0 fps / drop=0`) and removed redundant `fboBayer` attachment ([LiveVideoGlPipeline.java](app/openisp/src/com/sm8650/openisp/livephoto/LiveVideoGlPipeline.java), [RawVideoGlPipeline.java](app/openisp/src/com/sm8650/openisp/rawvideo/RawVideoGlPipeline.java)).
+  - Fixed `LivePhotoController.stop()` vs `unpackExecutor` race with a synchronous release barrier, added `resZoom` validation for `snapIsz`, changed `RawVideoGlPipeline` to `rawBuf.duplicate()`, fixed `CaptureQueue` `verified_rmax=cached` logging & `setJpegQuality()` reset, fixed `Camera2Controller.switchCamera()` hot-switch `auto_capture` race, corrected Open Gate `OG 3840x2880` labels, unified `DEFAULT_WB_STRENGTH = 0.50f`, and archived the Open Gate NPU video denoising stop-loss summary ([video_denoise_phase2_train.md](reports/video_denoise_phase2_train.md)).
+- **Unified `mochi-compose` Dark Camera UI (`022e194`)**:
+  - Unified [CameraScreen.kt](app/openisp/src/com/sm8650/openisp/ui/CameraScreen.kt) controls onto `mochi-compose:0.7.0` dark theme (`MochiChip`, `MochiIconButton`, `MochiButton`, `MochiSegmentedControl`, `MochiSegmentedDefaults.colors()`).
+  - Implemented a free-sliding button-aligned zoom capsule (piecewise log mapping aligned to `0.7× / 1× / 2× / 5×` centers, thumb rests at exact continuous zoom), continuous `TelemetryStrip` focal-length readout (`23f * currentZoom`), and a fixed top-right non-preset zoom badge.
+
 ### Added & Improved (`perf/stage2-neon-and-merge-ocl` & `fix/viewfinder-shutter-smoothness` — 1.0s E2E Engine & Smooth Viewfinder)
 - **Stage-2 ARM64 NEON + 4-Thread Pool (`5c5fe07`, [bayer_tiler.cpp](engine/core/bayer_tiler.cpp))**:
   - Vectorized `unpack_jdd_nchw_u16_and_accumulate` and `finalize_and_blend_jdd_rgb` with ARM64 NEON and a persistent 4-thread pool pinned to A720 perf cores (`cpu2-5`, yielding Prime `cpu7` to UI/RenderThread/HAL). `[TEST 25]` `acc_err=0.0`, `blend_err=2.09e-7` (`25/25 PASS`).
