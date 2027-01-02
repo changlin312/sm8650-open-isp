@@ -1662,7 +1662,21 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         return sr | (sg << 8) | (sb << 16) | 0xFF000000u;
     };
 
-    auto* dst_u32 = reinterpret_cast<uint32_t*>(out_rgba8);
+    const bool cpu_convert_to_yuv420 = p.yuv420_out && ((out_w & 3) == 0) && ((out_h & 3) == 0);
+    std::vector<uint8_t> tmp_rgba;
+    std::vector<uint8_t> tmp_gm;
+    uint8_t* rgba_work = out_rgba8;
+    uint8_t* gm_work = out_gainmap_r8;
+    if (cpu_convert_to_yuv420) {
+        tmp_rgba.resize(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4);
+        rgba_work = tmp_rgba.data();
+        if (hdr_on && out_gainmap_r8) {
+            tmp_gm.resize(static_cast<size_t>(gm_ow) * static_cast<size_t>(gm_oh));
+            gm_work = tmp_gm.data();
+        }
+    }
+
+    auto* dst_u32 = reinterpret_cast<uint32_t*>(rgba_work);
     // Precompute 1.5x -> 1x X coordinate lookup table once (eliminates 27M std::floor/shot)
     std::vector<int> x1_lut;
     if (use_mfsr_1_5x) {
@@ -1718,7 +1732,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                                 const int gh = bh / 2;
                                 const int gw = bw / 2;
                                 for (int lx = 0; lx < gw; ++lx) {
-                                    uint8_t* grow = out_gainmap_r8 + static_cast<size_t>((bx / 2) + lx) * gm_ow;
+                                    uint8_t* grow = gm_work + static_cast<size_t>((bx / 2) + lx) * gm_ow;
                                     for (int ly = gh - 1; ly >= 0; --ly) {
                                         float gavg = 0.25f * (gblk[ly * 2][lx * 2] + gblk[ly * 2][lx * 2 + 1] +
                                                               gblk[ly * 2 + 1][lx * 2] + gblk[ly * 2 + 1][lx * 2 + 1]);
@@ -1738,7 +1752,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                                 const int gh = bh / 2;
                                 const int gw = bw / 2;
                                 for (int lx = 0; lx < gw; ++lx) {
-                                    uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(gm_raw_w - 1 - ((bx / 2) + lx)) * gm_ow;
+                                    uint8_t* grow = gm_work + static_cast<size_t>(gm_raw_w - 1 - ((bx / 2) + lx)) * gm_ow;
                                     for (int ly = gh - 1; ly >= 0; --ly) {
                                         float gavg = 0.25f * (gblk[ly * 2][lx * 2] + gblk[ly * 2][lx * 2 + 1] +
                                                               gblk[ly * 2 + 1][lx * 2] + gblk[ly * 2 + 1][lx * 2 + 1]);
@@ -1767,7 +1781,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                         d1[dev_w - 1 - x] = eval_wb_pixel(y1_1, x1, s1[si], s1[si + 1], s1[si + 2], gr1[x]);
                     }
                     if (hdr_on) {
-                        uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(gm_raw_h - 1 - (y / 2)) * gm_ow;
+                        uint8_t* grow = gm_work + static_cast<size_t>(gm_raw_h - 1 - (y / 2)) * gm_ow;
                         for (int x = 0; x < gm_raw_w; ++x) {
                             float gavg = 0.25f * (gr0[x * 2] + gr0[x * 2 + 1] + gr1[x * 2] + gr1[x * 2 + 1]);
                             grow[gm_raw_w - 1 - x] =
@@ -1792,7 +1806,7 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
                         d1[x] = eval_wb_pixel(y1_1, x1, s1[si], s1[si + 1], s1[si + 2], gr1[x]);
                     }
                     if (hdr_on) {
-                        uint8_t* grow = out_gainmap_r8 + static_cast<size_t>(y / 2) * gm_ow;
+                        uint8_t* grow = gm_work + static_cast<size_t>(y / 2) * gm_ow;
                         for (int x = 0; x < gm_raw_w; ++x) {
                             float gavg = 0.25f * (gr0[x * 2] + gr0[x * 2 + 1] + gr1[x * 2] + gr1[x * 2 + 1]);
                             grow[x] =
@@ -2058,6 +2072,64 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
             ths.emplace_back(run_band, hy0, hy1);
         }
         for (auto& th : ths) th.join();
+    }
+
+    if (cpu_convert_to_yuv420) {
+        uint8_t* out_y = out_rgba8;
+        const size_t y_plane_sz = static_cast<size_t>(out_w) * static_cast<size_t>(out_h);
+        const int cw2 = out_w >> 1;
+        const int ch2 = out_h >> 1;
+        const size_t c_plane_sz = static_cast<size_t>(cw2) * static_cast<size_t>(ch2);
+        uint8_t* out_u = out_y + y_plane_sz;
+        uint8_t* out_v = out_u + c_plane_sz;
+        const uint8_t* src_rgba = tmp_rgba.data();
+
+        for (int y = 0; y < out_h; y += 2) {
+            const uint8_t* r0 = src_rgba + static_cast<size_t>(y) * out_w * 4;
+            const uint8_t* r1 = r0 + static_cast<size_t>(out_w) * 4;
+            uint8_t* y0 = out_y + static_cast<size_t>(y) * out_w;
+            uint8_t* y1 = y0 + out_w;
+            uint8_t* u_row = out_u + static_cast<size_t>(y >> 1) * cw2;
+            uint8_t* v_row = out_v + static_cast<size_t>(y >> 1) * cw2;
+            for (int x = 0; x < out_w; x += 2) {
+                const int o0 = x * 4;
+                const int o1 = o0 + 4;
+                const float r00 = r0[o0], g00 = r0[o0 + 1], b00 = r0[o0 + 2];
+                const float r01 = r0[o1], g01 = r0[o1 + 1], b01 = r0[o1 + 2];
+                const float r10 = r1[o0], g10 = r1[o0 + 1], b10 = r1[o0 + 2];
+                const float r11 = r1[o1], g11 = r1[o1 + 1], b11 = r1[o1 + 2];
+
+                y0[x]     = static_cast<uint8_t>(clamp_i(static_cast<int>(std::lrint(0.299f * r00 + 0.587f * g00 + 0.114f * b00)), 0, 255));
+                y0[x + 1] = static_cast<uint8_t>(clamp_i(static_cast<int>(std::lrint(0.299f * r01 + 0.587f * g01 + 0.114f * b01)), 0, 255));
+                y1[x]     = static_cast<uint8_t>(clamp_i(static_cast<int>(std::lrint(0.299f * r10 + 0.587f * g10 + 0.114f * b10)), 0, 255));
+                y1[x + 1] = static_cast<uint8_t>(clamp_i(static_cast<int>(std::lrint(0.299f * r11 + 0.587f * g11 + 0.114f * b11)), 0, 255));
+
+                const float mr = 0.25f * (r00 + r01 + r10 + r11);
+                const float mg = 0.25f * (g00 + g01 + g10 + g11);
+                const float mb = 0.25f * (b00 + b01 + b10 + b11);
+                const int cx = x >> 1;
+                u_row[cx] = static_cast<uint8_t>(clamp_i(static_cast<int>(std::lrint(-0.168736f * mr - 0.331264f * mg + 0.5f * mb + 128.0f)), 0, 255));
+                v_row[cx] = static_cast<uint8_t>(clamp_i(static_cast<int>(std::lrint(0.5f * mr - 0.418688f * mg - 0.081312f * mb + 128.0f)), 0, 255));
+            }
+        }
+
+        if (hdr_on && out_gainmap_r8) {
+            const int gm_q_w = out_w / 4;
+            const int gm_q_h = out_h / 4;
+            const uint8_t* sg = tmp_gm.data();
+            for (int y = 0; y < gm_q_h; ++y) {
+                const uint8_t* g0 = sg + static_cast<size_t>(y * 2) * gm_ow;
+                const uint8_t* g1 = g0 + gm_ow;
+                uint8_t* gd = out_gainmap_r8 + static_cast<size_t>(y) * gm_q_w;
+                for (int x = 0; x < gm_q_w; ++x) {
+                    const int sx = x * 2;
+                    gd[x] = static_cast<uint8_t>((g0[sx] + g0[sx + 1] + g1[sx] + g1[sx + 1] + 2) >> 2);
+                }
+            }
+            out_gm.gainmap_w = gm_q_w;
+            out_gm.gainmap_h = gm_q_h;
+        }
+        out_gm.yuv420_used = true;
     }
 
     return true;

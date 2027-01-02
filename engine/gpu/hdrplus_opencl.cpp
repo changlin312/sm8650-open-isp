@@ -1531,7 +1531,7 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
 
     // Reuse dead Stage-1 d_alt_stack_ for rcd_rgb_h4 when large enough (saves 96 MB GPU DRAM!)
     const size_t alt_stack_bytes = (d_alt_stack_ && buf_max_frames_ >= 2)
-        ? (static_cast<size_t>(buf_max_frames_ - 1) * 4 * static_cast<size_t>(buf_hp_) * static_cast<size_t>(buf_wp_) * sizeof(float))
+        ? (static_cast<size_t>(buf_max_frames_ - 1) * 4 * static_cast<size_t>(buf_hp_) * static_cast<size_t>(buf_wp_) * sizeof(uint16_t))
         : 0;
     cl_mem d_rcd = nullptr;
     if (alt_stack_bytes >= rcd_bytes) {
@@ -1561,7 +1561,9 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
         const size_t aligned_rcd = (rcd_bytes + 4095u) & ~size_t(4095u);
         const size_t aligned_crop = (crop_bytes + 4095u) & ~size_t(4095u);
 
-        const size_t frame4_bytes = (d_ref_4ch_ && buf_hp_ > 0 && buf_wp_ > 0)
+        const size_t ref4_bytes = (d_ref_4ch_ && buf_hp_ > 0 && buf_wp_ > 0)
+            ? (4 * static_cast<size_t>(buf_hp_) * static_cast<size_t>(buf_wp_) * sizeof(uint16_t)) : 0;
+        const size_t acc_bytes = (d_acc_ && buf_hp_ > 0 && buf_wp_ > 0)
             ? (4 * static_cast<size_t>(buf_hp_) * static_cast<size_t>(buf_wp_) * sizeof(float)) : 0;
         const size_t mfsr_y_bytes = (d_mfsr_y_ && buf_mfsr_h_ > 0 && buf_mfsr_w_ > 0)
             ? (static_cast<size_t>(buf_mfsr_h_) * static_cast<size_t>(buf_mfsr_w_) * sizeof(float)) : 0;
@@ -1579,12 +1581,12 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
             if (!ensure_buf(d_s3_tmp_[0], buf_s3_tmp_bytes_[0], full_bytes, CL_MEM_READ_WRITE, "s3_bayer")) return false;
             p_bayer = d_s3_tmp_[0];
         }
-        cl_mem p0 = (d_ref_4ch_ && frame4_bytes >= full_bytes) ? d_ref_4ch_ : nullptr;
+        cl_mem p0 = (d_ref_4ch_ && ref4_bytes >= full_bytes) ? d_ref_4ch_ : nullptr;
         if (!p0) {
             if (!ensure_buf(d_s3_tmp_[1], buf_s3_tmp_bytes_[1], full_bytes, CL_MEM_READ_WRITE, "s3_p0")) return false;
             p0 = d_s3_tmp_[1];
         }
-        cl_mem p1 = (d_acc_ && frame4_bytes >= crop_bytes) ? d_acc_ : nullptr;
+        cl_mem p1 = (d_acc_ && acc_bytes >= crop_bytes) ? d_acc_ : nullptr;
         if (!p1) {
             if (!ensure_buf(d_s3_tmp_[2], buf_s3_tmp_bytes_[2], crop_bytes, CL_MEM_READ_WRITE, "s3_p1")) return false;
             p1 = d_s3_tmp_[2];

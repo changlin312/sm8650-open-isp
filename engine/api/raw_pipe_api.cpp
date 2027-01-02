@@ -719,7 +719,8 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
                                   mfsr_out.out_h == (((img_h * 3) / 2) & ~1));
         const int max_dev_w = mfsr_active ? mfsr_out.out_w : img_w;
         const int max_dev_h = mfsr_active ? mfsr_out.out_h : img_h;
-        const bool want_yuv = (cfg->yuv420_out != 0 && handle->opencl_ok);
+        const bool want_yuv = (cfg->yuv420_out != 0 && handle->opencl_ok &&
+                               (max_dev_w & 3) == 0 && (max_dev_h & 3) == 0);
         const size_t rgba_bytes = want_yuv
             ? (static_cast<size_t>(max_dev_w) * static_cast<size_t>(max_dev_h) * 3 / 2)
             : (static_cast<size_t>(max_dev_w) * static_cast<size_t>(max_dev_h) * 4);
