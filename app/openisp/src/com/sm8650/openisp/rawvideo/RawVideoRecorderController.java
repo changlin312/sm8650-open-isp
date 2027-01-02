@@ -147,6 +147,7 @@ public final class RawVideoRecorderController {
     private int maxAeComp = 12;
     private float aeStepEv = 1f / 6f;
     private boolean hasAutoFocus = true;
+    private boolean hasOis = false;
 
     // Selected RAW stream format & size
     private int rawFormat = ImageFormat.RAW10;
@@ -404,12 +405,35 @@ public final class RawVideoRecorderController {
     }
 
     public void setZoom(float z) {
+        if ("3".equals(cameraId)) {
+            this.currentZoom = 1.0f;
+            return;
+        }
         float snapped = (z >= 1.5f) ? 2.0f : 1.0f;
         if (Math.abs(snapped - this.currentZoom) < 0.01f) return;
         this.currentZoom = snapped;
         if (glPipeline != null) glPipeline.resetNpuTemporal();
         Log.i(TAG, "OPENISP_RAWVIDEO_ZOOM zoom=" + snapped + " isz=" + (snapped >= 1.99f));
         if (camHandler != null) camHandler.post(this::updateRepeatingRequest);
+    }
+
+    public void switchCamera(String targetCamId, float zoom) {
+        if (isRecording || isStartingRecording) return;
+        String nextId = (targetCamId == null || targetCamId.isEmpty()) ? "0" : targetCamId;
+        if (nextId.equals(this.cameraId)) {
+            setZoom(zoom);
+            return;
+        }
+        this.cameraId = nextId;
+        this.currentZoom = "3".equals(nextId) ? 1.0f : (zoom >= 1.5f ? 2.0f : 1.0f);
+        Log.i(TAG, "OPENISP_RAWVIDEO_SWITCH cam=" + nextId + " zoom=" + this.currentZoom);
+        if (started && camHandler != null) {
+            camHandler.post(() -> {
+                colorScience.resetTemporalState();
+                closeCameraInternal();
+                openCameraInternal();
+            });
+        }
     }
 
     public void setDeviceOrientationDeg(int deg) {
@@ -646,12 +670,23 @@ public final class RawVideoRecorderController {
             if (aeStep != null && aeStep.floatValue() > 0f) aeStepEv = aeStep.floatValue();
             Float minFocus = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
             hasAutoFocus = (minFocus != null && minFocus > 0f);
+            int[] oisModes = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
+            hasOis = false;
+            if (oisModes != null) {
+                for (int m : oisModes) {
+                    if (m == CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) {
+                        hasOis = true;
+                        break;
+                    }
+                }
+            }
 
             selectRawFormatAndSize();
             resolveFpsRange();
 
+            float maxZ = "3".equals(cameraId) ? 1.0f : 2.0f;
             listener.onRawVideoCapabilities(cameraId, minIso, maxIso, minExpNs, maxExpNs,
-                    1.0f, 1.0f, minAeComp, maxAeComp, aeStepEv);
+                    1.0f, maxZ, minAeComp, maxAeComp, aeStepEv);
 
             applySurfaceLayout();
 
@@ -915,9 +950,11 @@ public final class RawVideoRecorderController {
         }
 
         // Pure optical OIS (zero crop, works on RAW); request 17x13 LSC GainMap every frame
-        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, currentZoom);
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, "3".equals(cameraId) ? 1.0f : currentZoom);
         b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
-        b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
+        b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                hasOis ? CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                       : CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF);
         b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
 
         // Disable all OEM ISP processing
@@ -1327,9 +1364,10 @@ public final class RawVideoRecorderController {
 
             String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
             String fileDynTag = useHdrHlg ? "HLG" : "SDR_H264";
+            String lensTag = "3".equals(cameraId) ? "UW_" : "";
             outputDisplayName = openGate
-                    ? String.format(Locale.US, "OPENISP_OG43_%dfps_%s_%dM_%s.mp4", activeFps, fileDynTag, bitrateMbps, ts)
-                    : String.format(Locale.US, "OPENISP_RAW_4K%d_%s_%dM_%s.mp4", activeFps, fileDynTag, bitrateMbps, ts);
+                    ? String.format(Locale.US, "OPENISP_%sOG43_%dfps_%s_%dM_%s.mp4", lensTag, activeFps, fileDynTag, bitrateMbps, ts)
+                    : String.format(Locale.US, "OPENISP_%sRAW_4K%d_%s_%dM_%s.mp4", lensTag, activeFps, fileDynTag, bitrateMbps, ts);
             ContentValues cv = new ContentValues();
             cv.put(MediaStore.Video.Media.DISPLAY_NAME, outputDisplayName);
             cv.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");

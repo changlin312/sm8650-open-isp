@@ -384,6 +384,22 @@ public final class RawVideoGlPipeline {
             "uniform float uSatScale;\n" +     // Natural saturation (default ~0.96)
             "uniform float uVibrance;\n" +     // Global hue-preserving gamut-safe vibrance [0..1]
             "uniform int uSdrMode;\n" +        // 0=HLG10 BT.2020, 1=SDR BT.709 (H.264 8-bit)
+            "uniform int uLdcEnable;\n" +      // 1=apply calibrated Full Rational LDC (0.7x UW 4208x3120)
+            "uniform vec2 uLdcCropOrigin;\n" +
+            "uniform vec2 uLdcOutSize;\n" +
+            "\n" +
+            "vec2 applyUwLdc(vec2 uv) {\n" +
+            "    if (uLdcEnable == 0) return uv;\n" +
+            "    vec2 uS = uLdcCropOrigin + uv * uLdcOutSize;\n" +
+            "    vec2 xn = (uS - vec2(2117.67, 1558.68)) / (0.985 * vec2(1921.73, 1922.49));\n" +
+            "    float r2 = dot(xn, xn);\n" +
+            "    float r4 = r2 * r2;\n" +
+            "    float r6 = r4 * r2;\n" +
+            "    float rad = (1.0 - 2.234250 * r2 + 2.310043 * r4 - 0.331342 * r6)\n" +
+            "              / max(0.1, 1.0 - 2.180980 * r2 + 2.187322 * r4 - 0.236779 * r6);\n" +
+            "    vec2 sS = vec2(2117.67, 1558.68) + vec2(1921.73, 1922.49) * xn * rad;\n" +
+            "    return clamp((sS - uLdcCropOrigin) / max(uLdcOutSize, vec2(1.0)), 0.0, 1.0);\n" +
+            "}\n" +
             "\n" +
             "const vec3 BT2020_Y = vec3(0.2627, 0.6780, 0.0593);\n" +
             "const mat3 BT2020_TO_BT709 = mat3(\n" +
@@ -426,7 +442,8 @@ public final class RawVideoGlPipeline {
             "}\n" +
             "\n" +
             "void main() {\n" +
-            "    vec3 c0 = texture(uLinBt2020Tex, vTex).rgb * uExposureGain;\n" +
+            "    vec2 uv = applyUwLdc(vTex);\n" +
+            "    vec3 c0 = texture(uLinBt2020Tex, uv).rgb * uExposureGain;\n" +
             "\n" +
             "    // 1. Edge-aware 5-tap Chroma-Only Bilateral NR in sqrt perceptual space\n" +
             "    //    Keeps 100% of original luma detail (zero plastic smear, max optical resolution)\n" +
@@ -436,10 +453,10 @@ public final class RawVideoGlPipeline {
             "        vec3 ch0 = p0 - vec3(y0);\n" +
             "        vec2 dx = vec2(uTexelSize.x, 0.0);\n" +
             "        vec2 dy = vec2(0.0, uTexelSize.y);\n" +
-            "        vec3 pL = sqrt(max(texture(uLinBt2020Tex, vTex - dx).rgb * uExposureGain, vec3(0.0)));\n" +
-            "        vec3 pR = sqrt(max(texture(uLinBt2020Tex, vTex + dx).rgb * uExposureGain, vec3(0.0)));\n" +
-            "        vec3 pU = sqrt(max(texture(uLinBt2020Tex, vTex - dy).rgb * uExposureGain, vec3(0.0)));\n" +
-            "        vec3 pD = sqrt(max(texture(uLinBt2020Tex, vTex + dy).rgb * uExposureGain, vec3(0.0)));\n" +
+            "        vec3 pL = sqrt(max(texture(uLinBt2020Tex, uv - dx).rgb * uExposureGain, vec3(0.0)));\n" +
+            "        vec3 pR = sqrt(max(texture(uLinBt2020Tex, uv + dx).rgb * uExposureGain, vec3(0.0)));\n" +
+            "        vec3 pU = sqrt(max(texture(uLinBt2020Tex, uv - dy).rgb * uExposureGain, vec3(0.0)));\n" +
+            "        vec3 pD = sqrt(max(texture(uLinBt2020Tex, uv + dy).rgb * uExposureGain, vec3(0.0)));\n" +
             "        float yL = dot(pL, BT2020_Y);\n" +
             "        float yR = dot(pR, BT2020_Y);\n" +
             "        float yU = dot(pU, BT2020_Y);\n" +
@@ -573,6 +590,7 @@ public final class RawVideoGlPipeline {
     private final int cfaId;
     private final int sensorOrientationDeg;
     private final boolean isFrontCamera;
+    private final boolean uwLdcEnabled;
 
     private final int cropX;
     private final int cropY;
@@ -608,6 +626,7 @@ public final class RawVideoGlPipeline {
     private int p0Mvp, p0RawTex, p0LscTex, p0IsRaw10, p0CfaId, p0Bl, p0Wl, p0HasLsc, p0SubOrigin, p0SensorSize, p0SubSize;
     private int p1Mvp, p1BayerTex, p1LscTex, p1CfaId, p1Halo, p1HasLsc, p1CropOrigin, p1SensorSize, p1Wb, p1Ccm;
     private int p2Mvp, p2LinTex, p2TexelSize, p2ExpGain, p2ChromaNr, p2SatScale, p2Vibrance, p2SdrMode;
+    private int p2LdcEnable, p2LdcCropOrigin, p2LdcOutSize;
     private int p3Mvp, p3HlgTex;
 
     private final FloatBuffer posBuf;
@@ -644,6 +663,7 @@ public final class RawVideoGlPipeline {
         this.cfaId = cfaId & 3;
         this.sensorOrientationDeg = sensorOrientationDeg;
         this.isFrontCamera = isFrontCamera;
+        this.uwLdcEnabled = (rawW == 4208 && rawH == 3120);
 
         // Strictly even (and 4-px aligned for RAW10) centered 16:9 crop
         int cx = Math.max(HALO, ((rawW - outW) / 2) & ~3);
@@ -982,6 +1002,9 @@ public final class RawVideoGlPipeline {
         p2SatScale = GLES30.glGetUniformLocation(progPass2, "uSatScale");
         p2Vibrance = GLES30.glGetUniformLocation(progPass2, "uVibrance");
         p2SdrMode = GLES30.glGetUniformLocation(progPass2, "uSdrMode");
+        p2LdcEnable = GLES30.glGetUniformLocation(progPass2, "uLdcEnable");
+        p2LdcCropOrigin = GLES30.glGetUniformLocation(progPass2, "uLdcCropOrigin");
+        p2LdcOutSize = GLES30.glGetUniformLocation(progPass2, "uLdcOutSize");
 
         p3Mvp = GLES30.glGetUniformLocation(progPass3, "uMvp");
         p3HlgTex = GLES30.glGetUniformLocation(progPass3, "uHlgTex");
@@ -1043,9 +1066,9 @@ public final class RawVideoGlPipeline {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
 
         Log.i(TAG, String.format(Locale.US,
-                "RAW_GL_INIT ok 10bit=%b hlgExt=%b pass0=%s fmt=%s raw=%dx%d crop=(%d,%d) sub=%dx%d out=%dx%d cfa=%d renderer=%s",
+                "RAW_GL_INIT ok 10bit=%b hlgExt=%b pass0=%s fmt=%s raw=%dx%d crop=(%d,%d) sub=%dx%d out=%dx%d cfa=%d uwLdc=%b renderer=%s",
                 isTenBitConfig, hasHlgColorspaceExt, pass0Mode, isRaw10 ? "RAW10" : "RAW16",
-                rawW, rawH, cropX, cropY, subW, subH, outW, outH, cfaId,
+                rawW, rawH, cropX, cropY, subW, subH, outW, outH, cfaId, uwLdcEnabled,
                 GLES30.glGetString(GLES30.GL_RENDERER)));
     }
 
@@ -1188,6 +1211,9 @@ public final class RawVideoGlPipeline {
             GLES30.glUniform1f(p2SatScale, satScale);
             GLES30.glUniform1f(p2Vibrance, vibrance);
             GLES30.glUniform1i(p2SdrMode, 0);
+            GLES30.glUniform1i(p2LdcEnable, uwLdcEnabled ? 1 : 0);
+            GLES30.glUniform2f(p2LdcCropOrigin, cropX, cropY);
+            GLES30.glUniform2f(p2LdcOutSize, outW, outH);
             drawQuad(texFlipBuf);
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
             npuRan = npuStage.processFrame(hlgOutTex, npuAlpha);
@@ -1211,6 +1237,9 @@ public final class RawVideoGlPipeline {
                     GLES30.glUniform1f(p2SatScale, satScale);
                     GLES30.glUniform1f(p2Vibrance, vibrance);
                     GLES30.glUniform1i(p2SdrMode, encoderSdrMode ? 1 : 0);
+                    GLES30.glUniform1i(p2LdcEnable, uwLdcEnabled ? 1 : 0);
+                    GLES30.glUniform2f(p2LdcCropOrigin, cropX, cropY);
+                    GLES30.glUniform2f(p2LdcOutSize, outW, outH);
                     drawQuad(texFlipBuf);
                 }
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, tsNs);
@@ -1256,6 +1285,9 @@ public final class RawVideoGlPipeline {
                     GLES30.glUniform1f(p2SatScale, satScale);
                     GLES30.glUniform1f(p2Vibrance, vibrance);
                     GLES30.glUniform1i(p2SdrMode, 0);
+                    GLES30.glUniform1i(p2LdcEnable, uwLdcEnabled ? 1 : 0);
+                    GLES30.glUniform2f(p2LdcCropOrigin, cropX, cropY);
+                    GLES30.glUniform2f(p2LdcOutSize, outW, outH);
                     drawQuad(texFlipBuf);
                 }
                 EGL14.eglSwapBuffers(eglDisplay, previewEglSurface);

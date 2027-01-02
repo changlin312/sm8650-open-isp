@@ -252,10 +252,12 @@ private fun CameraScreen(
                     val ss = totalSec % 60L
                     val timeText = String.format(Locale.US, "%02d:%02d", mm, ss)
                     val modeTag = if (state.cameraMode == 2) {
+                        val uwPrefix = if (Camera2Controller.CAM_UW == state.activeCameraId) "UW · " else ""
+                        val dynLabel = if (state.rawVideoHdrHlg) "HLG" else "SDR"
                         if (state.rawOpenGate) {
-                            "OG 4:3 · HLG · ${state.videoBitrateMbps}M"
+                            "${uwPrefix}OG 4:3 · $dynLabel · ${state.videoBitrateMbps}M"
                         } else {
-                            "4K${state.rawVideoFps} HLG · ${state.videoBitrateMbps}M"
+                            "${uwPrefix}4K${state.rawVideoFps} $dynLabel · ${state.videoBitrateMbps}M"
                         }
                     } else {
                         "快速 4K60 HLG · ${state.videoBitrateMbps}M"

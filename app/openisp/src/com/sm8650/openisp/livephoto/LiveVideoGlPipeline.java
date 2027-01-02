@@ -491,6 +491,21 @@ public final class LiveVideoGlPipeline {
             "uniform float uChromaNr;\n" +
             "uniform float uSatScale;\n" +
             "uniform float uVibrance;\n" +
+            "uniform int uLdcEnable;\n" +
+            "uniform vec2 uLdcSensorSize;\n" +
+            "\n" +
+            "vec2 applyUwLdc(vec2 uv) {\n" +
+            "    if (uLdcEnable == 0) return uv;\n" +
+            "    vec2 uS = uv * uLdcSensorSize;\n" +
+            "    vec2 xn = (uS - vec2(2117.67, 1558.68)) / (0.985 * vec2(1921.73, 1922.49));\n" +
+            "    float r2 = dot(xn, xn);\n" +
+            "    float r4 = r2 * r2;\n" +
+            "    float r6 = r4 * r2;\n" +
+            "    float rad = (1.0 - 2.234250 * r2 + 2.310043 * r4 - 0.331342 * r6)\n" +
+            "              / max(0.1, 1.0 - 2.180980 * r2 + 2.187322 * r4 - 0.236779 * r6);\n" +
+            "    vec2 sS = vec2(2117.67, 1558.68) + vec2(1921.73, 1922.49) * xn * rad;\n" +
+            "    return clamp(sS / max(uLdcSensorSize, vec2(1.0)), 0.0, 1.0);\n" +
+            "}\n" +
             "\n" +
             "const vec3 BT2020_Y = vec3(0.2627, 0.6780, 0.0593);\n" +
             "const float HLG_A = 0.17883277;\n" +
@@ -520,7 +535,8 @@ public final class LiveVideoGlPipeline {
             "}\n" +
             "\n" +
             "void main() {\n" +
-            "    vec3 c0 = texture(uLinBt2020Tex, vTex).rgb * uExposureGain;\n" +
+            "    vec2 uv = applyUwLdc(vTex);\n" +
+            "    vec3 c0 = texture(uLinBt2020Tex, uv).rgb * uExposureGain;\n" +
             "\n" +
             "    if (uChromaNr > 0.01) {\n" +
             "        vec3 p0 = sqrt(max(c0, vec3(0.0)));\n" +
@@ -528,10 +544,10 @@ public final class LiveVideoGlPipeline {
             "        vec3 ch0 = p0 - vec3(y0);\n" +
             "        vec2 dx = vec2(uTexelSize.x, 0.0);\n" +
             "        vec2 dy = vec2(0.0, uTexelSize.y);\n" +
-            "        vec3 pL = sqrt(max(texture(uLinBt2020Tex, vTex - dx).rgb * uExposureGain, vec3(0.0)));\n" +
-            "        vec3 pR = sqrt(max(texture(uLinBt2020Tex, vTex + dx).rgb * uExposureGain, vec3(0.0)));\n" +
-            "        vec3 pU = sqrt(max(texture(uLinBt2020Tex, vTex - dy).rgb * uExposureGain, vec3(0.0)));\n" +
-            "        vec3 pD = sqrt(max(texture(uLinBt2020Tex, vTex + dy).rgb * uExposureGain, vec3(0.0)));\n" +
+            "        vec3 pL = sqrt(max(texture(uLinBt2020Tex, uv - dx).rgb * uExposureGain, vec3(0.0)));\n" +
+            "        vec3 pR = sqrt(max(texture(uLinBt2020Tex, uv + dx).rgb * uExposureGain, vec3(0.0)));\n" +
+            "        vec3 pU = sqrt(max(texture(uLinBt2020Tex, uv - dy).rgb * uExposureGain, vec3(0.0)));\n" +
+            "        vec3 pD = sqrt(max(texture(uLinBt2020Tex, uv + dy).rgb * uExposureGain, vec3(0.0)));\n" +
             "        float yL = dot(pL, BT2020_Y), yR = dot(pR, BT2020_Y);\n" +
             "        float yU = dot(pU, BT2020_Y), yD = dot(pD, BT2020_Y);\n" +
             "        float invSig = 1.0 / (0.035 * 0.035);\n" +
@@ -645,6 +661,7 @@ public final class LiveVideoGlPipeline {
     private final int cfaId;
     private final int sensorOrientationDeg;
     private final boolean isFrontCamera;
+    private final boolean uwLdcEnabled;
     private final int rawUploadW;
     private final boolean halfResDemosaic;
     private final int rgbW;
@@ -677,7 +694,7 @@ public final class LiveVideoGlPipeline {
     private int p0Mvp, p0RawTex, p0LscTex, p0IsRaw10, p0CfaId, p0Bl, p0Wl, p0HasLsc, p0SensorSize, p0RawSize;
     private int p1Mvp, p1BayerTex, p1LscTex, p1CfaId, p1HasLsc, p1MaxCoord, p1SensorSize, p1Wb, p1Ccm;
     private int phMvp, phRawTex, phLscTex, phIsRaw10, phCfaId, phBl, phWl, phHasLsc, phSensorSize, phRawSize, phWb, phCcm;
-    private int p2Mvp, p2LinTex, p2TexelSize, p2ExpGain, p2ChromaNr, p2SatScale, p2Vibrance;
+    private int p2Mvp, p2LinTex, p2TexelSize, p2ExpGain, p2ChromaNr, p2SatScale, p2Vibrance, p2LdcEnable, p2LdcSensorSize;
     private int p3Mvp, p3HlgTex;
 
     private final FloatBuffer posBuf;
@@ -713,6 +730,7 @@ public final class LiveVideoGlPipeline {
         this.cfaId = cfaId & 3;
         this.sensorOrientationDeg = sensorOrientationDeg;
         this.isFrontCamera = isFrontCamera;
+        this.uwLdcEnabled = (rawW == 4208 && rawH == 3120);
         this.rawUploadW = isRaw10 ? ((rawW / 4) * 5) : rawW;
         // Photo viewfinder (outW=1440, outH=1080) fits inside raw/2 (2000x1500): use fused 2x2 quad demosaic
         // for 4x lower GPU fillrate & bandwidth + cleaner anti-aliasing; Live Photo (2560x1920) stays full-res.
@@ -1053,6 +1071,8 @@ public final class LiveVideoGlPipeline {
         p2ChromaNr = GLES30.glGetUniformLocation(progPass2, "uChromaNr");
         p2SatScale = GLES30.glGetUniformLocation(progPass2, "uSatScale");
         p2Vibrance = GLES30.glGetUniformLocation(progPass2, "uVibrance");
+        p2LdcEnable = GLES30.glGetUniformLocation(progPass2, "uLdcEnable");
+        p2LdcSensorSize = GLES30.glGetUniformLocation(progPass2, "uLdcSensorSize");
 
         p3Mvp = GLES30.glGetUniformLocation(progPass3, "uMvp");
         p3HlgTex = GLES30.glGetUniformLocation(progPass3, "uHlgTex");
@@ -1264,6 +1284,8 @@ public final class LiveVideoGlPipeline {
             GLES30.glUniform1f(p2ChromaNr, 0.0f);
             GLES30.glUniform1f(p2SatScale, satScale);
             GLES30.glUniform1f(p2Vibrance, vibrance);
+            GLES30.glUniform1i(p2LdcEnable, uwLdcEnabled ? 1 : 0);
+            GLES30.glUniform2f(p2LdcSensorSize, rawW, rawH);
             drawQuad(texFlipBuf);
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
             npuRan = npuStage.processFrame(hlgOutTex, npuAlpha);
@@ -1286,6 +1308,8 @@ public final class LiveVideoGlPipeline {
                     GLES30.glUniform1f(p2ChromaNr, chromaNr);
                     GLES30.glUniform1f(p2SatScale, satScale);
                     GLES30.glUniform1f(p2Vibrance, vibrance);
+                    GLES30.glUniform1i(p2LdcEnable, uwLdcEnabled ? 1 : 0);
+                    GLES30.glUniform2f(p2LdcSensorSize, rawW, rawH);
                     drawQuad(texFlipBuf);
                 }
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, tsNs);
@@ -1331,6 +1355,8 @@ public final class LiveVideoGlPipeline {
                     GLES30.glUniform1f(p2ChromaNr, 0.0f);
                     GLES30.glUniform1f(p2SatScale, satScale);
                     GLES30.glUniform1f(p2Vibrance, vibrance);
+                    GLES30.glUniform1i(p2LdcEnable, uwLdcEnabled ? 1 : 0);
+                    GLES30.glUniform2f(p2LdcSensorSize, rawW, rawH);
                     drawQuad(texFlipBuf);
                 }
                 EGL14.eglSwapBuffers(eglDisplay, previewEglSurface);

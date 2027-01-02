@@ -267,7 +267,9 @@ public class MainActivity extends ComponentActivity {
         videoController.applyExposureState(exposureState);
 
         rawVideoController = new RawVideoRecorderController(this, surfaceView, rawVideoListener);
-        rawVideoController.setCameraId(Camera2Controller.CAM_MAIN);
+        String initRawCam = Camera2Controller.CAM_UW.equals(activeCameraId)
+                ? Camera2Controller.CAM_UW : Camera2Controller.CAM_MAIN;
+        rawVideoController.setCameraId(initRawCam);
         rawVideoController.setRequestedFps(rawVideoFps);
         rawVideoController.setOpenGate(rawOpenGate);
         rawVideoController.setHdrHlg(rawVideoHdrHlg);
@@ -351,8 +353,11 @@ public class MainActivity extends ComponentActivity {
             if (prevMode == 1 && videoController != null) videoController.stop();
             if (prevMode == 3 && livePhotoController != null) livePhotoController.stop();
             if (rawVideoController != null) {
+                String rawCam = Camera2Controller.CAM_UW.equals(activeCameraId)
+                        ? Camera2Controller.CAM_UW : Camera2Controller.CAM_MAIN;
+                activeCameraId = rawCam;
                 rawVideoController.stop();
-                rawVideoController.setCameraId(Camera2Controller.CAM_MAIN);
+                rawVideoController.setCameraId(rawCam);
                 rawVideoController.setRequestedFps(rawVideoFps);
                 rawVideoController.setOpenGate(rawOpenGate);
                 rawVideoController.setHdrHlg(rawVideoHdrHlg);
@@ -777,9 +782,18 @@ public class MainActivity extends ComponentActivity {
             uiState.setVideoRecording(false);
             uiState.setVideoRecElapsedMs(0L);
 
-            if (mode == 3 || mode == 2) {
+            if (mode == 3) {
                 activeCameraId = Camera2Controller.CAM_MAIN;
                 currentZoom = 1.0f;
+                refreshZoomUi();
+            } else if (mode == 2) {
+                if (Camera2Controller.CAM_FRONT.equals(activeCameraId)) {
+                    activeCameraId = Camera2Controller.CAM_MAIN;
+                }
+                if (Camera2Controller.CAM_UW.equals(activeCameraId)) {
+                    currentZoom = 1.0f;
+                    liveIszActive = false;
+                }
                 refreshZoomUi();
             }
             if (mode == 3 || mode == 2 || mode == 1) {
@@ -828,13 +842,13 @@ public class MainActivity extends ComponentActivity {
                     }
                 } else if (mode == 2) {
                     if (rawVideoController != null) {
-                        rawVideoController.setCameraId(Camera2Controller.CAM_MAIN);
+                        rawVideoController.setCameraId(snapCamId);
                         rawVideoController.setRequestedFps(snapRawFps);
                         rawVideoController.setOpenGate(snapOpenGate);
                         rawVideoController.setHdrHlg(snapHdrHlg);
                         rawVideoController.setBitrateMbps(snapBitrate);
                         rawVideoController.setWbSettings(snapWbMode, snapWbStr);
-                        rawVideoController.setZoom(snapZoom >= 1.5f ? 2.0f : 1.0f);
+                        rawVideoController.setZoom(Camera2Controller.CAM_UW.equals(snapCamId) ? 1.0f : (snapZoom >= 1.5f ? 2.0f : 1.0f));
                         rawVideoController.applyExposureState(snapExp);
                         rawVideoController.start();
                     }
@@ -904,10 +918,29 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void selectLensFromUi(String targetCameraId, float initialZoom) {
-        if (currentMode == 2 || currentMode == 3) {
-            // RAW video & Live Photo locked to Cam 0 (HP3 main): support 1.0x and 2.0x ISZ toggle
+        if (currentMode == 3) {
+            // Live Photo locked to Cam 0 (HP3 main): support 1.0x and 2.0x ISZ toggle
             if (!Camera2Controller.CAM_MAIN.equals(targetCameraId)) return;
             setZoomFromUi(initialZoom >= 1.5f ? 2.0f : 1.0f);
+            return;
+        }
+        if (currentMode == 2) {
+            // RAW video supports 0.7x UW (Cam 3) and Main (Cam 0 1.0x / 2.0x ISZ); no front RAW video
+            if (rawVideoController != null && rawVideoController.isRecording()) return;
+            if (Camera2Controller.CAM_FRONT.equals(targetCameraId)) return;
+            if (targetCameraId.equals(activeCameraId)) {
+                setZoomFromUi(initialZoom);
+                return;
+            }
+            activeCameraId = targetCameraId;
+            lastRearCameraId = targetCameraId;
+            currentZoom = Camera2Controller.CAM_UW.equals(targetCameraId) ? 1.0f : (initialZoom >= 1.5f ? 2.0f : 1.0f);
+            liveIszActive = (!Camera2Controller.CAM_UW.equals(targetCameraId) && currentZoom >= 1.99f);
+            if (rawVideoController != null) {
+                rawVideoController.switchCamera(targetCameraId, currentZoom);
+            }
+            refreshZoomUi();
+            updateHudLine();
             return;
         }
         if (currentMode == 1 && videoController != null && videoController.isRecording()) return;
@@ -934,6 +967,13 @@ public class MainActivity extends ComponentActivity {
 
     private void setZoomFromUi(float z) {
         if (currentMode == 2 || currentMode == 3) {
+            if (currentMode == 2 && Camera2Controller.CAM_UW.equals(activeCameraId)) {
+                currentZoom = 1.0f;
+                liveIszActive = false;
+                refreshZoomUi();
+                updateHudLine();
+                return;
+            }
             float snapped = (z >= 1.5f) ? 2.0f : 1.0f;
             currentZoom = snapped;
             liveIszActive = (snapped >= 1.99f);
@@ -1419,7 +1459,8 @@ public class MainActivity extends ComponentActivity {
                 MainActivity.this.minIso = Math.max(50, minIsoVal);
                 MainActivity.this.minZoom = Math.max(1.0f, minZoomVal);
                 MainActivity.this.maxZoom = Math.max(1.0f, maxZoomVal);
-                MainActivity.this.currentZoom = 1.0f;
+                MainActivity.this.currentZoom = Math.max(MainActivity.this.minZoom,
+                        Math.min(MainActivity.this.maxZoom, MainActivity.this.currentZoom));
                 MainActivity.this.isoStops = ExposureControlState.filterIsoStops(minIsoVal, maxIsoVal);
                 MainActivity.this.shutterStops = ExposureControlState.filterShutterStops(minExpVal, maxExpVal);
                 refreshZoomUi();
