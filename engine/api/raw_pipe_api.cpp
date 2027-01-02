@@ -793,6 +793,17 @@ int raw_pipe_process_burst(RawPipeHandle* handle,
             : 0.50f;
         hp.vibrance = std::min(1.0f, std::max(0.0f, cfg->vibrance));
         hp.yuv420_out = want_yuv;
+        if (active_slot == 2 && img_w == 4208 && img_h == 3120) {
+            // Calibrated Brown-Conrady Full Rational LDC for Meizu 21 Cam 3 (0.7x UW, RMS=0.753px, lineDev=0.968px)
+            hp.ldc_enable = true;
+            const float uw_ldc[11] = {
+                1921.73f, 1922.49f, 2117.67f, 1558.68f,
+                -2.234250f, 2.310043f, -0.331342f,
+                -2.180980f, 2.187322f, -0.236779f,
+                0.985f
+            };
+            std::memcpy(hp.ldc_params, uw_ldc, sizeof(uw_ldc));
+        }
         hp.pre_demosaiced_rgb_01 = jdd_rgb_ready ? jdd_rgb.data() : nullptr;
         hp.iso = static_cast<float>(iso);
         hp.digital_zoom = eff_dz;

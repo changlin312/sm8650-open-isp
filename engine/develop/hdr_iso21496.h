@@ -47,6 +47,8 @@ struct Stage3PostRcdGpuArgs {
     float sat_boost_scale = 0.25f, vibrance = 0.0f;
     bool hdr_on = false;
     bool yuv420_out = false; // true = output planar BT.601 YUV420 + 1/4-res GainMap
+    bool ldc_enable = false;
+    float ldc_params[11] = {}; // {fx, fy, cx, cy, k1, k2, k3, k4, k5, k6, s}
     float max_hdr = 1.0f, inv_log2_rmax = 0.0f;
     uint8_t* out_rgba8 = nullptr;
     uint8_t* out_gainmap_r8 = nullptr;
@@ -92,6 +94,8 @@ struct HdrDevelopParams {
     int mfsr_h = 0;
     bool mfsr_on_gpu_only = false;              // true when MFSR buffers stay resident on GPU (zero 81MB readback)
     bool yuv420_out = false;                    // true = request GPU planar YUV420 + 1/4-res GainMap output
+    bool ldc_enable = false;                    // true = apply calibrated Full Rational LDC (0.7x UW)
+    float ldc_params[11] = {};                  // {fx, fy, cx, cy, k1, k2, k3, k4, k5, k6, s}
     const float* pre_demosaiced_rgb_01 = nullptr; // optional [H * W * 3] linear camera RGB from JDD NPU (skips RCD)
     Stage3PostRcdGpuFn gpu_post_rcd_fn = nullptr;
     void* gpu_post_rcd_ctx = nullptr;

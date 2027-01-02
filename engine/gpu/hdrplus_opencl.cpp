@@ -1911,10 +1911,18 @@ bool HdrPlusMerger::run_stage3_post_rcd_opencl(const Stage3PostRcdGpuArgs& a, st
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.shadow_lift_max_gain);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.sat_boost_scale);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.vibrance);
+    const int ldc_enable_i = a.ldc_enable ? 1 : 0;
+    const float ldc_k[4]   = {a.ldc_params[0], a.ldc_params[1], a.ldc_params[2], a.ldc_params[3]};
+    const float ldc_num[4] = {a.ldc_params[4], a.ldc_params[5], a.ldc_params[6], a.ldc_params[10]};
+    const float ldc_den[4] = {a.ldc_params[7], a.ldc_params[8], a.ldc_params[9], 0.0f};
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &hdr_on_i);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &yuv_mode_i);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.max_hdr);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(float), &a.inv_log2_rmax);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(int), &ldc_enable_i);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(ldc_k), ldc_k);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(ldc_num), ldc_num);
+    cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(ldc_den), ldc_den);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(cl_mem), &d_s3_rgba_out_);
     cl_.clSetKernelArg(k_s3_develop_, darg++, sizeof(cl_mem), &d_s3_gm_out_);
 

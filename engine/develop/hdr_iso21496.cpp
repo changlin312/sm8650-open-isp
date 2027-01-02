@@ -1487,6 +1487,8 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         gargs.vibrance = p.vibrance;
         gargs.hdr_on = hdr_on;
         gargs.yuv420_out = p.yuv420_out && ((out_w & 3) == 0) && ((out_h & 3) == 0);
+        gargs.ldc_enable = p.ldc_enable;
+        std::memcpy(gargs.ldc_params, p.ldc_params, sizeof(gargs.ldc_params));
         gargs.max_hdr = max_hdr;
         gargs.inv_log2_rmax = inv_log2_rmax;
         gargs.out_rgba8 = out_rgba8;
@@ -1818,6 +1820,59 @@ bool develop_stage3_hncs_hdr(const float* bayer_01,
         };
 
         if (!use_mfsr_1_5x) {
+            if (p.ldc_enable && p.pre_demosaiced_rgb_01 != nullptr) {
+                // CPU fallback Full Rational LDC bilinear sample directly from pre_demosaiced_rgb_01
+                const float lfx = p.ldc_params[0], lfy = p.ldc_params[1];
+                const float lcx = p.ldc_params[2], lcy = p.ldc_params[3];
+                const float k1 = p.ldc_params[4], k2 = p.ldc_params[5], k3 = p.ldc_params[6];
+                const float k4 = p.ldc_params[7], k5 = p.ldc_params[8], k6 = p.ldc_params[9];
+                const float s_ldc = p.ldc_params[10];
+                constexpr int kChunkRows = 64;
+                std::vector<float> chunk_rgb(static_cast<size_t>(kChunkRows) * cw * 3);
+                for (int cy_blk = y_start; cy_blk < y_end; cy_blk += kChunkRows) {
+                    const int cy_blk_end = std::min(y_end, cy_blk + kChunkRows);
+                    const int chunk_h = cy_blk_end - cy_blk;
+                    for (int ly = 0; ly < chunk_h; ++ly) {
+                        const float uy = static_cast<float>(cy0 + cy_blk + ly);
+                        const float yn = (uy - lcy) / (s_ldc * lfy);
+                        const float yn2 = yn * yn;
+                        float* drow = chunk_rgb.data() + static_cast<size_t>(ly) * cw * 3;
+                        for (int lx = 0; lx < cw; ++lx) {
+                            const float ux = static_cast<float>(cx0 + lx);
+                            const float xn = (ux - lcx) / (s_ldc * lfx);
+                            const float r2 = xn * xn + yn2;
+                            const float r4 = r2 * r2;
+                            const float r6 = r4 * r2;
+                            const float num = 1.0f + k1 * r2 + k2 * r4 + k3 * r6;
+                            const float den = std::max(0.1f, 1.0f + k4 * r2 + k5 * r4 + k6 * r6);
+                            const float rad = num / den;
+                            const float sx = clampf(lcx + lfx * xn * rad, 0.0f, static_cast<float>(W - 1));
+                            const float sy = clampf(lcy + lfy * yn * rad, 0.0f, static_cast<float>(H - 1));
+                            const int x0 = clamp_i(static_cast<int>(sx), 0, W - 2);
+                            const int y0 = clamp_i(static_cast<int>(sy), 0, H - 2);
+                            const float tx = sx - static_cast<float>(x0);
+                            const float ty = sy - static_cast<float>(y0);
+                            const float* p00 = p.pre_demosaiced_rgb_01 + (static_cast<size_t>(y0) * W + x0) * 3;
+                            const float* p10 = p00 + 3;
+                            const float* p01 = p00 + static_cast<size_t>(W) * 3;
+                            const float* p11 = p01 + 3;
+                            float sr = lerpf(lerpf(p00[0], p10[0], tx), lerpf(p01[0], p11[0], tx), ty);
+                            float sg = lerpf(lerpf(p00[1], p10[1], tx), lerpf(p01[1], p11[1], tx), ty);
+                            float sb = lerpf(lerpf(p00[2], p10[2], tx), lerpf(p01[2], p11[2], tx), ty);
+                            if (has_lsc) {
+                                float lr = 1.0f, lg = 1.0f, lb = 1.0f;
+                                sample_rgb_lsc_gains(p, y0, x0, inv_wm1, inv_hm1, lr, lg, lb);
+                                sr *= lr; sg *= lg; sb *= lb;
+                            }
+                            drow[lx * 3]     = std::max(0.0f, sr * wb_r);
+                            drow[lx * 3 + 1] = std::max(0.0f, sg * wb_g);
+                            drow[lx * 3 + 2] = std::max(0.0f, sb * wb_b);
+                        }
+                    }
+                    write_chunk_rotated(cy_blk, chunk_h, chunk_rgb.data(), cw, false);
+                }
+                return;
+            }
             constexpr int kChunkRows = 64;  // even & multiple of 32
             std::vector<float> chunk_rgb(static_cast<size_t>(kChunkRows) * cw * 3);
             for (int cy_blk = y_start; cy_blk < y_end; cy_blk += kChunkRows) {

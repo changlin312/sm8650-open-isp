@@ -168,6 +168,10 @@ __kernel void s3_develop_hncs_hdr(
     int yuv_mode,
     float max_hdr,
     float inv_log2_rmax,
+    int ldc_enable,
+    float4 ldc_k,
+    float4 ldc_num,
+    float4 ldc_den,
     __global uchar4* out_rgba8,
     __global uchar* out_gainmap_r8)
 {
@@ -273,15 +277,50 @@ __kernel void s3_develop_hncs_hdr(
     float gnorm = 0.0f;
     uchar4 out_px = (uchar4)(0, 0, 0, 255);
     if (ox < dev_w && oy < dev_h) {
-        float4 rgb4 = use_mfsr ? rgb4_reg
-                               : vload_half4((size_t)oy * (size_t)dev_w + (size_t)ox,
-                                             (__global const half*)in_rgb_h4);
+        float4 rgb4;
+        int lx1 = use_mfsr ? clamp((int)floor(((float)ox + 0.5f) * ((float)cw / (float)dev_w)), 0, cw - 1) : ox;
+        int ly1 = use_mfsr ? clamp((int)floor(((float)oy + 0.5f) * ((float)ch / (float)dev_h)), 0, ch - 1) : oy;
+        if (use_mfsr) {
+            rgb4 = rgb4_reg;
+        } else if (ldc_enable != 0) {
+            float lfx = ldc_k.x, lfy = ldc_k.y, lcx = ldc_k.z, lcy = ldc_k.w;
+            float s_ldc = ldc_num.w;
+            float xn = ((float)(cx0 + ox) - lcx) / (s_ldc * lfx);
+            float yn = ((float)(cy0 + oy) - lcy) / (s_ldc * lfy);
+            float r2 = xn * xn + yn * yn;
+            float r4 = r2 * r2;
+            float r6 = r4 * r2;
+            float num = 1.0f + ldc_num.x * r2 + ldc_num.y * r4 + ldc_num.z * r6;
+            float den = max(0.1f, 1.0f + ldc_den.x * r2 + ldc_den.y * r4 + ldc_den.z * r6);
+            float rad = num / den;
+            float fx = lcx + lfx * xn * rad - (float)cx0;
+            float fy = lcy + lfy * yn * rad - (float)cy0;
+            int ix = (int)floor(fx);
+            int iy = (int)floor(fy);
+            float wx[4], wy[4];
+            s3_catmull_w(fx - (float)ix, wx);
+            s3_catmull_w(fy - (float)iy, wy);
+            float4 acc = (float4)(0.0f);
+            for (int ky = 0; ky < 4; ++ky) {
+                int sy = clamp(iy + (ky - 1), 0, ch - 1);
+                size_t row = (size_t)sy * (size_t)cw;
+                float4 r0 = vload_half4(row + (size_t)clamp(ix - 1, 0, cw - 1), (__global const half*)in_rgb_h4);
+                float4 r1 = vload_half4(row + (size_t)clamp(ix + 0, 0, cw - 1), (__global const half*)in_rgb_h4);
+                float4 r2 = vload_half4(row + (size_t)clamp(ix + 1, 0, cw - 1), (__global const half*)in_rgb_h4);
+                float4 r3 = vload_half4(row + (size_t)clamp(ix + 2, 0, cw - 1), (__global const half*)in_rgb_h4);
+                acc += wy[ky] * (wx[0] * r0 + wx[1] * r1 + wx[2] * r2 + wx[3] * r3);
+            }
+            rgb4 = max(acc, (float4)(0.0f));
+            lx1 = clamp((int)rint(fx), 0, cw - 1);
+            ly1 = clamp((int)rint(fy), 0, ch - 1);
+        } else {
+            rgb4 = vload_half4((size_t)oy * (size_t)dev_w + (size_t)ox,
+                               (__global const half*)in_rgb_h4);
+        }
         float rw = rgb4.x;
         float gw = rgb4.y;
         float bw = rgb4.z;
 
-        int lx1 = use_mfsr ? clamp((int)floor(((float)ox + 0.5f) * ((float)cw / (float)dev_w)), 0, cw - 1) : ox;
-        int ly1 = use_mfsr ? clamp((int)floor(((float)oy + 0.5f) * ((float)ch / (float)dev_h)), 0, ch - 1) : oy;
         float lr = 1.0f, lg = 1.0f, lb = 1.0f;
         int lsc_sampled = 0;
 
