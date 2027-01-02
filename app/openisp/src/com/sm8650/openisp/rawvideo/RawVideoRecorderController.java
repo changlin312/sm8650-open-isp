@@ -50,6 +50,7 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.widget.FrameLayout;
 
+import com.sm8650.openisp.audio.StereoDeadChannelGuard;
 import com.sm8650.openisp.camera.ExposureControlState;
 import com.sm8650.openisp.pipeline.AssetExtractor;
 import com.sm8650.openisp.settings.OpenIspSettings;
@@ -337,8 +338,9 @@ public final class RawVideoRecorderController {
                         glPipeline = nextPipe;
                         String fmtTag = (rawFormat == ImageFormat.RAW10) ? "RAW10" : "RAW16";
                         String resTag = openGate ? ("OG " + outW + "x" + outH) : ("4K" + activeFps);
-                        listener.onRawVideoStateChanged(false, resTag + " HLG10 · " + bitrateMbps + "M");
-                        listener.onRawVideoStatus(fmtTag + " " + resTag + " HLG10 · " + bitrateMbps + "Mbps");
+                        String dynTag = hdrHlg ? "HLG10" : "SDR H264";
+                        listener.onRawVideoStateChanged(false, resTag + " " + dynTag + " · " + bitrateMbps + "M");
+                        listener.onRawVideoStatus(fmtTag + " " + resTag + " " + dynTag + " · " + bitrateMbps + "Mbps");
                     } else {
                         Log.e(TAG, "setOpenGate: failed to re-init RawVideoGlPipeline");
                     }
@@ -348,6 +350,25 @@ public final class RawVideoRecorderController {
     }
 
     public boolean isOpenGate() { return openGate; }
+
+    private volatile boolean hdrHlg = true;
+
+    public boolean isHdrHlg() { return hdrHlg; }
+
+    public void setHdrHlg(boolean enabled) {
+        if (this.hdrHlg == enabled) return;
+        if (isRecording || isStartingRecording) return;
+        this.hdrHlg = enabled;
+        if (started && listener != null) {
+            int outW = getTargetOutW();
+            int outH = getTargetOutH();
+            String fmtTag = (rawFormat == ImageFormat.RAW10) ? "RAW10" : "RAW16";
+            String resTag = openGate ? ("OG " + outW + "x" + outH) : ("4K" + activeFps);
+            String dynTag = hdrHlg ? "HLG10" : "SDR H264";
+            listener.onRawVideoStateChanged(false, resTag + " " + dynTag + " · " + bitrateMbps + "M");
+            listener.onRawVideoStatus(fmtTag + " " + resTag + " " + dynTag + " · " + bitrateMbps + "Mbps");
+        }
+    }
 
     private void updateTargetPreviewSize() {
         boolean swapAxes = (sensorOrientationDeg == 90 || sensorOrientationDeg == 270);
@@ -839,9 +860,10 @@ public final class RawVideoRecorderController {
                             updateRepeatingRequest();
                             String fmtTag = (rawFormat == ImageFormat.RAW10) ? "RAW10" : "RAW16";
                             String resTag = openGate ? ("OG " + outW + "x" + outH) : ("4K" + activeFps);
+                            String dynTag = hdrHlg ? "HLG10" : "SDR H264";
                             listener.onRawVideoStateChanged(false,
-                                    resTag + " HLG10 · " + bitrateMbps + "M");
-                            listener.onRawVideoStatus(fmtTag + " " + resTag + " HLG10 · " + bitrateMbps + "Mbps");
+                                    resTag + " " + dynTag + " · " + bitrateMbps + "M");
+                            listener.onRawVideoStatus(fmtTag + " " + resTag + " " + dynTag + " · " + bitrateMbps + "Mbps");
 
                             if (pendingAutoRecordSec > 0) {
                                 int sec = pendingAutoRecordSec;
@@ -1247,20 +1269,29 @@ public final class RawVideoRecorderController {
         try {
             int outW = getTargetOutW();
             int outH = getTargetOutH();
-            MediaFormat vFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, outW, outH);
+            final boolean useHdrHlg = hdrHlg;
+            final String mime = useHdrHlg ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+            MediaFormat vFmt = MediaFormat.createVideoFormat(mime, outW, outH);
             vFmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             vFmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrateMbps * 1_000_000);
             vFmt.setInteger(MediaFormat.KEY_FRAME_RATE, activeFps);
             vFmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-            vFmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10);
-            vFmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020);
-            vFmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG);
-            vFmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+            if (useHdrHlg) {
+                vFmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10);
+                vFmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020);
+                vFmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG);
+                vFmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+            } else {
+                vFmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
+                vFmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);
+                vFmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+                vFmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+            }
             // Realtime priority + 2x operating rate hint so Qualcomm Venus VPU & DDR clocks boost from frame 1
             vFmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
             vFmt.setInteger(MediaFormat.KEY_OPERATING_RATE, activeFps * 2);
 
-            videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC);
+            videoEncoder = MediaCodec.createEncoderByType(mime);
             videoEncoder.configure(vFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             encoderSurface = videoEncoder.createInputSurface();
 
@@ -1295,9 +1326,10 @@ public final class RawVideoRecorderController {
             }
 
             String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+            String fileDynTag = useHdrHlg ? "HLG" : "SDR_H264";
             outputDisplayName = openGate
-                    ? String.format(Locale.US, "OPENISP_OG43_%dfps_HLG_%dM_%s.mp4", activeFps, bitrateMbps, ts)
-                    : String.format(Locale.US, "OPENISP_RAW_4K%d_HLG_%dM_%s.mp4", activeFps, bitrateMbps, ts);
+                    ? String.format(Locale.US, "OPENISP_OG43_%dfps_%s_%dM_%s.mp4", activeFps, fileDynTag, bitrateMbps, ts)
+                    : String.format(Locale.US, "OPENISP_RAW_4K%d_%s_%dM_%s.mp4", activeFps, fileDynTag, bitrateMbps, ts);
             ContentValues cv = new ContentValues();
             cv.put(MediaStore.Video.Media.DISPLAY_NAME, outputDisplayName);
             cv.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
@@ -1337,11 +1369,12 @@ public final class RawVideoRecorderController {
             isStartingRecording = false;
             recordStartWallMs = System.currentTimeMillis();
 
-            glPipeline.setEncoderSurface(encoderSurface);
+            glPipeline.setEncoderSurface(encoderSurface, useHdrHlg);
 
             String modeLabel = openGate ? ("OG " + outW + "x" + outH) : ("RAW 4K" + activeFps);
-            listener.onRawVideoStateChanged(true, "REC " + modeLabel + " · " + bitrateMbps + "M");
-            listener.onRawVideoStatus("REC " + modeLabel + " HLG10 (" + bitrateMbps + "M"
+            String dynTag = useHdrHlg ? "HLG10" : "SDR H264";
+            listener.onRawVideoStateChanged(true, "REC " + modeLabel + " " + dynTag + " · " + bitrateMbps + "M");
+            listener.onRawVideoStatus("REC " + modeLabel + " " + dynTag + " (" + bitrateMbps + "M"
                     + (audioEnabled ? "+AAC" : "") + ")");
         } catch (Exception e) {
             Log.e(TAG, "startRecordingInternal failed", e);
@@ -1374,6 +1407,7 @@ public final class RawVideoRecorderController {
     private void audioCaptureLoop() {
         final int bytesPerFrame = AUDIO_CHANNELS * 2;
         final byte[] pcmBuf = new byte[4096];
+        final StereoDeadChannelGuard channelGuard = new StereoDeadChannelGuard();
         long totalSamples = 0;
         while (!stopRequested) {
             int read;
@@ -1386,6 +1420,7 @@ public final class RawVideoRecorderController {
                 if (inBuf != null) {
                     inBuf.clear();
                     int toCopy = Math.min(read, inBuf.remaining());
+                    channelGuard.processPcm16Stereo(pcmBuf, toCopy);
                     inBuf.put(pcmBuf, 0, toCopy);
                     long ptsUs = (totalSamples * 1_000_000L) / AUDIO_SAMPLE_RATE;
                     totalSamples += toCopy / bytesPerFrame;
@@ -1524,7 +1559,8 @@ public final class RawVideoRecorderController {
             }
         }
         String modeLabel = openGate ? ("OG " + getTargetOutW() + "x" + getTargetOutH()) : ("RAW 4K" + activeFps);
-        listener.onRawVideoStateChanged(false, modeLabel + " HLG10 · " + bitrateMbps + "M");
+        String dynTag = hdrHlg ? "HLG10" : "SDR H264";
+        listener.onRawVideoStateChanged(false, modeLabel + " " + dynTag + " · " + bitrateMbps + "M");
     }
 
     private void cleanupFailedOutput() {

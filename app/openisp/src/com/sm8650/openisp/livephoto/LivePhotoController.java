@@ -52,6 +52,7 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.widget.FrameLayout;
 
+import com.sm8650.openisp.audio.StereoDeadChannelGuard;
 import com.sm8650.openisp.camera.ExposureControlState;
 import com.sm8650.openisp.jni.RawPipeNative;
 import com.sm8650.openisp.pipeline.AssetExtractor;
@@ -677,6 +678,7 @@ public final class LivePhotoController {
 
                     @Override
                     public void onCoverFailed(String error) {
+                        Log.w(TAG, "OPENISP_LIVE_COVER_FAIL id=" + shotId + " error=" + error);
                         synchronized (pending) {
                             pending.coverFailed = true;
                         }
@@ -717,9 +719,7 @@ public final class LivePhotoController {
             }
             if (jobToRun != null && q != null) {
                 if (!q.enqueue(jobToRun)) {
-                    if (jobToRun.onReleaseFrameBuffers != null) {
-                        jobToRun.onReleaseFrameBuffers.run();
-                    }
+                    Log.w(TAG, "OPENISP_LIVE_ENQUEUE_REJECTED id=" + ps.shotId);
                     synchronized (ps) { ps.coverFailed = true; }
                     tryFinalizeLiveShot(ps);
                 }
@@ -1177,6 +1177,7 @@ public final class LivePhotoController {
     private void audioCaptureLoop() {
         final int bytesPerFrame = AUDIO_CHANNELS * 2;
         final byte[] pcmBuf = new byte[4096];
+        final StereoDeadChannelGuard channelGuard = new StereoDeadChannelGuard();
         long anchorPtsUs = -1L;
         long totalSamples = 0L;
         while (!encoderStopRequested) {
@@ -1195,6 +1196,7 @@ public final class LivePhotoController {
                 if (inBuf != null) {
                     inBuf.clear();
                     int toCopy = Math.min(read, inBuf.remaining());
+                    channelGuard.processPcm16Stereo(pcmBuf, toCopy);
                     inBuf.put(pcmBuf, 0, toCopy);
                     long ptsUs = anchorPtsUs + (totalSamples * 1_000_000L) / AUDIO_SAMPLE_RATE;
                     totalSamples += toCopy / bytesPerFrame;

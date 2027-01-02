@@ -383,8 +383,14 @@ public final class RawVideoGlPipeline {
             "uniform float uChromaNr;\n" +     // ISO-adaptive chroma bilateral strength [0..0.85]
             "uniform float uSatScale;\n" +     // Natural saturation (default ~0.96)
             "uniform float uVibrance;\n" +     // Global hue-preserving gamut-safe vibrance [0..1]
+            "uniform int uSdrMode;\n" +        // 0=HLG10 BT.2020, 1=SDR BT.709 (H.264 8-bit)
             "\n" +
             "const vec3 BT2020_Y = vec3(0.2627, 0.6780, 0.0593);\n" +
+            "const mat3 BT2020_TO_BT709 = mat3(\n" +
+            "     1.6604910, -0.1245505, -0.0181508,\n" +
+            "    -0.5876411,  1.1328999, -0.1005789,\n" +
+            "    -0.0728499, -0.0083494,  1.1187297\n" +
+            ");\n" +
             "const float HLG_A = 0.17883277;\n" +
             "const float HLG_B = 0.28466892;\n" +
             "const float HLG_C = 0.55991073;\n" +
@@ -392,6 +398,11 @@ public final class RawVideoGlPipeline {
             "float hlgFwd(float x) {\n" +
             "    x = max(x, 0.0);\n" +
             "    return (x <= 1.0 / 12.0) ? sqrt(3.0 * x) : (HLG_A * log(12.0 * x - HLG_B) + HLG_C);\n" +
+            "}\n" +
+            "\n" +
+            "float bt709Fwd(float x) {\n" +
+            "    x = clamp(x, 0.0, 1.0);\n" +
+            "    return (x < 0.018) ? (4.5 * x) : (1.099 * pow(x, 0.45) - 0.099);\n" +
             "}\n" +
             "\n" +
             "vec3 linearToHlg(vec3 x) {\n" +
@@ -525,8 +536,17 @@ public final class RawVideoGlPipeline {
             "        rgb *= min(lift, 1.0 / max(mxc2, 1e-4));\n" +
             "    }\n" +
             "\n" +
-            "    // 4. Forward BT.2100 HLG OETF -> 10-bit output\n" +
-            "    outHlg = vec4(linearToHlg(rgb), 1.0);\n" +
+            "    // 4. Output OETF: BT.2100 HLG10 (HEVC) or tone-mapped BT.709 SDR (H.264 8-bit)\n" +
+            "    if (uSdrMode == 1) {\n" +
+            "        float yH = max(dot(rgb, BT2020_Y), 1e-6);\n" +
+            "        float yS = (3.1 * yH) / (1.0 + 2.1 * yH);\n" +
+            "        vec3 sdrLum = rgb * (yS / yH);\n" +
+            "        vec3 sdrCh = (3.1 * rgb) / (vec3(1.0) + 2.1 * rgb);\n" +
+            "        vec3 bt709Lin = clamp(BT2020_TO_BT709 * mix(sdrLum, sdrCh, 0.25), 0.0, 1.0);\n" +
+            "        outHlg = vec4(bt709Fwd(bt709Lin.r), bt709Fwd(bt709Lin.g), bt709Fwd(bt709Lin.b), 1.0);\n" +
+            "    } else {\n" +
+            "        outHlg = vec4(linearToHlg(rgb), 1.0);\n" +
+            "    }\n" +
             "}\n";
 
     // Pass 3: Fast blit from 10-bit HLG FBO to Encoder / Preview surfaces
@@ -587,7 +607,7 @@ public final class RawVideoGlPipeline {
     // Cached uniform locations
     private int p0Mvp, p0RawTex, p0LscTex, p0IsRaw10, p0CfaId, p0Bl, p0Wl, p0HasLsc, p0SubOrigin, p0SensorSize, p0SubSize;
     private int p1Mvp, p1BayerTex, p1LscTex, p1CfaId, p1Halo, p1HasLsc, p1CropOrigin, p1SensorSize, p1Wb, p1Ccm;
-    private int p2Mvp, p2LinTex, p2TexelSize, p2ExpGain, p2ChromaNr, p2SatScale, p2Vibrance;
+    private int p2Mvp, p2LinTex, p2TexelSize, p2ExpGain, p2ChromaNr, p2SatScale, p2Vibrance, p2SdrMode;
     private int p3Mvp, p3HlgTex;
 
     private final FloatBuffer posBuf;
@@ -605,6 +625,7 @@ public final class RawVideoGlPipeline {
     private volatile int previewViewportW = 1080;
     private volatile int previewViewportH = 1920;
     private volatile boolean recordingActive = false;
+    private volatile boolean encoderSdrMode = false;
     private volatile float vibrance = 0.0f;
     private volatile long renderedFrames = 0;
     private volatile double lastGpuMs = 0.0;
@@ -710,7 +731,12 @@ public final class RawVideoGlPipeline {
     }
 
     public void setEncoderSurface(Surface encSurface) {
+        setEncoderSurface(encSurface, true);
+    }
+
+    public void setEncoderSurface(Surface encSurface, boolean hdrHlg) {
         if (glHandler == null) return;
+        this.encoderSdrMode = !hdrHlg;
         CountDownLatch latch = new CountDownLatch(1);
         glHandler.post(() -> {
             try {
@@ -719,9 +745,10 @@ public final class RawVideoGlPipeline {
                     encoderEglSurface = EGL14.EGL_NO_SURFACE;
                 }
                 if (encSurface != null && encSurface.isValid()) {
-                    encoderEglSurface = createWindowSurface(encSurface, true);
+                    encoderEglSurface = createWindowSurface(encSurface, hdrHlg);
                     recordingActive = (encoderEglSurface != EGL14.EGL_NO_SURFACE);
                     Log.i(TAG, "RAW_GL_ENCODER_SURFACE ready=" + recordingActive
+                            + " hdrHlg=" + hdrHlg
                             + " 10bit=" + isTenBitConfig + " hlgExt=" + hasHlgColorspaceExt);
                 } else {
                     recordingActive = false;
@@ -954,6 +981,7 @@ public final class RawVideoGlPipeline {
         p2ChromaNr = GLES30.glGetUniformLocation(progPass2, "uChromaNr");
         p2SatScale = GLES30.glGetUniformLocation(progPass2, "uSatScale");
         p2Vibrance = GLES30.glGetUniformLocation(progPass2, "uVibrance");
+        p2SdrMode = GLES30.glGetUniformLocation(progPass2, "uSdrMode");
 
         p3Mvp = GLES30.glGetUniformLocation(progPass3, "uMvp");
         p3HlgTex = GLES30.glGetUniformLocation(progPass3, "uHlgTex");
@@ -1159,6 +1187,7 @@ public final class RawVideoGlPipeline {
             GLES30.glUniform1f(p2ChromaNr, 0.0f);
             GLES30.glUniform1f(p2SatScale, satScale);
             GLES30.glUniform1f(p2Vibrance, vibrance);
+            GLES30.glUniform1i(p2SdrMode, 0);
             drawQuad(texFlipBuf);
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
             npuRan = npuStage.processFrame(hlgOutTex, npuAlpha);
@@ -1181,6 +1210,7 @@ public final class RawVideoGlPipeline {
                     GLES30.glUniform1f(p2ChromaNr, chromaNr);
                     GLES30.glUniform1f(p2SatScale, satScale);
                     GLES30.glUniform1f(p2Vibrance, vibrance);
+                    GLES30.glUniform1i(p2SdrMode, encoderSdrMode ? 1 : 0);
                     drawQuad(texFlipBuf);
                 }
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, tsNs);
@@ -1225,6 +1255,7 @@ public final class RawVideoGlPipeline {
                     GLES30.glUniform1f(p2ChromaNr, 0.0f); // preview is 3.5x downsampled; skip 5-tap NR on preview only
                     GLES30.glUniform1f(p2SatScale, satScale);
                     GLES30.glUniform1f(p2Vibrance, vibrance);
+                    GLES30.glUniform1i(p2SdrMode, 0);
                     drawQuad(texFlipBuf);
                 }
                 EGL14.eglSwapBuffers(eglDisplay, previewEglSurface);

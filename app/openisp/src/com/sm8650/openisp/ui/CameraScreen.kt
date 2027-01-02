@@ -144,6 +144,7 @@ class CameraUiState {
     var videoBitrateMbps by mutableIntStateOf(180)
     var rawVideoFps by mutableIntStateOf(30)
     var rawOpenGate by mutableStateOf(true)
+    var rawVideoHdrHlg by mutableStateOf(true)
     var indicatorState by mutableIntStateOf(0) // 0=IDLE, 1=CAPTURING_RAW, 2=PROCESSING, 3=RECORDING, 4=SAVED, 5=ERROR
 }
 
@@ -154,6 +155,7 @@ interface CameraUiCallbacks {
     fun onCycleHdr()
     fun onToggleRawVideoFps()
     fun onToggleRawOpenGate()
+    fun onToggleRawVideoHdr()
     fun onOpenSettings()
     fun onSelectRearPreset(index: Int)
     fun onSelectFrontPreset(index: Int)
@@ -419,9 +421,9 @@ private fun TopCameraBar(
                     onClick = callbacks::onCycleWb,
                 )
                 TopChip(
-                    label = "HLG10",
-                    active = true,
-                    onClick = {},
+                    label = if (state.rawVideoHdrHlg) "HLG10" else "SDR",
+                    active = state.rawVideoHdrHlg,
+                    onClick = callbacks::onToggleRawVideoHdr,
                 )
             } else if (state.cameraMode == 1) {
                 TopChip(

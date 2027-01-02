@@ -42,6 +42,7 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.widget.FrameLayout;
 
+import com.sm8650.openisp.audio.StereoDeadChannelGuard;
 import com.sm8650.openisp.camera.ExposureControlState;
 
 import java.nio.ByteBuffer;
@@ -921,6 +922,7 @@ public final class VideoRecorderController {
     private void audioCaptureLoop() {
         final int bytesPerFrame = AUDIO_CHANNELS * 2; // 16-bit stereo = 4 bytes/sample
         final byte[] pcmBuf = new byte[4096];
+        final StereoDeadChannelGuard channelGuard = new StereoDeadChannelGuard();
         long totalSamples = 0;
         while (!stopRequested) {
             int read = 0;
@@ -941,6 +943,7 @@ public final class VideoRecorderController {
                 if (inBuf != null) {
                     inBuf.clear();
                     int toCopy = Math.min(read, inBuf.remaining());
+                    channelGuard.processPcm16Stereo(pcmBuf, toCopy);
                     inBuf.put(pcmBuf, 0, toCopy);
                     long ptsUs = (totalSamples * 1_000_000L) / AUDIO_SAMPLE_RATE;
                     totalSamples += toCopy / bytesPerFrame;

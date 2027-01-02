@@ -162,6 +162,7 @@ public class MainActivity extends ComponentActivity {
     private int videoFps = 60;
     private int rawVideoFps = 30;
     private boolean rawOpenGate = true;
+    private boolean rawVideoHdrHlg = true;
     private int videoBitrateMbps = OpenIspSettings.DEFAULT_VIDEO_BITRATE;
     private boolean videoEis = OpenIspSettings.DEFAULT_VIDEO_EIS;
     private int pendingRecordSec = 0;
@@ -269,6 +270,7 @@ public class MainActivity extends ComponentActivity {
         rawVideoController.setCameraId(Camera2Controller.CAM_MAIN);
         rawVideoController.setRequestedFps(rawVideoFps);
         rawVideoController.setOpenGate(rawOpenGate);
+        rawVideoController.setHdrHlg(rawVideoHdrHlg);
         rawVideoController.setBitrateMbps(videoBitrateMbps);
         rawVideoController.setWbSettings(wbMode, wbStrength);
         rawVideoController.setVibrance(vibrance);
@@ -285,6 +287,7 @@ public class MainActivity extends ComponentActivity {
 
         uiState.setRawVideoFps(rawVideoFps);
         uiState.setRawOpenGate(rawOpenGate);
+        uiState.setRawVideoHdrHlg(rawVideoHdrHlg);
 
         if (pendingRecordSec > 0) {
             if (currentMode == 2) {
@@ -352,11 +355,13 @@ public class MainActivity extends ComponentActivity {
                 rawVideoController.setCameraId(Camera2Controller.CAM_MAIN);
                 rawVideoController.setRequestedFps(rawVideoFps);
                 rawVideoController.setOpenGate(rawOpenGate);
+                rawVideoController.setHdrHlg(rawVideoHdrHlg);
                 rawVideoController.setBitrateMbps(videoBitrateMbps);
                 rawVideoController.setWbSettings(wbMode, wbStrength);
                 rawVideoController.applyExposureState(exposureState);
                 uiState.setRawVideoFps(rawVideoFps);
                 uiState.setRawOpenGate(rawOpenGate);
+                uiState.setRawVideoHdrHlg(rawVideoHdrHlg);
                 if (pendingRecordSec > 0) {
                     rawVideoController.setPendingAutoRecordSec(pendingRecordSec);
                     pendingRecordSec = 0;
@@ -510,6 +515,11 @@ public class MainActivity extends ComponentActivity {
             rawOpenGate = intent.getBooleanExtra("open_gate", rawOpenGate);
             uiState.setRawOpenGate(rawOpenGate);
         }
+        if (intent.hasExtra("hdr_hlg")) {
+            rawVideoHdrHlg = intent.getBooleanExtra("hdr_hlg", rawVideoHdrHlg);
+            uiState.setRawVideoHdrHlg(rawVideoHdrHlg);
+            if (rawVideoController != null) rawVideoController.setHdrHlg(rawVideoHdrHlg);
+        }
         if (intent.hasExtra("video_profile")) {
             String vp = intent.getStringExtra("video_profile");
             if (vp != null && !vp.isEmpty()) videoProfile = vp;
@@ -617,6 +627,16 @@ public class MainActivity extends ComponentActivity {
             uiState.setRawOpenGate(rawOpenGate);
             if (rawVideoController != null) {
                 rawVideoController.setOpenGate(rawOpenGate);
+            }
+        }
+
+        @Override
+        public void onToggleRawVideoHdr() {
+            if (rawVideoController != null && rawVideoController.isRecording()) return;
+            rawVideoHdrHlg = !rawVideoHdrHlg;
+            uiState.setRawVideoHdrHlg(rawVideoHdrHlg);
+            if (rawVideoController != null) {
+                rawVideoController.setHdrHlg(rawVideoHdrHlg);
             }
         }
 
@@ -780,6 +800,7 @@ public class MainActivity extends ComponentActivity {
             final ExposureControlState snapExp = exposureState.copy();
             final int snapRawFps = rawVideoFps;
             final boolean snapOpenGate = rawOpenGate;
+            final boolean snapHdrHlg = rawVideoHdrHlg;
             final int snapBitrate = videoBitrateMbps;
             final String snapVideoProf = videoProfile;
             final int snapVideoFps = videoFps;
@@ -810,6 +831,7 @@ public class MainActivity extends ComponentActivity {
                         rawVideoController.setCameraId(Camera2Controller.CAM_MAIN);
                         rawVideoController.setRequestedFps(snapRawFps);
                         rawVideoController.setOpenGate(snapOpenGate);
+                        rawVideoController.setHdrHlg(snapHdrHlg);
                         rawVideoController.setBitrateMbps(snapBitrate);
                         rawVideoController.setWbSettings(snapWbMode, snapWbStr);
                         rawVideoController.setZoom(snapZoom >= 1.5f ? 2.0f : 1.0f);
